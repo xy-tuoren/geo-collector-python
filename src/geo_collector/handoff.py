@@ -31,6 +31,8 @@ def _target(node, size, observation=None):
         attr = "text"
     elif rid:
         attr = "resource_id"
+    elif str(node.get("class_name") or "").endswith("EditText"):
+        attr = "class_name"
     else:
         return None
     bounds = node.get("bounds", [])
@@ -89,13 +91,28 @@ def _failure_anchors(observation):
 
 
 def _relevance(label, request):
-    label = re.sub(r"\s+", "", str(label))
+    raw_label = str(label or "")
+    label = re.sub(r"\s+", "", raw_label)
     if not label:
         return 0
-    hints = [re.sub(r"\s+", "", str(hint)) for hint in request.get("hints", []) if hint]
-    if label in hints:
+    raw_hints = [str(hint) for hint in request.get("hints", []) if hint]
+    tokens = [
+        part
+        for hint in raw_hints
+        for part in re.sub(r"\s+", "", hint).split("|")
+        if part and not re.search(r"[\^\$\[\]\(\)\*\+\?]", part)
+    ]
+    if label in tokens:
         return 1000
-    if any(hint in label or label in hint for hint in hints):
+    for hint in raw_hints:
+        try:
+            if re.fullmatch(hint, raw_label) or re.fullmatch(hint, label):
+                return 1000
+            if re.search(hint, raw_label) or re.search(hint, label):
+                return 700
+        except re.error:
+            pass
+    if any(tok in label or label in tok for tok in tokens):
         return 700
     objective = request.get("objective") or {}
     goal = str(request.get("goal", "")) + str(objective.get("description", ""))
@@ -107,15 +124,19 @@ def _node_rank(node, size, request):
     label = node.get("text") or node.get("description") or ""
     rid = node.get("resource_id") or ""
     obfuscated = is_obfuscated_id(rid)
+    is_edit = str(node.get("class_name") or "").endswith("EditText")
+    step = str(request.get("step") or "")
     bounds = node["bounds"]
     area = (bounds[2] - bounds[0]) * (bounds[3] - bounds[1]) / (size[0] * size[1])
     semantic = _relevance(label, request)
+    if is_edit and ("input" in step or "search" in step):
+        semantic = max(semantic, 850)
     score = semantic + (80 if node.get("class_name", "").endswith("Button") else 0)
     score += 60 if label in UI_LABELS else 0
     score += 30 if rid and not obfuscated and label else 0
     score += 25 if node.get("description") and len(label) <= 24 else 0
     score += 20 if node.get("clickable") else 0
-    score += 10 if label else (-280 if obfuscated else -200)
+    score += 10 if (label or is_edit) else (-280 if obfuscated else -200)
     score += 8 if bounds[1] / size[1] < .2 or bounds[3] / size[1] > .85 else 0
     score -= 250 if area > .3 else 0
     return (-score, area)
@@ -283,7 +304,51 @@ def build_handoff(run_directory, status=None, *, limit=24):
             "task_key": f"{task.get('entry')}:{task.get('index')}", "run_directory": str(root)}
 
 
-def handoff_summary(run_directory, *, limit=24):
+def _query_scene(observation, query, limit=24):
+    try:
+        pattern = re.compile(query, re.I)
+    except re.error:
+        pattern = re.compile(re.escape(query), re.I)
+    lw, lh = observation.get("logical_size", [0, 0]) or [0, 0]
+    pw, ph = observation.get("physical_size", [0, 0]) or [0, 0]
+    matched_nodes = []
+    for node in observation.get("nodes", []):
+        fields = (
+            str(node.get("text") or ""),
+            str(node.get("description") or ""),
+            str(node.get("resource_id") or ""),
+            str(node.get("class_name") or ""),
+        )
+        if not any(pattern.search(f) for f in fields if f):
+            continue
+        b = node.get("bounds", [])
+        item = {
+            k: node[k]
+            for k in ("text", "description", "resource_id", "class_name", "clickable", "scrollable", "focused")
+            if node.get(k)
+        }
+        item["bounds"] = b
+        if len(b) == 4 and lw and lh:
+            item["region"] = [round(b[0] / lw, 4), round(b[1] / lh, 4), round(b[2] / lw, 4), round(b[3] / lh, 4)]
+        matched_nodes.append(item)
+        if len(matched_nodes) >= limit:
+            break
+    matched_ocr = []
+    for line in observation.get("texts", []):
+        txt = str(line.get("text") or "")
+        if not txt or not pattern.search(txt):
+            continue
+        b = line.get("bounds", [])
+        entry = {"text": _text(txt, 120), "confidence": round(float(line.get("confidence", 0)), 4), "bounds": b}
+        if len(b) == 4 and pw and ph:
+            entry["region"] = [round(b[0] / pw, 4), round(b[1] / ph, 4), round(b[2] / pw, 4), round(b[3] / ph, 4)]
+        matched_ocr.append(entry)
+        if len(matched_ocr) >= limit:
+            break
+    return {"nodes": matched_nodes, "ocr": matched_ocr}
+
+
+def handoff_summary(run_directory, *, limit=24, query=None):
     """CLI-friendly offline summary with local artifact links, no device access."""
     root = Path(run_directory).resolve()
     state = read_json(root / "调试产物" / "run.json")
@@ -291,7 +356,14 @@ def handoff_summary(run_directory, *, limit=24):
         return {"status": state.get("status", "unknown"), "pending": False, "run_directory": str(root),
                 "request": None, "screenshot": None, "scene": None}
     context = build_handoff(run_directory, limit=limit)
-    return {"status": state.get("status", "needs_repair"), "pending": True, **context["prompt"],
-            "fingerprint": context["fingerprint"], "request": context["request"], "sha256": context["sha256"],
-            "preview": "repair <request> --sha256 <sha256> --preview [--candidate <id> --role <role> | --plan <file>]",
-            "screenshot": context["screenshot"], "scene": context["scene"]}
+    result = {"status": state.get("status", "needs_repair"), "pending": True, **context["prompt"],
+              "fingerprint": context["fingerprint"], "request": context["request"], "sha256": context["sha256"],
+              "preview": "repair <request> --sha256 <sha256> --preview [--candidate <id> --role <role> | --plan <file>]",
+              "screenshot": context["screenshot"], "scene": context["scene"]}
+    if query:
+        scene_path = _inside(context["scene"], root) if context.get("scene") else None
+        obs_file = _inside(scene_path if scene_path.name == "observation.json" else scene_path / "observation.json", root) if scene_path else None
+        observation = read_json(obs_file) if obs_file and obs_file.is_file() else {}
+        result["query"] = query
+        result["query_matches"] = _query_scene(observation, query, limit=limit)
+    return result

@@ -35,9 +35,11 @@ def test_setup_installs_complete_guide_in_selected_scope_only(workspace, agent, 
     result = cli.execute(cli.parser().parse_args(["setup", "--agent", agent, "--scope", scope]))
     skill = root / folder / "skills/geo-collector/SKILL.md"
     ref = root / folder / "skills/geo-collector/references/install.md"
+    repair_ref = root / folder / "skills/geo-collector/references/repair.md"
     assert result["status"] == "installed" and result["agent"] == canonical and result["skill_path"] == str(skill)
     assert skill.read_text(encoding="utf-8") == setup.agent_guide()
     assert ref.read_text(encoding="utf-8") == setup.install_reference()
+    assert repair_ref.read_text(encoding="utf-8") == setup.repair_reference()
     assert not list(other.iterdir())
     assert not (project / "captures").exists()
     assert not (project / ".geo-collector").exists()

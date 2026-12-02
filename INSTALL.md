@@ -98,7 +98,7 @@ uv run python scripts/release.py 0.1.3 --push
 2. 如果电脑没有 WinGet，先安装 Microsoft 的 [App Installer](https://learn.microsoft.com/windows/package-manager/winget/)。也可以按 [uv 安装说明](https://docs.astral.sh/uv/getting-started/installation/)和 [Android Platform-Tools 下载页](https://developer.android.com/tools/releases/platform-tools)手动安装，确认新终端能运行 `uv --version` 和 `adb version` 后再双击安装器。
 3. 如果安装器在导入 `onnxruntime` 时报告缺少运行库，用 WinGet 安装 `Microsoft.VCRedist.2015+.x64` 或使用 [Microsoft Visual C++ 运行库安装程序](https://learn.microsoft.com/cpp/windows/latest-supported-vc-redist)，再重试。
 
-Windows 的异常接管由本地对话 Agent 执行。独立的 `--agent codex` 和 `supervise` 模式目前支持 macOS 和 Linux。
+Windows、macOS 与 Linux 的异常接管均由当前本地对话 Agent 统一执行。
 
 ### Linux 和 macOS
 

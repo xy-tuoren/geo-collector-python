@@ -1,24 +1,19 @@
-"""Offline tests for LessonStore casebook, pre-AI triage, and supervisor parity."""
-from dataclasses import replace
+"""Offline tests for LessonStore casebook and pre-AI failure triage."""
 import hashlib
 from io import BytesIO
 import json
-from pathlib import Path
 
-from PIL import Image, ImageDraw
+from PIL import Image
 import pytest
 
-from geo_collector import agent_runtime, cli, device
+from geo_collector import cli, device
 from geo_collector.device import Observation
-from geo_collector.handoff import build_handoff, handoff_summary
+from geo_collector.handoff import handoff_summary
 from geo_collector.lessons import FAILURE_LIMIT, LessonStore
 from geo_collector.platforms import PACKAGES
-from geo_collector.recovery import NeedsRepair, StepEngine, save_observation
-from geo_collector.repair_preview import OfflineRejection
+from geo_collector.recovery import StepEngine, save_observation
 from geo_collector.rules import RuleStore
 from geo_collector.storage import read_json, write_json
-from geo_collector.supervisor import AgentReply, decision_plan, supervise
-from geo_collector.teach import TeachSession
 from geo_collector.triage import classify_failure
 
 
@@ -26,31 +21,9 @@ DOUYIN = PACKAGES["douyin"]
 XIAOHE = PACKAGES["xiaohe"]
 
 
-def full_decision(kind, **overrides):
-    base = {
-        "decision": kind,
-        "candidate": None,
-        "role": None,
-        "direction": None,
-        "distance": None,
-        "detect_candidate": None,
-        "interrupt_name": None,
-        "point": None,
-        "reason": "依据现场与历史经验做受限选择",
-    }
-    base.update(overrides)
-    return base
-
-
-def _png_with_icon(size=(360, 800), icon_center=(210, 60), color="white"):
-    img = Image.new("RGB", size, color)
-    draw = ImageDraw.Draw(img)
-    cx, cy = icon_center
-    draw.rounded_rectangle((cx - 14, cy - 12, cx + 14, cy + 12), radius=4, outline="black", width=3)
-    draw.line((cx, cy - 6, cx, cy + 6), fill="black", width=3)
-    draw.line((cx - 6, cy, cx + 6, cy), fill="black", width=3)
+def _png_with_icon(size=(360, 800), color="white"):
     buf = BytesIO()
-    img.save(buf, format="PNG")
+    Image.new("RGB", size, color).save(buf, format="PNG")
     return buf.getvalue()
 
 
@@ -223,132 +196,3 @@ def test_triage_separates_auth_transient_detector_and_ignores_medical_prose():
         {"package": DOUYIN, "activity": "MiniAppHostActivity0", "nodes": [], "texts": []},
     )
     assert img_wait["failure_class"] == "detector_gap" and img_wait["skip_ai"] is False
-
-
-def test_supervisor_skips_ai_on_auth_triage_and_credits_recalled_lessons(tmp_path):
-    # 1. Auth screen: supervise stops immediately with 0 AI calls.
-    auth_root, _, auth_req, _ = _paused_run(
-        tmp_path / "auth",
-        activity="com.ss.android.ugc.aweme.account.LoginActivity",
-        texts=[{"text": "获取验证码", "confidence": .99, "bounds": [60, 300, 240, 350]}],
-    )
-    def forbidden(*args, **kwargs):
-        pytest.fail("auth/captcha screen must never invoke AI")
-    stopped = supervise(
-        auth_root,
-        resume=lambda: (_ for _ in ()).throw(NeedsRepair(auth_req)),
-        inspect=lambda: {"scene": str(auth_req.parent)},
-        apply=forbidden,
-        agent=forbidden,
-    )
-    assert stopped["status"] == "needs_repair" and stopped["supervisor"]["calls"] == 0
-    assert "登录" in stopped["stop_reason"]
-
-    # 2. Normal screen with matching prior_lesson: lesson is passed to agent and credited once on completion.
-    root, rules, req_file, _ = _paused_run(
-        tmp_path / "credit",
-        texts=[{"text": "网络错误 -10009", "confidence": .99, "bounds": [40, 300, 320, 340]}],
-    )
-    lesson = LessonStore(rules).add({
-        "entry": "douyin-direct",
-        "step": "douyin-direct.open_miniapp",
-        "match_texts": ["-10009"],
-        "strategy": "transient_retry",
-        "note": "直接 transient_tap 重试",
-    })
-    done = False
-    seen_lessons = []
-
-    def resume():
-        if not done:
-            raise NeedsRepair(req_file)
-        return {"complete": True}
-
-    def agent(context, *, include_image):
-        seen_lessons.extend(context["prompt"]["prior_lessons"])
-        return AgentReply(full_decision("transient_tap", candidate="n1"))
-
-    def apply(decision, context):
-        nonlocal done
-        assert context["plan"]["transient"] is True
-        done = True
-
-    result = supervise(root, resume=resume, inspect=lambda: {"scene": str(req_file.parent)}, apply=apply, agent=agent)
-    assert result["complete"] is True and seen_lessons[0]["id"] == lesson["id"]
-    assert LessonStore(rules).list()[0]["successes"] == 1
-
-
-def test_agent_runtime_executes_transient_interrupt_and_point_template(tmp_path, monkeypatch):
-    monkeypatch.setattr("geo_collector.teach.time.sleep", lambda _: None)
-
-    class Phone:
-        def __init__(self, first, second=None):
-            self.current, self.second = first, second
-            self.taps = []
-
-        def observe(self, **_):
-            return self.current
-
-        def tap(self, point, *, expected_package):
-            assert expected_package == self.current.package
-            self.taps.append(tuple(point))
-            if self.second is not None:
-                self.current = self.second
-
-    # A. transient_tap executes without recording into exploration.route and records recalled lesson for credit.
-    root_t, rules_t, _, obs_t = _paused_run(tmp_path / "transient")
-    tracked = LessonStore(rules_t).add({
-        "entry": "douyin-direct", "step": "douyin-direct.open_miniapp",
-        "match_texts": ["重试"], "strategy": "transient_retry", "note": "用 transient 点重试",
-    })
-    phone_t = Phone(obs_t, replace(obs_t, nodes=[]))
-    session_t = TeachSession(phone_t, RuleStore(rules_t), root_t, read_json(root_t / "调试产物" / "run.json"))
-    monkeypatch.setattr(session_t.engine, "observe", phone_t.observe)
-    ctx_t = build_handoff(root_t)
-    res_t = agent_runtime.apply_decision(session_t, full_decision("transient_tap", candidate="n1"), ctx_t)
-    assert res_t["transient"] is True and res_t["recorded"] is False and res_t["route_steps"] == 0
-    assert phone_t.taps == [(180.0, 445.0)]
-    assert tracked["id"] in session_t.state.get("recalled_lessons", [])
-    session_t.engine.commit_flows()
-    assert LessonStore(rules_t).list()[0]["successes"] == 1
-
-    # B. interrupt validates popup presence, dismisses, and promotes interrupt.* into RuleStore.
-    popup_nodes = [
-        {"package": DOUYIN, "resource_id": f"{DOUYIN}:id/popup_title", "text": "发现新版本",
-         "description": "", "bounds": [60, 260, 300, 310], "clickable": False, "enabled": True},
-        {"package": DOUYIN, "resource_id": f"{DOUYIN}:id/popup_close", "text": "关闭",
-         "description": "关闭", "bounds": [140, 420, 220, 470], "clickable": True, "enabled": True},
-    ]
-    root_i, rules_i, _, obs_i = _paused_run(tmp_path / "interrupt", nodes=popup_nodes)
-    phone_i = Phone(obs_i, replace(obs_i, nodes=[]))
-    session_i = TeachSession(phone_i, RuleStore(rules_i), root_i, read_json(root_i / "调试产物" / "run.json"))
-    monkeypatch.setattr(session_i.engine, "observe", phone_i.observe)
-    ctx_i = build_handoff(root_i)
-    ids = {row.get("label"): row["id"] for row in ctx_i["prompt"]["candidates"]}
-    res_i = agent_runtime.apply_decision(
-        session_i,
-        full_decision("interrupt", detect_candidate=ids["发现新版本"], interrupt_name="update_popup", candidate=ids["关闭"]),
-        ctx_i,
-    )
-    assert res_i["promoted"] is True and res_i["step"] == "interrupt.update_popup"
-    assert RuleStore(rules_i).get(DOUYIN, "interrupt.update_popup") is not None
-
-    # C. point_template requires image_included=True, rejects blank pixels offline, and extracts template on valid icon.
-    root_p, rules_p, _, obs_p = _paused_run(tmp_path / "point", nodes=[
-        {"package": DOUYIN, "resource_id": f"{DOUYIN}:id/sgk", "text": "", "description": "",
-         "bounds": [0, 0, 360, 120], "clickable": False, "enabled": True},
-    ], png=_png_with_icon(size=(360, 800), icon_center=(210, 60)))
-    phone_p = Phone(obs_p, replace(obs_p, nodes=[]))
-    session_p = TeachSession(phone_p, RuleStore(rules_p), root_p, read_json(root_p / "调试产物" / "run.json"))
-    monkeypatch.setattr(session_p.engine, "observe", phone_p.observe)
-    ctx_p = build_handoff(root_p)
-    with pytest.raises(ValueError, match="need_image"):
-        decision_plan(full_decision("point_template", point=[210 / 360, 60 / 800]), ctx_p)
-    ctx_with_img = {**ctx_p, "image_included": True}
-    with pytest.raises(OfflineRejection, match="视觉特征"):
-        agent_runtime.apply_decision(session_p, full_decision("point_template", point=[0.5, 0.5]), ctx_with_img)
-    assert not (rules_p / "templates").exists()
-    res_p = agent_runtime.apply_decision(session_p, full_decision("point_template", point=[210 / 360, 60 / 800]), ctx_with_img)
-    assert res_p["recorded"] is True and res_p["action"]["target"]["kind"] == "template"
-    assert len(list((rules_p / "templates").glob("*.png"))) == 1
-    assert phone_p.taps == [(pytest.approx(210.0, abs=2), pytest.approx(60.0, abs=2))]

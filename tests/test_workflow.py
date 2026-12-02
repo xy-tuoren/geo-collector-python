@@ -733,3 +733,66 @@ def test_clean_native_session_requires_target_header_and_unique_empty_editor(pro
     else:
         observation.nodes = [node for node in observation.nodes if node.get("text") != "小荷AI医生"]
     assert not workflow.clean_native_session(observation)
+
+
+def test_xiaohe_auto_scrolled_stream_confirms_submission_without_replay(tmp_path, monkeypatch):
+    monkeypatch.setattr("geo_collector.platforms.xiaohe.time.sleep", lambda _: None)
+
+    class AutoScrollXiaohePhone(Phone):
+        def __init__(self):
+            super().__init__("xiaohe")
+            self.scrolled_past_bubble = False
+
+        def tap(self, point, expected_package):
+            try:
+                super().tap(point, expected_package)
+            finally:
+                if self.stage == "chat":
+                    self.scrolled_past_bubble = True
+
+        def swipe(self, start, end, duration=0.4, *, expected_package):
+            assert expected_package == workflow.PACKAGES["xiaohe"]
+            assert start[1] < end[1], "submission confirmation must scroll upward toward newest bubble"
+            self.calls.append(("swipe_up_confirm",))
+            self.scrolled_past_bubble = False
+
+        def observe(self, ocr=False):
+            obs = super().observe(ocr=ocr)
+            if self.stage == "chat" and self.scrolled_past_bubble:
+                obs.texts = [
+                    {"text": "不建议同时服用以下两种感冒药。", "confidence": 0.99, "bounds": (55, 580, 680, 640)},
+                ]
+                obs.nodes.append({
+                    **obs.nodes[0],
+                    "text": "不建议同时服用以下两种感冒药。",
+                    "bounds": (55, 580, 680, 640),
+                })
+            return obs
+
+    # 1. Resume from uncertain submitting checkpoint confirms via read-only upward scroll without resending.
+    phone, store = AutoScrollXiaohePhone(), RuleStore(tmp_path / "rules")
+    run = state("xiaohe", question="连花清瘟胶囊和感冒灵颗粒能一起吃吗？")
+    phone.crash_send = True
+    with pytest.raises(NeedsRepair):
+        workflow.run_questions(phone, store, tmp_path / "resume_run", run)
+    assert run["phase"] == "submitting" and phone.scrolled_past_bubble is True
+    before = list(phone.calls)
+    workflow.run_questions(phone, store, tmp_path / "resume_run", run)
+    assert run["status"] == "complete"
+    assert ("swipe_up_confirm",) in phone.calls[len(before):]
+    assert [c for c in phone.calls if c[0] == "send"] == [("send", run["tasks"][0]["text"])]
+
+    # 2. Live send auto-scrolls past bubble: post_send_check confirms inline with 0 agent_requests.
+    clock = [100.0]
+
+    def fake_monotonic():
+        clock[0] += 0.7
+        return clock[0]
+
+    monkeypatch.setattr("geo_collector.workflow.time.monotonic", fake_monotonic)
+    live_phone = AutoScrollXiaohePhone()
+    live_run = state("xiaohe", question="连花清瘟胶囊和感冒灵颗粒能一起吃吗？")
+    workflow.run_questions(live_phone, store, tmp_path / "live_run", live_run)
+    assert live_run["status"] == "complete" and live_run["agent_requests"] == 0
+    assert [c for c in live_phone.calls if c[0] == "send"] == [("send", live_run["tasks"][0]["text"])]
+    assert ("swipe_up_confirm",) in live_phone.calls

@@ -140,10 +140,10 @@ def answer_ready(observation):
     if not branded:
         return False
     width, height = observation.logical_size
-    legacy = (any(node.get("class_name") == "android.webkit.WebView" and node.get("text") == "小荷AI医生" for node in visible)
-              and any(node.get("resource_id") == PACKAGE + ":id/title" and node.get("text") == "小荷AI医生"
-                      and node["bounds"][3] <= height * .12 for node in visible)
-              and any(re.fullmatch(r"返回(?:[，,]按钮)?", node.get("description", "")) and node.get("clickable")
+    legacy = (any(node.get("class_name") == "android.webkit.WebView" and node.get("text", "") in ("", "小荷AI医生") for node in visible)
+              and any((node.get("resource_id") == PACKAGE + ":id/title" or "BrowserActivity" in observation.activity)
+                      and node.get("text") == "小荷AI医生" and node["bounds"][3] <= height * .12 for node in visible)
+              and any(re.fullmatch(r"返回(?:[，,]按钮)?", node.get("description") or node.get("text") or "") and node.get("clickable")
                       and node["bounds"][2] <= width * .2 and node["bounds"][3] <= height * .12 for node in visible)
               and any(row["text"].startswith("AI生成非医疗诊断") and row["bounds"][3] <= height * .2 for row in _labels(observation)))
     if not ("MiniAppHostActivity" in observation.activity or role_nodes(observation, "answer_page") or legacy):

@@ -287,6 +287,18 @@ def test_focused_top_d0_semantic_search_field_is_editable():
     assert selected is not None and selected["text"] == "已有搜索词"
 
 
+def test_focused_top_cx_semantic_search_field_is_editable_but_textview_is_not():
+    phone = ToutiaoPhone()
+    phone.stage, phone.focused = "search", True
+    observation = phone.observe()
+    field = next(node for node in observation.nodes if node["resource_id"].endswith(":id/d0"))
+    field.update(resource_id=toutiao.PACKAGE + ":id/cx", text="搜索框，已有搜索词", class_name="", clickable=True)
+    selected = edit(observation, "toutiao", focused=True)
+    assert selected is not None and selected["text"] == "已有搜索词"
+    field["class_name"] = "android.widget.TextView"
+    assert edit(observation, "toutiao", focused=True) is None
+
+
 def test_focused_top_d0_with_old_result_tabs_is_not_submitted():
     phone = ToutiaoPhone()
     task = state("toutiao")["tasks"][0]

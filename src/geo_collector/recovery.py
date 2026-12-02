@@ -228,7 +228,8 @@ class StepEngine:
         event(self.log_file, name, entry=self.state.get("entry"), question_index=self.state.get("index"), **details)
 
     def observe(self):
-        return self.decorate(self.device.observe(ocr=True))
+        obs = self.device.observe(ocr="lazy") if hasattr(self.device, "_observe_once") else self.device.observe(ocr=True)
+        return self.decorate(obs)
 
     def goal_pending(self, step):
         pending = self.state.get("pending_request")
@@ -472,7 +473,7 @@ class StepEngine:
                        "contract": CONTRACT, "phase": self.state.get("phase"), "mode": self.state.get("mode"),
                        "readonly": step in {"capture.review", "products.images_wait", BEFORE_SEND} or step.endswith(".results_ready"),
                        "explored_steps": len(self.state.get("exploration", {}).get("route", [])),
-                       "instructions": "先运行 handoff，再用 repair --preview 在原图试验候选并查看缺少的证据。按 allowed_resolutions 恢复原批次。导航目标优先用 `geo-collect teach <run> tap|swipe|back` 逐步驱动手机（每次一个已观察动作，CLI记录页面证据，不需要response.json），或提交perception；只读复查不可移动已采集位置。达到目标后 resume 重新验收，整题通过才保存采集路径。输入与发送由CLI管理。",
+                       "instructions": "退出码20输出已内联精简handoff（无需重复执行handoff；严禁直接读取observation.json或screen.xml，需补查控件用handoff --query）。按triage与allowed_resolutions在单轮内用 `teach ... && resume` 或 `repair --preview && repair && resume` 闭环推进；只读复查不移动位置，不确定发送仅允许resume。",
                        "teach": f"geo-collect teach {self.run_dir} status",
                        **repair_context(self.state, step, reason)}
             if uncertain_send or uncertain_action:
@@ -738,7 +739,8 @@ class StepEngine:
                 return None, "builtin", None, None
             pending = self.state.get("flow_candidates", {}).get(step)
             records = ([pending] if pending and pending["context"] == self._context(current_obs) else []) + self.store.candidates(package, step, current_obs)
-            for idx, record in enumerate([*records, *({"recipe": r} for r in defaults)]):
+            resolved_defaults = defaults(current_obs) if callable(defaults) else defaults
+            for idx, record in enumerate([*records, *({"recipe": r} for r in resolved_defaults)]):
                 candidate_source = "saved" if "revision" in record else "candidate" if record is pending else "builtin"
                 token = (candidate_source, record["revision"] if candidate_source == "saved" else idx)
                 if token in tried:

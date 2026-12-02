@@ -22,7 +22,7 @@ from ..goals import BEFORE_SEND, SESSION_HINTS, role_nodes
 from ..images import CaptureError, _image, stable
 from ..recovery import load_observation, save_observation
 from . import douyin
-from .welcome import card_signature, tail_rows, welcome_fault
+from .welcome import card_signature, standalone_welcome_boundary, tail_rows, welcome_fault
 from .common import edit, exact, label_taps, nodes, tap
 
 
@@ -94,7 +94,9 @@ def _target(item, size, point=None):
         attr = "resource_id" if node.get("resource_id") else "description" if node.get("description") else "text" if node.get("text") else "class_name"
         target = {"kind": "node", "attr": attr, "value": node[attr], "region": _region(box, size)}
     else:
-        target = {"kind": "ocr", "pattern": "^" + re.escape(str(item["ocr"]["text"])) + "$", "region": _region(box, size)}
+        parts = str(item["ocr"]["text"]).split()
+        escaped = r"\s*".join(map(re.escape, parts)) if parts else re.escape(str(item["ocr"]["text"]))
+        target = {"kind": "ocr", "pattern": "^" + escaped + "$", "region": _region(box, size)}
     if point is not None:
         offset = [(point[0] - box[0]) / (box[2] - box[0]), (point[1] - box[1]) / (box[3] - box[1])]
         if not all(-2 <= value <= 3 for value in offset):
@@ -272,15 +274,16 @@ def session_boundary(observation):
     except (CaptureError, DeviceError):
         return None
     w, h = observation.logical_size
-    markers = [v for v in _labels(observation) if v["label"] == "已开始新会话"
+    visible = _labels(observation)
+    markers = [v for v in visible if v["label"] == "已开始新会话"
                and logical[1] < v["bounds"][1] < v["bounds"][3] < logical[3] - h * .025
                and abs(sum(v["bounds"][::2]) / 2 - w / 2) < w * .08
                and v["bounds"][2] - v["bounds"][0] < w * .4]
     if not markers:
-        return None
+        return standalone_welcome_boundary(observation, logical, visible)
     marker = max(markers, key=lambda v: v["bounds"][3])
     tail = (logical[0], marker["bounds"][3] + h * .003, logical[2], logical[3])
-    has_messages = any(v["bounds"][1] >= tail[1] and v["bounds"][1] < tail[3] for v in _labels(observation))
+    has_messages = any(v["bounds"][1] >= tail[1] and v["bounds"][1] < tail[3] for v in visible)
     return {"marker": marker["bounds"], "tail": tail, "physical_tail": map_bounds(tail, observation.logical_size, observation.physical_size),
             "has_messages": has_messages}
 
@@ -367,14 +370,28 @@ def draft_session_verdict(current, question, baseline):
     kind, fault = _session_verdict(current, question)
     if kind:
         return kind, None
-    anchors = role_nodes(current, 'session_divider')
-    if not anchors:
-        return None, fault
     if isinstance(baseline, Path):
         try:
             baseline = load_observation(baseline)
         except (OSError, ValueError):
             return None, '需要本题已确认的新会话原图'
+    if (baseline and session_evidence(baseline) == 'welcome' and chat_state(current) and not dialog_target(current)
+            and (current.package, current.activity, current.logical_size, current.physical_size)
+            == (baseline.package, baseline.activity, baseline.logical_size, baseline.physical_size)):
+        try:
+            view, prior = answer_viewport(current), answer_viewport(baseline)
+            editor = chat_state(current)['input']
+            if (editor and editor.get('text') == question and prior[:3] == view[:3] and view[3] < prior[3]
+                    and latest_user_bubble(current, view) is None):
+                base_texts = {r['label'] for r in _labels(baseline) if prior[1] <= r['bounds'][1] * baseline.physical_size[1] / baseline.logical_size[1] <= prior[3]}
+                cur_rows = [r['label'] for r in _labels(current) if view[1] <= r['bounds'][1] * current.physical_size[1] / current.logical_size[1] <= view[3]]
+                if cur_rows and all(label in base_texts for label in cur_rows):
+                    return 'welcome_draft', None
+        except (CaptureError, DeviceError):
+            pass
+    anchors = role_nodes(current, 'session_divider')
+    if not anchors:
+        return None, fault
     if (not baseline or session_evidence(baseline) != 'blank' or not chat_state(current) or dialog_target(current)
             or (current.package, current.activity, current.logical_size, current.physical_size) !=
                (baseline.package, baseline.activity, baseline.logical_size, baseline.physical_size)):
@@ -449,39 +466,97 @@ def _require_chat(engine):
     return current
 
 
+def _reenter_main_chat_via_home(engine, task, current):
+    """When a confirmed reset happened on a search-entry subpage without an inline divider,
+    tap the top-left home icon -> home consultation card once to enter the main direct chat."""
+    progress = task.setdefault("direct_open", {})
+    if progress.get("home_reentered") or not progress.get("confirmation_dispatched"):
+        return False
+    chat = chat_state(current)
+    if not chat or dialog_target(current):
+        return False
+    brand = chat["brand"]["bounds"]
+    w, _ = current.logical_size
+    home_x = brand[0] + max(8.0, (brand[3] - brand[1]) * .4)
+    home_y = (brand[1] + brand[3]) / 2
+    if not (0 < home_x < min(brand[2], w * .35)):
+        return False
+    progress["home_reentered"] = True
+    engine.save()
+    engine.device.tap((home_x, home_y), expected_package=PACKAGE)
+    engine.log("douyin_direct_reenter_home_tapped", point=[round(home_x, 1), round(home_y, 1)])
+    deadline = time.monotonic() + 6.0
+    home_obs = None
+    prompt = None
+    while time.monotonic() < deadline:
+        time.sleep(.35)
+        candidate = engine.observe()
+        prompt = home_target(candidate)
+        if prompt is not None:
+            home_obs = candidate
+            break
+    if home_obs is None or prompt is None:
+        return False
+    pb = prompt["bounds"]
+    engine.device.tap(((pb[0] + pb[2]) / 2, (pb[1] + pb[3]) / 2), expected_package=PACKAGE)
+    engine.log("douyin_direct_reenter_chat_tapped", label=prompt["label"])
+    deadline = time.monotonic() + 6.0
+    while time.monotonic() < deadline:
+        time.sleep(.4)
+        after = engine.observe()
+        if chat_state(after) is not None:
+            return True
+    return False
+
+
 def _find_empty_tail(engine, task):
     step = ID + ".session_boundary"
     check = lambda current: clean_session(current, task["text"])
     if engine.goal_pending(step):
         return engine.perform(step, "确认最新分隔以下仅有空白或系统欢迎卡、没有用户提问", PACKAGE, check)
-    previous = None
-    for _ in range(10):
-        current = _require_chat(engine)
-        boundary = session_boundary(current)
-        if check(current):
-            if previous and previous[0].logical_size == current.logical_size and previous[1]["tail"] == boundary["tail"] and stable(
-                    previous[0].png, current.png, bounds=boundary["physical_tail"]):
-                return current
-            previous = (current, boundary)
-            time.sleep(.25)
-            continue
+    for _pass in range(2):
         previous = None
-        if boundary or dialog_target(current):
-            break
-        count = task["direct_open"].get("boundary_scrolls", 0)
-        if count >= 8:
-            break
-        # Only the confirmed empty-session phase may seek downward through old
-        # history.  No session button or question is replayed during this loop.
-        viewport = answer_viewport(current)
-        logical = map_bounds(viewport, current.physical_size, current.logical_size)
-        width, height = current.logical_size
-        task["direct_open"]["boundary_scrolls"] = count + 1
-        engine.save()
-        engine.device.swipe((width / 2, logical[1] + (logical[3] - logical[1]) * .85),
-                            (width / 2, logical[1] + (logical[3] - logical[1]) * .15), .35, expected_package=PACKAGE)
-        engine.log("douyin_direct_boundary_scrolled", ordinal=count + 1)
-        time.sleep(.2)
+        last_scroll = None
+        unchanged_scrolls = 0
+        for _ in range(10):
+            current = _require_chat(engine)
+            boundary = session_boundary(current)
+            if check(current):
+                if previous and previous[0].logical_size == current.logical_size and previous[1]["tail"] == boundary["tail"] and stable(
+                        previous[0].png, current.png, bounds=boundary["physical_tail"]):
+                    return current
+                previous = (current, boundary)
+                time.sleep(.2)
+                continue
+            previous = None
+            if boundary or dialog_target(current):
+                break
+            viewport = answer_viewport(current)
+            if last_scroll is not None and last_scroll[1] == viewport and stable(last_scroll[0], current.png, bounds=viewport):
+                unchanged_scrolls += 1
+                if unchanged_scrolls >= 2:
+                    break
+            else:
+                unchanged_scrolls = 0
+            count = task["direct_open"].get("boundary_scrolls", 0)
+            if count >= 8:
+                break
+            # Only the confirmed empty-session phase may seek downward through old
+            # history.  No session button or question is replayed during this loop.
+            last_scroll = (current.png, viewport)
+            logical = map_bounds(viewport, current.physical_size, current.logical_size)
+            width, _ = current.logical_size
+            task["direct_open"]["boundary_scrolls"] = count + 1
+            engine.save()
+            engine.device.swipe((width / 2, logical[1] + (logical[3] - logical[1]) * .85),
+                                (width / 2, logical[1] + (logical[3] - logical[1]) * .15), .32, expected_package=PACKAGE)
+            engine.log("douyin_direct_boundary_scrolled", ordinal=count + 1)
+            time.sleep(.2)
+        if _pass == 0 and hasattr(engine.device, "_observe_once") and _reenter_main_chat_via_home(engine, task, current):
+            task["direct_open"]["boundary_scrolls"] = 0
+            engine.save()
+            continue
+        break
     return engine.perform(step, "确认最新分隔以下仅有空白或系统欢迎卡、没有用户提问", PACKAGE, check,
                           hints=SESSION_HINTS)
 
@@ -553,10 +628,8 @@ def open(engine, task):
                        hints=["小荷AI医生", "小程序", "进入"], risk="toggle", before_action=before_entry)
         _set_stage(engine, task, "home")
     if progress["stage"] == "home":
-        current = engine.observe()
-        home = home_target(current)
         engine.perform(ID + ".open_chat", "从小荷首页的健康问题输入入口或继续咨询AI医生进入对话输入页；此步不发送问题", PACKAGE, lambda o: chat_state(o) is not None,
-                       defaults=[_target(home, current.logical_size)] if home else [], hints=["健康问题，随时问我", "继续咨询AI医生"], risk="toggle")
+                       defaults=lambda o: [_target(h, o.logical_size)] if (h := home_target(o)) else [], hints=["健康问题，随时问我", "继续咨询AI医生"], risk="toggle")
         _set_stage(engine, task, "session_request")
     if progress["stage"] == "session_request":
         current = engine.observe()
@@ -570,18 +643,16 @@ def open(engine, task):
         if home is not None or engine.goal_pending(ID + ".return_to_chat"):
             current = engine.perform(ID + ".return_to_chat", "从已核实的小荷首页返回对话输入页", PACKAGE,
                                      lambda o: chat_state(o) is not None and drawer_state(o) is None,
-                                     defaults=[_target(home, current.logical_size)] if home else [], risk="toggle",
+                                     defaults=lambda o: [_target(h, o.logical_size)] if (h := home_target(o)) else [], risk="toggle",
                                      hints=["健康问题，随时问我", "继续咨询AI医生"])
         def before_new_session():
             scene = _require_chat(engine)
             save_observation(engine.run_dir / "调试产物" / ID / f"{task['index']:03d}" / "before-reset", scene)
         engine.perform(ID + ".new_session", "打开新会话确认弹窗，并核对结束当前咨询的提示", PACKAGE,
-                       lambda o: dialog_target(o) is not None, defaults=_new_session_defaults(current),
+                       lambda o: dialog_target(o) is not None, defaults=_new_session_defaults,
                        hints=["开启新会话", "新会话"], risk="toggle", before_action=before_new_session)
         _set_stage(engine, task, "session_confirm")
     if progress["stage"] == "session_confirm":
-        current = engine.observe()
-        target = dialog_target(current)
         dispatched_here = False
         def before_confirm():
             nonlocal dispatched_here
@@ -592,7 +663,7 @@ def open(engine, task):
             engine.save()
         confirmed = engine.perform(ID + ".confirm_session", "确认开启新会话；只点击一次，不重复确认", PACKAGE,
                        lambda o: progress.get("confirmation_dispatched") is True and dialog_target(o) is None and chat_state(o) is not None,
-                       defaults=[_target(target, current.logical_size)] if target else [], hints=["确定"],
+                       defaults=lambda o: [_target(d, o.logical_size)] if (d := dialog_target(o)) else [], hints=["确定"],
                        risk="toggle", before_action=before_confirm)
         origin = engine.run_dir / "调试产物" / ID / f"{task['index']:03d}" / "before-reset"
         if dispatched_here and (origin / "observation.json").is_file():

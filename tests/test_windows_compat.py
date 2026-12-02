@@ -46,14 +46,14 @@ def test_windows_lease_locks_first_byte_and_closes_handle(tmp_path, monkeypatch,
     assert lease.file.read_bytes() == b"existing lease"
 
 
-def test_windows_stdout_remains_utf8_when_observer_is_unavailable(tmp_path, monkeypatch):
+def test_windows_stdout_remains_utf8_on_chinese_error(tmp_path, monkeypatch):
     output = tmp_path / "captures"
     with io.TextIOWrapper(io.BytesIO(), encoding="cp1252") as stdout, \
          io.TextIOWrapper(io.BytesIO(), encoding="cp1252") as stderr:
         monkeypatch.setattr(cli, "sys", SimpleNamespace(platform="win32", stdout=stdout, stderr=stderr))
         with redirect_stdout(stdout), redirect_stderr(stderr):
-            assert cli.main(["run", "--question", "测试题", "--agent", "codex", "--output", str(output)]) == 1
+            assert cli.main(["run", "--question", "测试题", "--capture-current-answer", "--entry", "xiaohe", "douyin", "--output", str(output)]) == 1
         result = json.loads(stdout.buffer.getvalue().decode("utf-8"))
-        assert "当前对话 Agent" in result["error"]
+        assert result["status"] == "failed" and "入口" in result["error"]
         assert stderr.encoding == "utf-8"
     assert not output.exists()

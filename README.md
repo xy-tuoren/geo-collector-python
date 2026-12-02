@@ -89,7 +89,7 @@ uv run geo-collect run --entry douyin --capture-current-answer \
 3. 确实需要用户登录、解锁或连接手机，或者补充关键选择时，Agent 在当前对话中说明卡点并询问，保留原批次等待回复。
 4. 用户回复后，Agent 重新检查现场、题目和发送状态，恢复原批次；整题通过验收后才保存可复用的采集方法。
 
-这里使用默认的 `--agent none --repair pause`：CLI 不额外启动观察模型，当前对话中的 Agent 负责异常处理和沟通。用户无需填写修复 JSON 或手动运行恢复命令。Agent 应持续等待本轮任务的实际结果；独立终端命令不会唤醒已经结束的聊天，也没有自动发问通道。
+这里使用默认的 `--repair pause`：CLI 本身不调用任何外部模型，由当前对话中的 Agent 负责异常处理和沟通。用户无需填写修复 JSON 或手动运行恢复命令。Agent 应持续等待本轮任务的实际结果；独立终端命令不会唤醒已经结束的聊天，也没有自动发问通道。
 
 用户操作手机期间采集保持暂停。恢复必须取得新现场，用户说“已处理”不能代替原题、发送状态或图片完整性验证；发送不确定时仍不重发。具体行为见上述 Skill。
 
@@ -97,34 +97,7 @@ uv run geo-collect run --entry douyin --capture-current-answer \
 
 正常采集一次运行整批，不向模型持续发送截图或逐屏日志。成功、验收未通过、运行时失败或退出码 20 接管时，stdout 只输出一个结果 JSON；运行时失败的退出码为 1。命令参数解析错误由 argparse 写入 stderr，退出码为 2。开始批次的目录提示写入 stderr，完整过程保存在本地 `调试产物/events.jsonl`。需要终端实时事件时显式使用 `--events`，事件也写入 stderr；调用方应先检查退出码，不能把 stderr 的过程事件当作最终结果。
 
-已有 Agent 可使用项目内的 [.agents/skills/geo-collector/SKILL.md](.agents/skills/geo-collector/SKILL.md)。遇到退出码 20，先 `geo-collect handoff <批次目录>` 离线读取精简目标、缺失证据与候选控件，必要时再 `teach ... status` 取得实时现场或查看 PNG。
-
-用户明确希望脱离当前对话独立处理异常时，可复用本机已安装、已认证的 Codex CLI：
-
-```bash
-uv run geo-collect run --entry xiaohe douyin toutiao douyin-direct \
-  --questions-file /绝对路径/questions.txt --agent codex
-
-# 恢复原批次，沿用题库、设备、规则目录及累计预算
-uv run geo-collect supervise /绝对路径/batch_日期时间
-uv run geo-collect stats /绝对路径/batch_日期时间
-```
-
-`--agent codex` 是可选模式；普通 `run/resume` 默认不启动模型。调度器只在采集器生成 `NeedsRepair` 受限接管请求、且现场未重复时调用 AI，输入为当前目标、断点和有限候选；默认先给文字，需要视觉时才附当前原图。AI 只能返回受限的单步导航或页面角色建议，实际执行仍由原采集器检查页面、题目、目标和动作结果。正常批次可有零次模型调用，重复无进展现场会停止继续请求。设备连接、前台校验或其他运行异常如果没有生成受限请求，会保存失败证据并以退出码 1 停止；不会为了继续运行而让 AI 猜测恢复方式。
-
-独立观察器无法继续时只保存原因并退出，不会向用户提问或等待回答；需要交互协助时由当前对话 Agent 接手。
-
-默认同一批次累计最多 12 次 AI 调用、每题最多 4 次、单次 120 秒；可分别用 `--max-agent-calls`、`--max-agent-calls-per-task`、`--agent-timeout` 调整。首次教学需要更多步骤时可显式提高预算，恢复不会清零已消耗次数。发送结果不确定及纯加载等待先由本地做有限只读恢复，仍无进展就保留断点，不调用模型猜测或重复发送。
-
-认证、网络或模型调用失败修复后，可以在 `supervise` 时显式加 `--retry-agent-error`。仅重试此前失败且未派发建议的 AI 调用；不会重试已执行动作，也不会清零累计预算。
-
-`调试产物/supervisor.json` 保存实际调用次数、附图次数、调用结果和模型实际返回的 token 用量；未返回的用量为 `null`，不会用字符数冒充 token。主模型、服务提供方和认证沿用本机已有基础配置，观察调用使用低推理强度；当前适配器不读取默认 profile。观察器临时隔离外部工具、插件、hooks、项目说明和历史会话。模型服务不可用、能力不足、预算用尽或建议未通过验收时，返回退出码 20 并保留原批次。该模式不依赖持续打开聊天窗口，但本地 Python 进程、手机连接和模型服务必须可用。
-
-`uv run geo-collect stats /绝对路径/batch_日期时间` 会汇总该批次全部已记录的观察调用，即使之后通过普通 `resume` 完成，先前用量也会保留。`agent_requests` 是采集器生成的接管请求数，实际模型调用数以 `supervisor.calls` 为准。统计展示 token 用量，不推算货币费用；批次外独立执行的模型诊断调用不计入该批次。
-
-当前对话 Agent 的思考、看图和用户协助不计入 `supervisor.calls`，报告时单独说明；观察调用为零不能表述成整个任务没有 AI 参与，对话 token 用量不能从 CLI 统计推算。
-
-启用 `--agent codex` 会把当前题目的精简异常现场发送给已配置的模型，模型明确请求视觉信息时再附当前截图。完整日志、整批题库、历史截图和设备标识不加入模型输入；本地证据与模型用量记录不提交版本库。
+已有 Agent 可使用项目内的 [.agents/skills/geo-collector/SKILL.md](.agents/skills/geo-collector/SKILL.md)（平时仅加载精简主流程，遇到退出码 20 再按需读取 [references/repair.md](.agents/skills/geo-collector/references/repair.md)）。查看进度或汇总使用 `geo-collect status <批次或fleet目录>`（离线精简摘要，无需读取体积较大的 `run.json`）；遇到退出码 20，先 `geo-collect handoff <批次目录>` 离线读取精简目标、缺失证据与候选控件，必要时再 `teach ... status` 取得实时现场或查看 PNG。`uv run geo-collect stats /绝对路径/batch_日期时间` 汇总各阶段耗时中位数、接管请求数（`agent_requests`）与恢复动作数；当前对话 Agent 的思考、看图和用户协助须在汇报时单独说明。
 
 ### 接管与规则复用
 
@@ -220,6 +193,7 @@ uv run geo-collect repair /绝对路径/request.json --sha256 截图哈希 --poi
 # 进程已退出则恢复同一批次；等待中的进程会自行消费响应。
 uv run geo-collect resume /绝对路径/batch_日期时间
 uv run geo-collect rules
+uv run geo-collect status /绝对路径/batch_日期时间
 uv run geo-collect verify /绝对路径/batch_日期时间
 uv run geo-collect stats /绝对路径/batch_日期时间
 ```
@@ -245,7 +219,7 @@ geo-collect recover /绝对路径/batch_日期时间 \
 
 `retry-current` 在原断点重试；`reenter-answer` 仅从 `douyin` 或 `toutiao` 保留的完整原题搜索结果重新进入，`douyin-direct` 不支持此恢复动作；`restart-app` 重启当前应用后由原流程验证原题。重进和重启会归档正文断点并重新确认原题，不重新输入或发送；原题无法找回就停住。药品终止阶段仅允许原位置继续，当前回答模式不允许重启，发送不确定时只允许 `resume`。`agent_requests` 与 `recovery_actions` 分开计数，二者都不能代替人工改代码的记录。
 
-**普通 CLI 不会自动唤醒一个已经结束的聊天任务。** 默认模式遇到全新页面保存断点退出，由正在执行任务的 Agent 接管；显式启用 `--agent codex` 后，本地调度器按异常启动独立的受限观察调用。已学会的规则在 CLI 中完全本地执行，不需要 Agent 持续接管。
+**普通 CLI 不会自动唤醒一个已经结束的聊天任务。** 遇到全新页面会保存断点并以退出码 20 退出，由正在执行任务的对话 Agent 接管修复。已学会的规则在 CLI 中完全本地执行，不需要 Agent 持续接管。
 
 ## 采集与产物
 
@@ -278,7 +252,6 @@ geo-collect recover /绝对路径/batch_日期时间 \
 调试产物/douyin-direct/{原始题号}/{discovery|new-session|before-send}/
 调试产物/run.json
 调试产物/events.jsonl
-调试产物/supervisor.json
 调试产物/repairs/{请求ID}/{request.json,screen.png,screen.xml,observation.json}
 ```
 

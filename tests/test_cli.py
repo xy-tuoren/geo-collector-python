@@ -293,3 +293,26 @@ def test_per_serial_lease_blocks_same_device_across_rule_dirs_but_allows_other_d
         # A different serial uses its own lease and can run concurrently.
         out = cli.execute(args("doctor", "--serial", "other-device", "--output", str(tmp_path / "out")))
         assert out["serial"] == "other-device" and connected == ["other-device"]
+
+
+def test_status_returns_compact_offline_summary_for_single_batch(tmp_path, monkeypatch):
+    monkeypatch.setattr(device, "Device", lambda **_: pytest.fail("status must be offline"))
+    run_dir = tmp_path / "batch_test"
+    write_json(run_dir / "调试产物" / "run.json", {
+        "status": "running",
+        "serial": "DEV-1",
+        "created_at": 1000.0,
+        "agent_requests": 1,
+        "tasks": [
+            {"entry": "xiaohe", "index": 1, "text": "题一", "status": "complete", "phase": "done", "outcome": "captured",
+             "direct_submission": {"backtrack": [{"huge": "x" * 10000}]}},
+            {"entry": "douyin", "index": 1, "text": "题一", "status": "complete", "phase": "done", "outcome": "entry_not_found"},
+            {"entry": "toutiao", "index": 1, "text": "题一", "status": "running", "phase": "capture"},
+            {"entry": "douyin-direct", "index": 1, "text": "题一", "status": "pending", "phase": "start"},
+        ],
+    })
+    summary = cli.execute(args("status", str(run_dir)))
+    assert summary["mode"] == "batch" and summary["total"] == 4 and summary["done"] == 2
+    assert summary["captured"] == 1 and summary["entry_not_found"] == 1 and summary["pending"] == 2
+    assert summary["current"] == {"entry": "toutiao", "index": 1, "text": "题一", "phase": "capture", "status": "running"}
+    assert len(json.dumps(summary, ensure_ascii=False, separators=(",", ":"))) < 1000

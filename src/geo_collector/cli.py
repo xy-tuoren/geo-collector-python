@@ -22,7 +22,7 @@ def parser():
     root = argparse.ArgumentParser(description="Python 手机采集：规则自动运行，当前 Agent 按需修复，无额外模型配置。")
     root.add_argument("--version", action="version", version=f"geo-collect {package_version()}")
     commands = root.add_subparsers(dest="command", required=True)
-    for name in ("doctor", "inspect", "run", "resume", "recover", "supervise"):
+    for name in ("doctor", "inspect", "run", "resume", "recover"):
         command = commands.add_parser(name)
         command.add_argument("--serial")
         command.add_argument("--adb")
@@ -31,12 +31,6 @@ def parser():
             command.add_argument("--output", type=Path, default=Path("captures/inspect"))
         else:
             command.add_argument("--events", action="store_true", help="将逐步事件输出到stderr；默认仅保存本地日志")
-            command.add_argument("--agent", choices=["none", "codex"], default="codex" if name == "supervise" else "none",
-                                 help="仅未知页面调用已有Codex CLI；正常采集不调用模型")
-            command.add_argument("--max-agent-calls", type=int, default=12, help="同一批次累计AI调用上限，恢复时不清零")
-            command.add_argument("--max-agent-calls-per-task", type=int, default=4, help="同一道题累计AI调用上限")
-            command.add_argument("--agent-timeout", type=int, default=120, help="单次AI调用超时秒数")
-            command.add_argument("--retry-agent-error", action="store_true", help="显式重试此前失败且未派发建议的AI调用，保留累计预算")
             command.add_argument("--repair", choices=["pause", "wait"], default="pause", help="未知页面默认退出并保存断点；wait供正在运行的Agent接管")
             command.add_argument("--wait-timeout", type=int, default=180)
             command.add_argument("--teach", action="append", default=[], help="强制由Agent示教指定步骤，如citation.expand")
@@ -147,6 +141,8 @@ def parser():
             command.add_argument("--offset", type=float, nargs=2, metavar=("X", "Y"))
     verify = commands.add_parser("verify")
     verify.add_argument("run_directory", type=Path)
+    status_cmd = commands.add_parser("status", help="离线输出精简批次或多机进度摘要（~300字节，供 Agent 省 token 同步进度）；不连接手机")
+    status_cmd.add_argument("run_directory", type=Path)
     stats = commands.add_parser("stats", help="按阶段统计实际耗时，区分稳定检测、整屏采集和恢复")
     stats.add_argument("run_directory", type=Path)
     commands.add_parser("goals", help="输出内置采集目标、不可降低的验收条件和Agent接管协议")
@@ -168,6 +164,7 @@ def parser():
     handoff = commands.add_parser("handoff", help="离线读取当前断点的精简现场，不连接手机")
     handoff.add_argument("run_directory", type=Path)
     handoff.add_argument("--limit", type=int, default=24, help="最多返回的节点候选数")
+    handoff.add_argument("--query", "-q", help="按关键字或正则检索当前现场节点与OCR行（替代直接读 observation.json）")
     devices = commands.add_parser("devices", help="列出当前连接的所有 ADB 手机及授权状态；不占用设备锁")
     devices.add_argument("--adb", help="指定 adb 路径")
     screen = commands.add_parser("screen", help="打开当前已连接手机的实时同步屏幕（支持多机自动平铺；缺少 scrcpy 时自动下载官方预编译包）")
@@ -244,6 +241,62 @@ def new_run(args):
                        for entry in dict.fromkeys(args.entry) for item in items]}
     write_json(directory / "调试产物" / "run.json", state)
     return directory, state
+
+
+def status_run(directory):
+    directory = Path(directory).resolve()
+    state = read_json(directory / "调试产物" / "run.json")
+    tasks = state.get("tasks", [])
+    by_entry = {}
+    current = None
+    captured = entry_not_found = pending = failed = needs_repair = 0
+    for task in tasks:
+        entry = task.get("entry", "unknown")
+        bucket = by_entry.setdefault(entry, {"total": 0, "captured": 0, "entry_not_found": 0, "pending": 0, "failed": 0, "needs_repair": 0})
+        bucket["total"] += 1
+        st = task.get("status")
+        outcome = task.get("outcome")
+        if st == "complete":
+            if outcome == "entry_not_found":
+                entry_not_found += 1
+                bucket["entry_not_found"] += 1
+            else:
+                captured += 1
+                bucket["captured"] += 1
+        elif st == "failed":
+            failed += 1
+            bucket["failed"] += 1
+        elif st == "needs_repair":
+            needs_repair += 1
+            bucket["needs_repair"] += 1
+            if current is None:
+                current = {"entry": entry, "index": task.get("index"), "text": task.get("text"), "phase": task.get("phase"), "status": st}
+        else:
+            pending += 1
+            bucket["pending"] += 1
+            if st == "running" and current is None:
+                current = {"entry": entry, "index": task.get("index"), "text": task.get("text"), "phase": task.get("phase"), "status": st}
+    now = state.get("finished_at") or time.time()
+    created = state.get("created_at")
+    elapsed = round(max(0.0, now - created), 1) if isinstance(created, (int, float)) else None
+    return {
+        "mode": "batch",
+        "run_directory": str(directory),
+        "status": state.get("status"),
+        "serial": state.get("serial"),
+        "elapsed_seconds": elapsed,
+        "total": len(tasks),
+        "done": captured + entry_not_found,
+        "captured": captured,
+        "entry_not_found": entry_not_found,
+        "pending": pending,
+        "failed": failed,
+        "needs_repair": needs_repair,
+        "agent_requests": state.get("agent_requests", 0),
+        "pending_request": state.get("pending_request"),
+        "current": current,
+        "by_entry": by_entry,
+    }
 
 
 def verify_run(directory):
@@ -459,7 +512,7 @@ def execute(args):
                             for key, platform in PLATFORMS.items()]}
     if args.command == "handoff":
         from .handoff import handoff_summary
-        return handoff_summary(args.run_directory, limit=args.limit)
+        return handoff_summary(args.run_directory, limit=args.limit, query=args.query)
     if args.command == "goals":
         from .goals import CONTRACT, ROLES
         return {**CONTRACT, "roles": sorted(ROLES),
@@ -476,10 +529,6 @@ def execute(args):
                     values.setdefault(row["event"], []).append(row["seconds"])
         result = {"timings": {key: {"samples": len(items), "median_seconds": round(statistics.median(items), 3)} for key, items in values.items()},
                   "agent_requests": state.get("agent_requests", 0), "recovery_actions": len(state.get("recovery_actions", []))}
-        ledger = directory / "调试产物" / "supervisor.json"
-        if ledger.exists():
-            from .supervisor import usage_summary
-            result["supervisor"] = usage_summary(read_json(ledger).get("calls", []))
         return result
     if args.command == "repair":
         return submit_repair(args.request, point=args.point, plan=read_json(args.plan) if args.plan else None,
@@ -528,6 +577,11 @@ def execute(args):
         from .screen import list_adb_devices
         adb_path, entries = list_adb_devices(adb=args.adb)
         return {"adb": adb_path, "devices": entries, "ready_count": sum(1 for item in entries if item["ready"])}
+    if args.command == "status":
+        from .fleet import is_fleet_directory, status_fleet
+        if is_fleet_directory(args.run_directory):
+            return status_fleet(args.run_directory)
+        return status_run(args.run_directory)
     if args.command == "verify":
         from .fleet import is_fleet_directory, verify_fleet
         if is_fleet_directory(args.run_directory):
@@ -564,21 +618,11 @@ def execute(args):
         from .fleet import is_fleet_directory, resume_fleet
         if is_fleet_directory(args.run_directory):
             return resume_fleet(args, args.run_directory)
-    agent_limits = None
-    if getattr(args, "agent", "none") == "codex":
-        if sys.platform == "win32":
-            raise ValueError("独立 Codex 观察器支持 macOS/Linux。Windows 请用普通 run/resume，由当前对话 Agent 接管。")
-        from .supervisor import SupervisorLimits
-        agent_limits = SupervisorLimits(max_calls=args.max_agent_calls,
-                                        max_calls_per_task=args.max_agent_calls_per_task,
-                                        timeout=args.agent_timeout)
-        if args.repair == "wait":
-            raise ValueError("--agent 已处理异常接管，请使用默认 --repair pause")
     from .device import Device
     directory, state = None, None
     if args.command == "run":
         directory, state = new_run(args)
-    elif args.command in {"resume", "recover", "teach", "supervise"}:
+    elif args.command in {"resume", "recover", "teach"}:
         directory = args.run_directory.resolve()
         state = read_json(directory / "调试产物" / "run.json")
         if args.serial and state.get("serial") and args.serial != state["serial"]:
@@ -630,17 +674,10 @@ def execute(args):
                     recover_current(device, RuleStore(rule_root), directory, state, args.action, args.reason)
                 store = RuleStore(rule_root)
 
-                def collect():
-                    run_questions(device, store, directory, state,
-                                  wait=args.wait_timeout if args.repair == "wait" else 0,
-                                  teach=sorted(set(args.teach) | set(state.get("teach", []))))
-                    return verify_run(directory)
-
-                if agent_limits is not None:
-                    from .agent_runtime import supervise_collection
-                    return supervise_collection(device, store, directory, state, resume=collect, limits=agent_limits,
-                                                retry_failed=args.retry_agent_error)
-                return collect()
+                run_questions(device, store, directory, state,
+                              wait=args.wait_timeout if args.repair == "wait" else 0,
+                              teach=sorted(set(args.teach) | set(state.get("teach", []))))
+                return verify_run(directory)
         finally:
             device.close()
 
@@ -665,10 +702,18 @@ def main(argv=None):
         if file.is_file():
             request = read_json(file)
             if request.get("run_directory") and request.get("sha256"):
-                handoff.update(next=["handoff", request["run_directory"]],
+                try:
+                    from .handoff import handoff_summary
+                    summary = handoff_summary(request["run_directory"], limit=16)
+                    if summary.get("pending"):
+                        handoff.update(summary)
+                except Exception:
+                    pass
+                handoff.update(status="needs_repair", request=str(file), exit_code=20,
+                               next=["handoff", request["run_directory"]],
                                preview=["repair", str(file), "--sha256", request["sha256"], "--preview"],
                                finish=["verify", request["run_directory"]])
-        print(json.dumps(handoff, ensure_ascii=False), flush=True)
+        print(json.dumps(handoff, ensure_ascii=False, separators=(",", ":")), flush=True)
         return 20
     except (RuntimeError, ValueError, OSError, KeyError) as error:
         print(json.dumps({"status": "failed", "error": str(error)}, ensure_ascii=False), flush=True)

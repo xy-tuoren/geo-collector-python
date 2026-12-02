@@ -1,11 +1,12 @@
 """Read-only Agent feedback from the request's frozen scene. Never calls a device or store."""
 from __future__ import annotations
 
-from .goals import BEFORE_SEND, SESSION_STEP, bind_roles, role_matches, validate_perception
-from .handoff import scene_candidates
 from pathlib import Path
+import re
 
-from .rules import apply_layout, locate
+from .goals import BEFORE_SEND, ROLES, SESSION_STEP, bind_roles, role_matches, validate_perception
+from .handoff import scene_candidates
+from .rules import apply_layout, locate, validate_recipe
 
 
 class OfflineRejection(ValueError):
@@ -13,13 +14,47 @@ class OfflineRejection(ValueError):
 
 
 def candidate_plan(request, observation, candidate, role):
-    from .supervisor import decision_plan
     inventory = {key: getattr(observation, key) for key in ('package', 'logical_size', 'physical_size', 'nodes', 'texts')}
     targets, candidates, _ = scene_candidates(request, inventory, limit=48)
-    prompt = {**request, 'candidates': candidates, 'uncertain': bool(request.get('uncertain_send') or request.get('uncertain_action'))}
-    decision = {'decision': 'perception' if role else 'tap', 'candidate': candidate, 'role': role,
-                'direction': None, 'distance': None, 'reason': '原始接管现场中的候选'}
-    return decision_plan(decision, {'targets': targets, 'prompt': prompt})
+    allowed = set(request.get('allowed_resolutions') or [])
+    if request.get('uncertain_send') or request.get('uncertain_action'):
+        raise ValueError('未确认动作只允许只读恢复')
+    if role:
+        if 'repair.perception' not in allowed:
+            raise ValueError('当前目标不允许页面识别')
+        if not isinstance(candidate, str) or candidate not in targets:
+            raise ValueError('只能选择当前现场中已观察的候选')
+        if role not in ROLES:
+            raise ValueError('页面角色不受支持')
+        target = targets[candidate]
+        if role == 'session_welcome':
+            if request.get('step') not in {SESSION_STEP, BEFORE_SEND}:
+                raise ValueError('欢迎卡角色只用于直接提问的新会话核验')
+            # The keyboard moves this heading vertically between boundary and send.
+            # Uniqueness plus the independent whole-card verifier disambiguates it.
+            target = {k: v for k, v in target.items() if k != 'region'}
+        elif role == 'session_divider':
+            if request.get('step') != BEFORE_SEND:
+                raise ValueError('分隔对照只用于直接提问发送前的只读核验')
+            target = {k: v for k, v in target.items() if k != 'region'}
+        elif role == 'products_entry':
+            from .capture import PRODUCT_ENTRY
+            row = next((item for item in candidates if item['id'] == candidate), {})
+            label = re.sub(r'\s+', '', str(row.get('label', ''))).rstrip('>›〉》»→')
+            if not re.fullmatch(PRODUCT_ENTRY, label):
+                raise ValueError('products_entry 只能绑定可见的全部或更多药品列表入口，不能以药品名、购买或指南替代')
+        plan = {'perception': {role: target}}
+    else:
+        if request.get('readonly') or not allowed & {'teach.explore', 'repair.explore'}:
+            raise ValueError('当前目标不允许导航动作')
+        if not isinstance(candidate, str) or candidate not in targets:
+            raise ValueError('只能选择当前现场中已观察的候选')
+        row = next((item for item in candidates if item['id'] == candidate), {})
+        if row.get('input'):
+            raise ValueError('接管不能聚焦输入框或自行发送')
+        plan = {'actions': [{'type': 'tap', 'target': targets[candidate]}], 'explore': True}
+    validate_recipe(plan)
+    return plan
 
 
 def _screen_check(request, scene):

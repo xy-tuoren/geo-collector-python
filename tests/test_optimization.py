@@ -29,6 +29,26 @@ def test_settle_uses_png_probes_and_one_full_observation(scale, logical_scale):
     assert engine.events[-1][0] == "frame_settled"
 
 
+def test_settle_uses_fast_ndarray_probes_bracketing_one_lossless_observe():
+    import numpy as np
+
+    phone = FakeDevice()
+    item = phone.observe()
+    capture, engine = fast_capture(phone)
+    capture.package = PACKAGE
+    capture.viewport = (0, 80, 360, 680)
+    frame = np.full((800, 360, 3), 240, dtype=np.uint8)
+    full, probes, adb_shots = [], [], []
+    phone.observe = lambda **kw: (full.append(1), item)[1]
+    phone.probe_image = lambda: (probes.append(1), frame)[1]
+    phone.screenshot = lambda: (adb_shots.append(1), item.png)[1]
+    settled = capture._settled()
+    assert settled.png == item.png
+    assert len(full) == 1 and len(probes) == 3 and len(adb_shots) == 0
+    assert engine.events[-1][0] == "frame_settled"
+    assert engine.events[-1][1]["method"] == "fast_probe_lossless_observe"
+
+
 def test_settle_rechecks_foreground_after_quiet_pixels():
     phone = FakeDevice()
     item = phone.observe()
@@ -222,3 +242,229 @@ def test_layout_check_can_resume_promotion_in_a_different_process(tmp_path):
     restarted = StepEngine(None, engine.store, engine.run_dir, read_json(engine.run_dir/'调试产物'/'run.json'))
     restarted.commit_layouts()
     assert read_json(file)['status'] == 'verified' and engine.store.get(PACKAGE, 'layout.answer_container')
+
+
+def test_post_check_uses_lightweight_command_and_parses_display_size(connected):
+    import base64
+    import io
+    from PIL import Image
+    import numpy as np
+    from geo_collector.device import DeviceError, _COMPOUND_STATE_CMD, _POST_STATE_CMD, _STATE_SEP
+    from geo_collector.images import stable
+
+    device, fake, _, _ = connected
+    pkg = fake.package
+    device._compound_state = True
+    device._fast_probe = True
+    shell_cmds = []
+
+    def compound_shell(args, timeout=10):
+        shell_cmds.append(args)
+        if args == ["sh", "-c", _COMPOUND_STATE_CMD]:
+            return SimpleNamespace(
+                output=_STATE_SEP.join([
+                    "deviceLocked=false",
+                    "mShowingLockscreen=false",
+                    f"  Window #0 Window{{abc u0 {pkg}/.MainActivity}}:\n",
+                    f"  Display: mDisplayId=0\n    init=720x1600 320dpi cur=720x1600\n  mCurrentFocus=Window{{abc u0 {pkg}/.MainActivity}}",
+                ]),
+                exit_code=0,
+            )
+        if args == ["sh", "-c", _POST_STATE_CMD]:
+            return SimpleNamespace(
+                output=_STATE_SEP.join([
+                    "mShowingLockscreen=false",
+                    f"  mCurrentFocus=Window{{abc u0 {pkg}/.MainActivity}}",
+                ]),
+                exit_code=0,
+            )
+        raise AssertionError(args)
+
+    fake.shell = compound_shell
+    buf = io.BytesIO()
+    Image.new("RGB", (720, 1600), "white").save(buf, "JPEG", quality=95)
+    raw_b64 = base64.b64encode(buf.getvalue()).decode("ascii")
+    fake.jsonrpc = SimpleNamespace(setConfigurator=lambda cfg: None, takeScreenshot=lambda s, q: raw_b64)
+
+    obs = device.observe()
+    assert obs.package == pkg and device._last_wm_size == (720, 1600)
+    assert shell_cmds == [["sh", "-c", _COMPOUND_STATE_CMD], ["sh", "-c", _POST_STATE_CMD]]
+    probe = device.probe_image()
+    assert isinstance(probe, np.ndarray) and probe.shape == (1600, 720, 3)
+    assert stable(probe, obs.png)
+
+    # Post-check must still reject locked screen immediately.
+    fake.shell = lambda args, timeout=10: SimpleNamespace(
+        output=_STATE_SEP.join(["mShowingLockscreen=true", f"mCurrentFocus=Window{{abc u0 {pkg}/.MainActivity}}"]),
+        exit_code=0,
+    )
+    with pytest.raises(DeviceError, match="锁定"):
+        device._state(post_check=True)
+
+
+def test_position_reuses_verified_no_bubble_top_when_unchanged():
+    phone = FakeDevice()
+    obs = phone.observe(ocr=True)
+    capture, _ = fast_capture(phone)
+    capture.package = PACKAGE
+    capture.viewport = (0, 80, 360, 680)
+    capture._search_source = lambda q: Path("/tmp/source")
+    top_calls = []
+    saved_target = {"bounds": capture.viewport, "method": "search_entry_and_verified_answer_top", "question_visible": False}
+    capture._top = lambda cur, q: (top_calls.append(1), (cur, saved_target))[1]
+    out, target = capture._position(obs, "不存在的气泡问题", verified_top=(obs, saved_target))
+    assert out is obs and target == saved_target and top_calls == []
+    # When viewport pixels change (e.g. citation expansion), _position re-runs _top.
+    phone.offset += 200
+    changed = phone.observe(ocr=True)
+    out2, _ = capture._position(changed, "不存在的气泡问题", verified_top=(obs, saved_target))
+    assert len(top_calls) == 1
+
+
+def test_xiaohe_450_clean_session_and_open_defaults():
+    import io
+    from PIL import Image
+    from geo_collector.device import Observation
+    from geo_collector.platforms import xiaohe
+
+    buf = io.BytesIO()
+    Image.new("RGB", (1080, 2400), (255, 255, 255)).save(buf, "PNG")
+    nodes = [
+        {"package": xiaohe.PACKAGE, "text": "小荷AI医生", "description": "", "class_name": "android.widget.TextView", "bounds": (180, 120, 420, 180), "enabled": True},
+        {"package": xiaohe.PACKAGE, "text": "", "description": "更多功能", "class_name": "android.widget.Button", "bounds": (930, 120, 1040, 180), "enabled": True},
+        {"package": xiaohe.PACKAGE, "text": "", "description": "临时咨询", "class_name": "android.view.View", "bounds": (50, 199, 270, 288), "enabled": True},
+        {"package": xiaohe.PACKAGE, "text": "", "description": "本人，咨询人档案", "class_name": "android.view.View", "bounds": (276, 199, 474, 288), "enabled": True},
+        {"package": xiaohe.PACKAGE, "text": "", "description": "", "class_name": "android.widget.EditText", "bounds": (180, 2240, 820, 2340), "enabled": True},
+    ]
+    obs = Observation(buf.getvalue(), "<hierarchy/>", xiaohe.PACKAGE, xiaohe.PACKAGE + ".MainActivity",
+                      (1080, 2400), (1080, 2400), "4.5.0", nodes)
+    assert xiaohe.clean_session(obs)
+    recorded = {}
+    class StubEngine:
+        def observe(self):
+            return obs
+        def perform(self, step, goal, package, postcondition, **kwargs):
+            recorded["step"] = step
+            recorded["defaults"] = kwargs["defaults"]
+    xiaohe.open(StubEngine(), {"text": "测试"})
+    assert recorded["step"] == "xiaohe.new_session"
+    assert any(
+        len(d["actions"]) == 2
+        and d["actions"][0]["target"]["value"] == "更多功能"
+        and d["actions"][1]["target"]["value"] == "新对话"
+        for d in recorded["defaults"]
+    )
+
+
+def test_lazy_ocr_and_status_bar_immune_ocr_cache(connected):
+    import io
+    from PIL import Image, ImageDraw
+    import numpy as np
+
+    device, _, _, frames = connected
+    ocr_calls = []
+    device._ocr = lambda data, **kwargs: (
+        ocr_calls.append(1),
+        SimpleNamespace(boxes=[[[30, 200], [180, 200], [180, 240], [30, 240]]], txts=["正文内容"], scores=[0.99]),
+    )[1]
+    base = Image.new("RGB", (720, 1600), (245, 245, 245))
+    buf1 = io.BytesIO()
+    base.save(buf1, "PNG")
+    frames["png"] = buf1.getvalue()
+
+    # ocr="lazy" does not invoke OCR until .texts is read.
+    lazy_obs = device.observe(ocr="lazy")
+    assert ocr_calls == []
+    assert lazy_obs.package == "com.example.capture"
+    assert lazy_obs.texts == [{"text": "正文内容", "confidence": 0.99, "bounds": (30, 200, 180, 240)}]
+    assert len(ocr_calls) == 1
+
+    # Inject a systemui status bar node [0,0,720,60]; changing status bar pixels must hit body cache.
+    lazy_obs.nodes.append({"package": "com.android.systemui", "text": "12:00", "description": "",
+                           "resource_id": "com.android.systemui:id/status_bar", "class_name": "android.widget.FrameLayout",
+                           "bounds": (0, 0, 720, 60), "clickable": False, "scrollable": False, "focused": False, "enabled": True})
+    device._ocr_cache.clear()
+    ocr_calls.clear()
+    device.recognize(lazy_obs)
+    assert len(ocr_calls) == 1
+
+    clock_tick = base.copy()
+    ImageDraw.Draw(clock_tick).rectangle((500, 10, 680, 45), fill=(20, 20, 20))
+    buf2 = io.BytesIO()
+    clock_tick.save(buf2, "PNG")
+    ticked_obs = replace(lazy_obs, png=buf2.getvalue(), texts=[])
+    device.recognize(ticked_obs)
+    assert len(ocr_calls) == 1
+    assert ticked_obs.texts == [{"text": "正文内容", "confidence": 0.99, "bounds": (30, 200, 180, 240)}]
+
+    # Changing pixels below the status bar invalidates body cache and re-runs OCR.
+    body_changed = clock_tick.copy()
+    ImageDraw.Draw(body_changed).rectangle((40, 300, 300, 360), fill=(10, 10, 10))
+    buf3 = io.BytesIO()
+    body_changed.save(buf3, "PNG")
+    changed_obs = replace(lazy_obs, png=buf3.getvalue(), texts=[])
+    device.recognize(changed_obs)
+    assert len(ocr_calls) == 2
+
+    # Direct two-probe _settled() skips a 3rd probe when probe matches lossless PNG.
+    phone = FakeDevice()
+    item = phone.observe()
+    capture, _ = fast_capture(phone)
+    capture.package = PACKAGE
+    capture.viewport = (0, 80, 360, 680)
+    matching_rgb = np.asarray(Image.open(io.BytesIO(item.png)).convert("RGB"), dtype=np.uint8)
+    probes = []
+    phone.observe = lambda **kw: item
+    phone.probe_image = lambda: (probes.append(1), matching_rgb)[1]
+    assert capture._settled().png == item.png
+    assert len(probes) == 2
+
+
+def test_standalone_headerless_welcome_card_and_obfuscated_search_resilience():
+    import io
+    from PIL import Image, ImageDraw
+    from geo_collector.images import _image, _png
+    from geo_collector.platforms import douyin_direct as direct
+    from geo_collector.platforms.common import edit
+    from test_douyin_direct import DirectPhone
+    from test_toutiao import ToutiaoPhone
+
+    # 1. Headerless standalone welcome card (Douyin >=41.x style, no inline divider, no AI医生 row).
+    phone = DirectPhone(stage="chat")
+    phone.marker = False
+    o = phone.observe()
+    im = _image(o.png).copy()
+    draw = ImageDraw.Draw(im)
+    draw.rectangle((0, 620, 720, 1370), fill=(243, 243, 244))
+    draw.rounded_rectangle((24, 650, 680, 1020), radius=18, fill="white")
+    body = (0, 635, 720, 1035)
+    nodes = [*o.nodes, {**o.nodes[0], "bounds": body, "class_name": "android.view.ViewGroup"}]
+    lines = [
+        ("你好，我是小荷健康推出的AI健康咨询助手，", (45, 680, 650, 713)),
+        ("可以为你提供全天24小时的健康帮助，快来和我对话吧！", (45, 738, 655, 773)),
+        ("你可以这样问我：", (45, 805, 240, 837)),
+        ("·小肚子胀胀的怎么回事", (45, 875, 360, 909)),
+        ("·便秘怎么快速排便", (45, 946, 320, 980)),
+    ]
+    texts = [t for t in o.texts if t["text"] != "已开始新会话"]
+    for label, bounds in lines:
+        l, t, r, b = bounds
+        draw.rectangle((l + 2, t + 3, r - 2, b - 4), fill=(68, 68, 70))
+        texts.append({"text": label, "bounds": bounds, "confidence": .99})
+    headerless = replace(o, nodes=nodes, texts=texts, png=_png(im))
+    assert direct.clean_session(headerless)
+    assert direct.session_evidence(headerless) == "welcome"
+
+    # Extra user bubble below card must immediately fail clean_session.
+    im_bad = _image(headerless.png).copy()
+    ImageDraw.Draw(im_bad).rectangle((480, 1080, 690, 1140), fill=(40, 200, 160))
+    assert not direct.clean_session(replace(headerless, png=_png(im_bad)))
+
+    # 2. Toutiao search input remains editable even if resource_id is re-obfuscated to :id/zz9.
+    tp = ToutiaoPhone()
+    tp.stage, tp.focused = "search", True
+    tobs = tp.observe()
+    field = next(n for n in tobs.nodes if n["resource_id"].endswith(":id/d0"))
+    field.update(resource_id="com.ss.android.article.news:id/zz9", text="搜索框，新版本测试词", class_name="", clickable=True)
+    selected = edit(tobs, "toutiao", focused=True)
+    assert selected is not None and selected["text"] == "新版本测试词"

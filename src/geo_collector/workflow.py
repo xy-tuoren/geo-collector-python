@@ -83,8 +83,26 @@ def _input_and_send(engine, task):
             raise DeviceError("发送前原题或唯一聚焦输入框已变化，未执行发送。")
         _phase(engine, task, "submitting")
 
+    confirm_started_at = [0.0]
+    confirm_tried = [False]
+
+    def post_send_check(current):
+        if _sent(current, task):
+            return True
+        if (not confirm_tried[0]
+                and task.get("phase") == "submitting"
+                and callable(confirm := getattr(platform, "confirm_submission", None))
+                and getattr(platform, "auto_scrolled_after_send", lambda o, t: False)(current, task)):
+            if confirm_started_at[0] == 0.0:
+                confirm_started_at[0] = time.monotonic()
+            if time.monotonic() - confirm_started_at[0] >= 1.2:
+                confirm_tried[0] = True
+                confirmed = confirm(engine, task, current)
+                return _sent(confirmed, task)
+        return False
+
     engine.perform(entry + ".send", "提交已经完整回读的问题，并确认该完整问题已出现", package,
-                   lambda current: _sent(current, task), defaults=platform.send_defaults(), hints=platform.SEND_HINTS,
+                   post_send_check, defaults=platform.send_defaults(), hints=platform.SEND_HINTS,
                    risk="send", force=True, before_action=before_send)
     _phase(engine, task, "submitted")
 

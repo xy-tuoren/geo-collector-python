@@ -51,10 +51,18 @@ def install_reference() -> str:
     return ref.read_text(encoding="utf-8")
 
 
+def repair_reference() -> str:
+    ref = files("geo_collector").joinpath("skill_references/repair.md")
+    if not ref.is_file():
+        ref = Path(__file__).resolve().parents[2] / ".agents/skills/geo-collector/references/repair.md"
+    return ref.read_text(encoding="utf-8")
+
+
 def _bundled_skill_files() -> dict[str, bytes]:
     return {
         "SKILL.md": agent_guide().encode("utf-8"),
         "references/install.md": install_reference().encode("utf-8"),
+        "references/repair.md": repair_reference().encode("utf-8"),
     }
 
 

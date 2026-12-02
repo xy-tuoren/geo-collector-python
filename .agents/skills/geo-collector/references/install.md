@@ -66,7 +66,6 @@ geo-collect upgrade                    # 官方 PyPI
   - `adbutils` 自带 ADB；若系统找不到设备，安装手机厂商的 Android USB 驱动或确认使用支持数据传输的 USB 线。
   - 若 `onnxruntime` 导入报错，安装 Microsoft Visual C++ 运行库：`winget install Microsoft.VCRedist.2015+.x64`。
   - PowerShell 5 不支持 `&&`，两条命令请分行执行。
-  - Windows 异常接管由当前对话 Agent 完成；独立的 `--agent codex` / `supervise` 仅支持 macOS 与 Linux。
 
 ## 3. 安卓手机准备清单
 

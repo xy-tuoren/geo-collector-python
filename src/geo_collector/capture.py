@@ -1,6 +1,7 @@
 """One-way answer capture; actions never submit or replace a question."""
 from __future__ import annotations
 
+from difflib import SequenceMatcher
 from pathlib import Path
 import re
 import time
@@ -80,6 +81,20 @@ def _ocr(observation):
     return [line for line in observation.texts if line.get("confidence", 0) >= .78]
 
 
+def _bubble_ocr(observation, box):
+    """Lines inside a verified coloured bubble; include wrapped tails lowered by dashed entity underlines."""
+    lines = [
+        line for line in observation.texts
+        if line.get("confidence", 0) >= .65
+        and box[0] <= line["bounds"][0] < line["bounds"][2] <= box[2]
+        and box[1] <= line["bounds"][1] < line["bounds"][3] <= box[3]
+    ]
+    if not any(line.get("confidence", 0) >= .78 for line in lines):
+        return []
+    lines.sort(key=lambda line: (line["bounds"][1], line["bounds"][0]))
+    return lines
+
+
 def answer_viewport(observation):
     """Physical viewport from actual input/scroll bounds and fixed headers."""
     if guide_visible(observation):
@@ -107,8 +122,14 @@ def answer_viewport(observation):
             and any(node.get("resource_id", "").endswith(":id/title") and _label(node) == "小荷AI医生"
                     and node["bounds"][3] < lh * .12 for node in nodes)
             and any(node.get("class_name", "").endswith("EditText") and node["bounds"][1] > lh * .70 for node in nodes)):
+        has_branded_title = any(
+            (node.get("resource_id") == observation.package + ":id/title" or "BrowserActivity" in observation.activity)
+            and _label(node) == "小荷AI医生" and node["bounds"][3] <= lh * .12
+            for node in nodes
+        )
         webs = [node["bounds"] for node in nodes if node.get("class_name") == "android.webkit.WebView"
-                and _label(node) == "小荷AI医生" and node["bounds"][2] - node["bounds"][0] >= lw * .90
+                and (_label(node) == "小荷AI医生" or (_label(node) == "" and has_branded_title))
+                and node["bounds"][2] - node["bounds"][0] >= lw * .90
                 and node["bounds"][3] - node["bounds"][1] >= lh * .50]
         # The legacy Toutiao notice belongs directly below its WebView header;
         # matching prose farther inside the answer is not a crop boundary.
@@ -188,7 +209,10 @@ def question_bubble(observation, question, viewport):
         raise CaptureError("问题不能为空")
     boundary = session_boundary(observation, viewport)
     content_top = boundary[3] if boundary else viewport[1]
-    latest_first = observation.package == "com.ss.android.ugc.aweme" and "miniapp" in observation.activity.lower()
+    latest_first = (
+        observation.package == "com.aurora.xiaohe.aidoctor"
+        or (observation.package == "com.ss.android.ugc.aweme" and "miniapp" in observation.activity.lower())
+    )
     learned = sorted(role_nodes(observation, "question"), key=lambda node: node["bounds"][1], reverse=latest_first)
     for node in learned:
         box = map_bounds(node["bounds"], observation.logical_size, observation.physical_size)
@@ -201,9 +225,7 @@ def question_bubble(observation, question, viewport):
                and n["bounds"][2] > node["bounds"][0] and n["bounds"][1] < node["bounds"][3]
                and n["bounds"][3] > node["bounds"][1] for n in observation.nodes):
             continue
-        lines = [line for line in _ocr(observation) if box[0] <= line["bounds"][0] < line["bounds"][2] <= box[2]
-                 and box[1] <= line["bounds"][1] < line["bounds"][3] <= box[3]]
-        lines.sort(key=lambda line: (line["bounds"][1], line["bounds"][0]))
+        lines = _bubble_ocr(observation, box)
         text = "".join(_label(line) for line in lines)
         if _exact_question(text) == expected:
             return {"bounds": tuple(map(int, box)), "text_bounds": tuple(map(int, box)), "method": "learned_question_role_and_exact_ocr"}
@@ -225,9 +247,7 @@ def question_bubble(observation, question, viewport):
             continue
         if area[start:end, xx.min():xx.max() + 1].mean() < .58:
             continue
-        lines = [line for line in _ocr(observation) if line["bounds"][0] >= box[0]
-                 and line["bounds"][1] >= box[1] and line["bounds"][2] <= box[2] and line["bounds"][3] <= box[3]]
-        lines.sort(key=lambda line: (line["bounds"][1], line["bounds"][0]))
+        lines = _bubble_ocr(observation, box)
         if _exact_question("".join(_label(line) for line in lines)) == expected:
             return {"bounds": box, "text_bounds": (min(line["bounds"][0] for line in lines), min(line["bounds"][1] for line in lines), max(line["bounds"][2] for line in lines), max(line["bounds"][3] for line in lines)), "method": "exact_ocr_and_coloured_bubble"}
     return None
@@ -258,9 +278,7 @@ def latest_user_bubble(observation, viewport):
         if not clipped and end - start < observation.physical_size[1] * .014:
             continue
         box = (int(xx.min()) + left, int(start + top), int(xx.max()) + left + 1, int(end + top))
-        lines = sorted((line for line in _ocr(observation) if box[0] <= line["bounds"][0] < line["bounds"][2] <= box[2]
-                        and box[1] <= line["bounds"][1] < line["bounds"][3] <= box[3]),
-                       key=lambda line: (line["bounds"][1], line["bounds"][0]))
+        lines = _bubble_ocr(observation, box)
         text_box = (min(line["bounds"][0] for line in lines), min(line["bounds"][1] for line in lines),
                     max(line["bounds"][2] for line in lines), max(line["bounds"][3] for line in lines)) if lines else box
         return {"bounds": box, "text_bounds": text_box, "text": "".join(_label(line) for line in lines),
@@ -641,11 +659,27 @@ def product_state(observation, viewport, pending=False, image_evidence=False, te
         full_width_name = any(normalized(_label(node)) in aligned and node["bounds"][2] - node["bounds"][0] >= observation.logical_size[0] * .65
                               for node in observation.nodes if _label(node) and node.get("package") in ("", observation.package))
         text_only = not image_boxes and (text_only_evidence or len(aligned) >= 2 and full_width_name)
-        if not purchases:
+        card_anchors = purchases or [
+            candidate for other, candidate in visible
+            if box[3] <= candidate[1] < box[3] + observation.physical_size[1] * .40
+            and candidate[3] <= viewport[3]
+            and (re.search(r"参考价\s*\d|[¥￥]\s*\d", other.strip())
+                 or re.fullmatch(r"处方药|非处方药|OTC|医保[甲乙丙]类", other.strip(), re.I))
+        ]
+        if not card_anchors:
             return {"present": True, "mode": "inline", "complete": False, "first_item_confirmed": False, "images_ready": images_ready,
                     "image_regions_checked": len(image_boxes), "text_only": text_only, "pending": True}
-        last = max(candidate[3] for candidate in purchases)
-        item_seen = any(other.strip() not in ("参考药品", "推荐药品", "去购买") and len(other.strip()) >= 2 and box[3] < candidate[1] < last for other, candidate in visible)
+        last = max(candidate[3] for candidate in card_anchors)
+        if not purchases and image_boxes:
+            last = max(last, max((candidate[3] for candidate in image_boxes
+                                  if candidate[1] >= box[3] and candidate[3] <= viewport[3] and candidate[1] < last), default=last))
+        item_seen = any(
+            other.strip() not in ("参考药品", "推荐药品", "去购买")
+            and not re.fullmatch(r"处方药|非处方药|OTC|医保[甲乙丙]类", other.strip(), re.I)
+            and not re.match(r"^(?:参考价|[¥￥]|[0-9]+(?:\.[0-9]+)?\s*(?:mg|ml|g|片|粒|袋|支|盒)(?:\W|$))", other.strip(), re.I)
+            and len(normalized(other)) >= 2 and box[3] < candidate[1] < last
+            for other, candidate in visible
+        )
         image_boxes = [candidate for candidate in image_boxes if candidate[3] <= last]
         ready = images_ready and (bool(image_boxes) or image_evidence or text_only)
         return {"present": True, "mode": "inline", "complete": item_seen and ready, "first_item_confirmed": item_seen, "images_ready": ready,
@@ -755,6 +789,10 @@ def _product_image_boxes(observation, viewport, *, canvas_cards=False):
                 top = box[1] + (bh - side) // 2
                 candidates.add((left, top, left + side, top + side))
         # Douyin cards use the repeated name and CTA to bound a larger photo.
+        homoglyphs = str.maketrans("奧膠腸顆劑藥黴浴", "奥胶肠颗剂药霉溶")
+        def _fold(value):
+            return normalized(value).translate(homoglyphs)
+
         for node in observation.nodes:
             if node.get("package") not in ("", observation.package) or _label(node) or node.get("class_name") != "android.view.ViewGroup":
                 continue
@@ -765,12 +803,16 @@ def _product_image_boxes(observation, viewport, *, canvas_cards=False):
                 continue
             names = [line for line in labels if 0 <= box[1] - line["bounds"][3] <= ph * .06
                      and len(normalized(_label(line))) >= 2]
+            inside = sorted([line for line in observation.texts if line.get("confidence", 0) >= .50
+                             and box[0] <= line["bounds"][0] < line["bounds"][2] <= box[2]
+                             and box[1] + bh * .35 <= line["bounds"][1] < line["bounds"][3] <= box[1] + bh * .85],
+                            key=lambda line: (line["bounds"][1], line["bounds"][0]))
+            buttons = [line for line in labels if re.fullmatch(r"查看说明书|药物指南", _label(line))
+                       and box[0] <= line["bounds"][0] < line["bounds"][2] <= box[2]
+                       and box[1] + bh * .65 <= line["bounds"][1] < line["bounds"][3] <= box[3]]
+            matched_card = False
             for name in names:
-                inside = sorted([line for line in observation.texts if line.get("confidence", 0) >= .50
-                                 and box[0] <= line["bounds"][0] < line["bounds"][2] <= box[2]
-                                 and box[1] + bh * .35 <= line["bounds"][1] < line["bounds"][3] <= box[1] + bh * .85],
-                                key=lambda line: (line["bounds"][1], line["bounds"][0]))
-                repeats, expected = [], normalized(_label(name))
+                repeats, expected = [], _fold(_label(name))
                 for index, line in enumerate(inside):
                     if line.get("confidence", 0) < .78:
                         continue
@@ -779,19 +821,42 @@ def _product_image_boxes(observation, viewport, *, canvas_cards=False):
                         if previous and (part["bounds"][1] - previous["bounds"][3] > ph * .016
                                          or abs(part["bounds"][0] - line["bounds"][0]) > pw * .025):
                             break
-                        combined += normalized(_label(part))
-                        if combined == expected or (_label(part).rstrip().endswith(("...", "…")) and expected.startswith(combined)):
+                        combined += _fold(_label(part))
+                        exact_or_ellipsis = (
+                            combined == expected
+                            or (_label(part).rstrip().endswith(("...", "…")) and expected.startswith(combined))
+                        )
+                        fuzzy_cjk = (
+                            len(expected) >= 4
+                            and abs(len(combined) - len(expected)) <= 1
+                            and SequenceMatcher(None, combined, expected).ratio() >= .78
+                        )
+                        if exact_or_ellipsis or fuzzy_cjk:
                             repeats.append(line)
                             break
-                        if not expected.startswith(combined):
+                        if not expected.startswith(combined) and len(combined) >= len(expected) + 1:
                             break
                         previous = part
                 for repeated in repeats:
-                    buttons = [line for line in labels if re.fullmatch(r"查看说明书|药物指南", _label(line))
-                               and box[0] <= line["bounds"][0] < line["bounds"][2] <= box[2]
-                               and repeated["bounds"][3] < line["bounds"][1] < line["bounds"][3] <= box[3]]
+                    valid_buttons = [btn for btn in buttons if repeated["bounds"][3] < btn["bounds"][1]]
                     photo_bottom = repeated["bounds"][1] - bw * .02
-                    if buttons and .6 <= bw / max(photo_bottom - box[1], 1) <= 1.7:
+                    if valid_buttons and .6 <= bw / max(photo_bottom - box[1], 1) <= 1.7:
+                        candidates.add((box[0], box[1], box[2], int(photo_bottom)))
+                        matched_card = True
+            if not matched_card and buttons and box[1] - viewport[1] <= ph * .05:
+                # Top card whose section heading scrolled above the drawer header:
+                # use the left-aligned card title between the square photo and CTA.
+                btn_top = min(btn["bounds"][1] for btn in buttons)
+                titles = [
+                    line for line in inside
+                    if line.get("confidence", 0) >= .78
+                    and box[1] + bh * .42 <= line["bounds"][1] <= btn_top - bh * .12
+                    and line["bounds"][0] - box[0] <= bw * .15
+                    and len(normalized(_label(line))) >= 2
+                ]
+                if titles:
+                    photo_bottom = titles[0]["bounds"][1] - bw * .02
+                    if .6 <= bw / max(photo_bottom - box[1], 1) <= 1.7:
                         candidates.add((box[0], box[1], box[2], int(photo_bottom)))
     return sorted(candidates, key=lambda box: (box[1], box[0]))
 
@@ -1003,7 +1068,14 @@ class AnswerCapture:
 
     def _settled(self, initial=None, *, deadline=None):
         started = self._clock()
-        current = self._dismiss_guide(initial).png if initial is not None else self.device.screenshot()
+        probe_fn = getattr(self.device, "probe_image", None)
+        fast_probe = callable(probe_fn)
+        if fast_probe:
+            if initial is not None:
+                self._dismiss_guide(initial)
+            current = probe_fn()
+        else:
+            current = self._dismiss_guide(initial).png if initial is not None else self.device.screenshot()
         expires = deadline if deadline is not None else started + self.settle_seconds
         probes, observations = 1, 0
         extended = deadline is not None
@@ -1016,30 +1088,45 @@ class AnswerCapture:
                 extended = True
                 expires = self._clock() + self.settle_seconds
                 self.engine.log("frame_settle_extended", seconds=round(self._clock() - started, 3), png_probes=probes)
-            self._sleep(.25)
-            probe = self.device.screenshot()
+            self._sleep(.15 if fast_probe else .25)
+            probe = probe_fn() if fast_probe else self.device.screenshot()
             probes += 1
-            if not stable(current, probe, bounds=self.viewport):
+            if type(current) is not type(probe) or not stable(current, probe, bounds=self.viewport):
                 current = probe
                 continue
-            # ADB PNG → guarded hierarchy + final ADB PNG. The final observation
-            # still verifies app, lock, rotation and both coordinate spaces.
+            # Fast probes (or ADB PNGs) confirm quiet pixels; final observation always
+            # captures lossless ADB PNG + guarded hierarchy + geometry checks.
             after = self._observe()
             observations += 1
-            if stable(probe, after.png, bounds=self.viewport):
+            if fast_probe:
+                if stable(probe, after.png, bounds=self.viewport):
+                    pair_ok = True
+                    next_current = probe
+                else:
+                    confirm = probe_fn()
+                    probes += 1
+                    pair_ok = type(probe) is type(confirm) and stable(probe, confirm, bounds=self.viewport)
+                    next_current = confirm
+                method = "fast_probe_lossless_observe"
+            else:
+                pair_ok = stable(probe, after.png, bounds=self.viewport)
+                next_current = after.png
+                method = "adb_png_hierarchy_png"
+            if pair_ok:
                 self.device.recognize(after)
                 if hasattr(self.engine, "decorate"):
                     after = self.engine.decorate(after)
                 if not guide_visible(after):
                     self.engine.log("frame_settled", seconds=round(self._clock() - started, 3),
                                     png_probes=probes, full_observations=observations,
-                                    method="adb_png_hierarchy_png", stable_pairs=2)
+                                    method=method, stable_pairs=2)
                     return after
                 after = self._dismiss_guide(after)
-            current = after.png
+                next_current = probe_fn() if fast_probe else after.png
+            current = next_current
         raise CaptureError("回答视口持续变化，无法取得稳定无损帧")
 
-    def _swipe(self, direction, fraction=.43, alternate=False, *, duration=.4):
+    def _swipe(self, direction, fraction=.43, alternate=False, *, duration=.32):
         left, top, right, bottom = self.viewport
         height = bottom - top
         x = left + (right - left) * (.68 if alternate else .84)
@@ -1063,9 +1150,23 @@ class AnswerCapture:
         quiet_since, unchanged = self._clock(), 0
         content_seen = _answer_content_visible(current, self.viewport, question)
         direct = self.engine.state.get("entry") == "douyin-direct"
+        probe_fn = getattr(self.device, "probe_image", None)
+        fast_seek = callable(probe_fn) and not direct
         end_observations = [self._save("tail-initial", current)] if direct else []
         while self._clock() < deadline:
-            self._swipe("down", .65, unchanged > 0)
+            if fast_seek and unchanged == 0:
+                before_probe = probe_fn()
+                for hop in range(4):
+                    if self._clock() >= deadline:
+                        break
+                    self._swipe("down", .68, hop % 2 == 1)
+                    self._sleep(.18)
+                    after_probe = probe_fn()
+                    if type(before_probe) is type(after_probe) and stable(before_probe, after_probe, bounds=self.viewport):
+                        break
+                    before_probe = after_probe
+            else:
+                self._swipe("down", .65, unchanged > 0)
             after = self._settled(deadline=deadline)
             if network_error_visible(after):
                 after = self._recover_network(after)
@@ -1085,7 +1186,7 @@ class AnswerCapture:
                 self._direct_tail_ready = self.engine.state.get("entry") == "douyin-direct"
                 self._direct_end_observations = end_observations[-3:]
                 return current
-            self._sleep(.4)
+            self._sleep(.2)
         raise CaptureError("未确认实际回答正文、仍在生成或未证明真实到底，拒绝提前采集")
 
     def _direct_identity_verified(self, question):
@@ -1173,11 +1274,18 @@ class AnswerCapture:
             raise CaptureError("导航后首屏未保留完整原题，不能开始正式截图")
         return current, question_bubble(current, question, self.viewport)
 
-    def _position(self, current, question):
+    def _position(self, current, question, *, verified_top=None):
         direct = self.engine.state.get("entry") == "douyin-direct"
         if direct and not self._direct_identity_verified(question):
             raise CaptureError("直接入口原题定位缺少本次发送证据")
         if not question_bubble(current, question, self.viewport) and self._search_source(question):
+            if verified_top is not None:
+                saved_obs, saved_target = verified_top
+                if (saved_target.get("question_visible") is False
+                        and current.package == saved_obs.package
+                        and (tuple(current.logical_size), tuple(current.physical_size)) == (tuple(saved_obs.logical_size), tuple(saved_obs.physical_size))
+                        and stable(self._region(saved_obs), self._region(current))):
+                    return current, saved_target
             current, target = self._top(current, question)
             if target.get("question_visible") is False:
                 return current, target
@@ -1726,6 +1834,7 @@ class AnswerCapture:
                 reuse = (prepared.get("stage", "citations") == "citations"
                          and prior.logical_size == current.logical_size and prior.physical_size == current.physical_size
                          and stable(prior.png, current.png, bounds=self.viewport) and current_question is not None)
+            top_verified = None
             if reuse:
                 self.engine.log("capture_preparation_resumed", generation_rescan=False, top_rescan=False)
             else:
@@ -1767,10 +1876,12 @@ class AnswerCapture:
                             "identity": identity, "stage": "question", "observation": self._save("generation-confirmed", current),
                             "viewport_physical": list(self.viewport)}
                         self.engine.save()
+                top_verified = None
                 if not reused_direct:
                     self.engine.state["capture_objective"] = "capture.question_top"
                     self._question_method_used = False
-                    current, _ = self._question_start(current, question)
+                    current, top_target = self._question_start(current, question)
+                    top_verified = (current, top_target)
                     if self._question_method_used and not self.engine.state["capture_preparation"].get("question_confirmed"):
                         # A route may have left a different answer. Its old generation
                         # evidence cannot certify the answer whose exact question we just found.
@@ -1785,7 +1896,8 @@ class AnswerCapture:
                             "observation": self._save("generation-confirmed", current), "viewport_physical": list(self.viewport)}
                         self.engine.state["capture_objective"] = "capture.question_top"
                         self.engine.save()
-                        current, _ = self._question_start(current, question)
+                        current, top_target = self._question_start(current, question)
+                        top_verified = (current, top_target)
             saved_cd = prepared.get("citation_details") if isinstance(prepared, dict) and prepared.get("identity") == identity else None
             self.engine.state["capture_preparation"] = {
                 "identity": identity, "stage": "citations", "observation": self._save("prepared-top", current),
@@ -1800,7 +1912,7 @@ class AnswerCapture:
             self.engine.state["capture_objective"] = "citation.expand"
             current, citations = self._citations(current)
             current = self._refresh_answer_viewport(current)
-            current, target = self._position(current, question)
+            current, target = self._position(current, question, verified_top=top_verified)
             if citations["present"] and not citation_state(current, self.viewport, citations["header"]["canonical"])["expanded"]:
                 raise CaptureError("首帧位置调整后不能确认引用仍完整展开")
             self.engine.state["capture_preparation"] = {

@@ -297,6 +297,11 @@ def test_fleet_run_verify_and_resume_end_to_end(tmp_path, monkeypatch, capsys):
     verify_after = json.loads(capsys.readouterr().out)
     assert verify_after["complete"] is True and verify_after["tasks"] == 3 and verify_after["captured"] == 3
 
+    assert cli.main(["status", str(fleet_dir)]) == 0
+    fleet_status = json.loads(capsys.readouterr().out)
+    assert fleet_status["mode"] == "fleet" and fleet_status["total"] == 3 and fleet_status["done"] == 3 and fleet_status["captured"] == 3
+    assert len(fleet_status["devices"]) == 2
+
 
 def test_rule_and_lesson_stores_use_cross_process_lock_files(tmp_path):
     from geo_collector.device import Observation

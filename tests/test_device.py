@@ -394,3 +394,38 @@ def test_launch_retries_transient_foreground_unavailable_before_guard(connected,
     monkeypatch.setattr(device, "foreground", flaky_fg)
     device.launch(PACKAGE)
     assert attempts[0] >= 2 and fake.calls[-1][0] == "start"
+
+
+def test_huawei_displays_foreground_and_fast_probe_fallback(connected):
+    import numpy as np
+
+    device, fake, _, _ = connected
+    # Huawei Android 10 exposes mCurrentFocus in `dumpsys window displays`, not `windows`,
+    # and its launcher activity name does not contain "Activity".
+    base_shell = fake.shell
+
+    def huawei_shell(args, **kwargs):
+        if args == ["dumpsys", "window", "windows"]:
+            return SimpleNamespace(output="  Window #8 Window{9a7a209 u0 com.huawei.android.launcher/com.huawei.android.launcher.unihome.UniHomeLauncher}:\n", exit_code=0)
+        if args == ["dumpsys", "window", "displays"]:
+            return SimpleNamespace(output="  mCurrentFocus=Window{9a7a209 u0 com.huawei.android.launcher/com.huawei.android.launcher.unihome.UniHomeLauncher}\n", exit_code=0)
+        return base_shell(args, **kwargs)
+
+    fake.shell = huawei_shell
+    assert device.foreground() == ("com.huawei.android.launcher", "com.huawei.android.launcher.unihome.UniHomeLauncher")
+
+    # Fast probe returns RGB ndarray when u2 screenshot succeeds, then falls back cleanly on error.
+    bgr = np.zeros((1600, 720, 3), dtype=np.uint8)
+    bgr[:, :, 0] = 255  # blue in BGR -> channel 2 in RGB
+    fake.screenshot = lambda format=None: bgr
+    device._fast_probe = True
+    rgb = device.probe_image()
+    assert isinstance(rgb, np.ndarray) and rgb.shape == (1600, 720, 3) and int(rgb[0, 0, 2]) == 255
+
+    def broken_shot(format=None):
+        raise RuntimeError("u2 screenshot failed")
+
+    fake.screenshot = broken_shot
+    fallback = device.probe_image()
+    assert isinstance(fallback, bytes) and fallback.startswith(b"\x89PNG\r\n\x1a\n")
+    assert device._fast_probe is False

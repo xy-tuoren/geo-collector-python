@@ -467,6 +467,41 @@ def test_inline_purchase_card_is_not_a_drawer_and_unknown_viewport_is_rejected(t
         answer_viewport(observation)
 
 
+def test_inline_medicine_card_with_badge_and_price_footer_without_purchase_cta():
+    device = FakeDevice()
+    observation = device.observe(ocr=True)
+    vp = answer_viewport(observation)
+    observation.texts = [
+        {"text": "参考药品", "confidence": .99, "bounds": (20, 330, 120, 355)},
+        {"text": "示例颗粒", "confidence": .99, "bounds": (90, 370, 210, 395)},
+        {"text": "8g*10袋", "confidence": .99, "bounds": (90, 400, 145, 420)},
+        {"text": "处方药", "confidence": .99, "bounds": (155, 400, 200, 420)},
+        {"text": "医保乙类", "confidence": .99, "bounds": (210, 400, 265, 420)},
+        {"text": "参考价76-95元", "confidence": .99, "bounds": (90, 425, 190, 445)},
+    ]
+    observation.nodes.append({"text": "", "class_name": "android.view.View", "scrollable": False,
+                              "package": PACKAGE, "bounds": (25, 370, 75, 420)})
+    state = product_state(observation, vp)
+    assert state["present"] and state["mode"] == "inline" and state["complete"] and state["images_ready"]
+    assert state["image_regions_checked"] == 1
+    # Missing image without text-only layout stays incomplete.
+    observation.nodes.pop()
+    assert not product_state(observation, vp)["images_ready"]
+    assert not product_state(observation, vp)["complete"]
+    # Heading + badges without a drug name cannot qualify.
+    observation.nodes.append({"text": "", "class_name": "android.view.View", "scrollable": False,
+                              "package": PACKAGE, "bounds": (25, 370, 75, 420)})
+    observation.texts.pop(1)
+    assert not product_state(observation, vp)["complete"]
+    # Heading + drug name without CTA or metadata footer stays pending.
+    observation.texts = [
+        {"text": "参考药品", "confidence": .99, "bounds": (20, 330, 120, 355)},
+        {"text": "示例颗粒", "confidence": .99, "bounds": (90, 370, 210, 395)},
+    ]
+    pending = product_state(observation, vp)
+    assert pending["present"] and pending["pending"] and not pending["complete"]
+
+
 @pytest.mark.parametrize("scale,logical_scale", [(1, 1), (2, 1.5)])
 def test_answer_viewport_excludes_actual_shortcut_container_above_input(scale, logical_scale):
     observation = FakeDevice(scale, logical_scale).observe(ocr=True)
@@ -918,3 +953,61 @@ def test_settled_frame_checks_ocr_only_miniapp_brand_before_rejecting_the_page(b
             capture._settled(initial)
     assert phone.recognitions > 0
     assert not phone.swipes and not engine.calls
+
+
+def test_question_bubble_accepts_wrapped_dashed_underline_tail_with_moderate_ocr_confidence():
+    from dataclasses import replace
+    from PIL import ImageDraw
+    from geo_collector.capture import latest_user_bubble
+
+    observation = FakeDevice().observe()
+    viewport = answer_viewport(observation)
+    picture = Image.open(BytesIO(observation.png)).convert("RGB")
+    draw = ImageDraw.Draw(picture)
+    draw.rectangle((60, 120, 340, 210), fill=(25, 195, 135))
+    buf = BytesIO()
+    picture.save(buf, format="PNG")
+    wrapped_texts = [
+        {"text": "连花清瘟胶囊和感冒灵颗粒能一起吃", "confidence": 0.999, "bounds": [75, 132, 325, 162]},
+        {"text": "吗？", "confidence": 0.754, "bounds": [75, 168, 120, 198]},
+    ]
+    scene = replace(observation, png=buf.getvalue(), texts=wrapped_texts)
+    matched = question_bubble(scene, "连花清瘟胶囊和感冒灵颗粒能一起吃吗？", viewport)
+    assert matched is not None and matched["method"] == "exact_ocr_and_coloured_bubble"
+    latest = latest_user_bubble(scene, viewport)
+    assert latest is not None and latest["text"] == "连花清瘟胶囊和感冒灵颗粒能一起吃吗？"
+
+    # Pure low-confidence noise without a >= 0.78 anchor line must still be rejected.
+    noisy = replace(scene, texts=[{**line, "confidence": 0.70} for line in wrapped_texts])
+    assert question_bubble(noisy, "连花清瘟胶囊和感冒灵颗粒能一起吃吗？", viewport) is None
+
+
+def test_drawer_canvas_card_handles_cjk_homoglyphs_and_clipped_top_heading():
+    from dataclasses import replace
+    from geo_collector.capture import _product_images_ready
+
+    observation = FakeDevice().observe()
+    nodes = [
+        {"package": PACKAGE, "class_name": "android.view.ViewGroup", "bounds": [10, 185, 150, 445]},
+        {"package": PACKAGE, "class_name": "android.view.ViewGroup", "bounds": [10, 505, 150, 765]},
+    ]
+    # Card 1: top section heading clipped at viewport top (y=170), only fragment seen.
+    # Card 2: OCR reads CJK homoglyphs '奧' and '浴' inside card vs '奥' and '溶' above.
+    texts = [
+        {"text": "洛力通", "bounds": [10, 170, 55, 178], "confidence": 0.82},
+        {"text": "洛力通·奥美拉唑肠", "bounds": [18, 330, 140, 350], "confidence": 0.99},
+        {"text": "查看说明书", "bounds": [25, 405, 125, 425], "confidence": 0.99},
+        {"text": "奥克·奥美拉唑肠溶胶囊", "bounds": [10, 475, 220, 495], "confidence": 0.99},
+        {"text": "奧克·奧美拉唑肠浴", "bounds": [18, 650, 140, 670], "confidence": 0.95},
+        {"text": "胶囊", "bounds": [18, 674, 58, 694], "confidence": 0.99},
+        {"text": "查看说明书", "bounds": [25, 725, 125, 745], "confidence": 0.99},
+    ]
+    picture = Image.new("RGB", (360, 800), "white")
+    rng = np.random.default_rng(77)
+    picture.paste(Image.fromarray(rng.integers(0, 255, (130, 130, 3), dtype=np.uint8)), (15, 190))
+    picture.paste(Image.fromarray(rng.integers(0, 255, (130, 130, 3), dtype=np.uint8)), (15, 510))
+    data = BytesIO()
+    picture.save(data, format="PNG")
+    scene = replace(observation, png=data.getvalue(), nodes=nodes, texts=texts)
+    ready, boxes = _product_images_ready(scene, (0, 170, 360, 780))
+    assert ready is True and len(boxes) == 2

@@ -147,11 +147,14 @@ def test_return_from_drawer_resolves_outstanding_back_before_opening_chat(tmp_pa
 
 
 def test_compact_welcome_decision_survives_keyboard_reflow():
-    from geo_collector.supervisor import decision_plan
-    target = {'kind': 'ocr', 'pattern': '^示例问题$', 'region': [.05, .7, .5, .75]}
-    context = {'prompt': {'step': SESSION_STEP, 'allowed_resolutions': ['repair.perception']}, 'targets': {'o1': target}}
-    decision = dict(decision='perception', candidate='o1', role='session_welcome', direction=None, distance=None, reason='示例标题')
-    assert decision_plan(decision, context) == PLAN
-    context['prompt']['step'] = 'capture.review'
+    from geo_collector.handoff import scene_candidates
+    from geo_collector.repair_preview import candidate_plan
+
+    scene = welcome_scene()
+    request = {'step': SESSION_STEP, 'package': scene.package, 'allowed_resolutions': ['repair.perception']}
+    inventory = {key: getattr(scene, key) for key in ('package', 'logical_size', 'physical_size', 'nodes', 'texts')}
+    _, candidates, _ = scene_candidates(request, inventory, limit=48)
+    heading_id = next(row['id'] for row in candidates if row.get('label') == '示例问题')
+    assert candidate_plan(request, scene, heading_id, 'session_welcome') == PLAN
     with pytest.raises(ValueError):
-        decision_plan(decision, context)
+        candidate_plan({**request, 'step': 'capture.review'}, scene, heading_id, 'session_welcome')

@@ -12,6 +12,7 @@ RELEASE_FILES = (
     ".gitignore",
     ".agents/skills/geo-collector/SKILL.md",
     ".agents/skills/geo-collector/references/install.md",
+    ".agents/skills/geo-collector/references/repair.md",
     "AGENTS.md",
     "FLOW.md",
     "INSTALL.md",

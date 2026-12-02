@@ -1,11 +1,14 @@
 """Native Xiaohe navigation and submission rules."""
 from __future__ import annotations
 
+import re
+import time
+
 import numpy as np
 
-from ..capture import drawer_state
-from ..device import map_bounds
-from ..images import CaptureError, _image
+from ..capture import drawer_state, guide_visible
+from ..device import Device, map_bounds
+from ..images import CaptureError, _image, stable
 from .common import edit, exact, exact_question_visible, label_taps, nodes, tap
 
 
@@ -35,21 +38,31 @@ def clean_session(observation):
     if not headers or not lh * .6 <= editor["bounds"][1] < lh:
         return False
     top = max(box[3] for box in headers)
-    navigation = {"小荷AI医生", "开启新会话", "新会话", "更多", "历史记录", "语音播报", "语音通话"}
+    navigation = {"小荷AI医生", "开启新会话", "新会话", "新对话", "更多", "更多功能", "历史记录", "语音播报", "语音通话"}
     for node in visible_nodes:
         label = exact(node.get("text") or node.get("description") or "")
+        desc = str(node.get("description") or "")
         box = node["bounds"]
-        picker = node.get("description") in {"不选择咨询人，随便聊聊", "本人，新增咨询人档案", "新建咨询人"}
-        picker = picker or (label == "不选咨询人" and node.get("class_name", "").endswith("Button"))
+        picker = (
+            desc in {"不选择咨询人，随便聊聊", "本人，新增咨询人档案", "本人，咨询人档案", "新建咨询人", "临时咨询"}
+            or bool(re.search(r"咨询人|档案|临时咨询|随便聊聊", label or desc))
+            or node.get("class_name", "").endswith("RadioButton")
+            or (label in {"不选咨询人", "临时咨询", "本人"} and box[2] < lw * .75)
+        )
         if ((label in navigation and box[3] <= lh * .18) or (picker and box[3] <= lh * .25)) and 0 < box[3] - box[1] < lh * .1:
             top = max(top, box[3])
     bottom = editor["bounds"][1]
     for node in visible_nodes:
         label = exact(node.get("text") or node.get("description") or "")
         box = node["bounds"]
-        if label in {"报告解读", "拍患处", "拍药品"} and (node.get("description") or node.get("class_name", "").endswith("Button")):
-            if lh * .65 <= box[1] < box[3] <= editor["bounds"][1] and box[3] - box[1] < lh * .15:
-                bottom = min(bottom, box[1])
+        is_shortcut = (
+            (label in {"报告解读", "拍患处", "拍药品"} and (node.get("description") or node.get("class_name", "").endswith("Button")))
+            or ((node.get("clickable") or node.get("class_name", "").endswith("Button"))
+                and editor["bounds"][1] - lh * .12 <= box[1] < box[3] <= editor["bounds"][1]
+                and box[2] - box[0] <= lw * .45)
+        )
+        if is_shortcut and lh * .65 <= box[1] < box[3] <= editor["bounds"][1] and box[3] - box[1] < lh * .15:
+            bottom = min(bottom, box[1])
     if bottom - top < lh * .35:
         return False
     greetings = []
@@ -81,17 +94,69 @@ def clean_session(observation):
         return False
 
 
+def _ended_timeline_ready(observation, question):
+    """Accept an already-closed historical timeline after tapping new-session when the
+    server reports no active session (e.g. Xiaohe 4.0.0 '操作失败，暂无会话') and the
+    composer is empty without the upcoming question visible."""
+    if observation.package != PACKAGE:
+        return False
+    editor = edit(observation, ID)
+    if editor is None or str(editor.get("text") or "").strip():
+        return False
+    if exact_question_visible(observation, question):
+        return False
+    vis = nodes(observation)
+    if any(n.get("class_name", "").endswith("ProgressBar") for n in vis):
+        return False
+    has_header = any(exact(n.get("text") or n.get("description") or "") == "小荷AI医生" for n in vis)
+    has_chrome = any((n.get("description") or n.get("text") or "") in {"报告解读", "拍患处", "拍药品", "语音播报"} for n in vis)
+    if not (has_header and has_chrome):
+        return False
+    texts = [str(line.get("text") or "") for line in observation.texts]
+    if any(re.search(r"停止生成|正在思考|生成中|正在生成|加载中", t) for t in texts):
+        return False
+    return True
+
+
 def open(engine, task):
     if drawer_state(engine.observe()) is not None:
         engine.perform("products.close", "关闭上题已完成的药品列表，准备下一题新会话", PACKAGE,
                        lambda current: drawer_state(current) is None,
                        defaults=[{"actions": [{"type": "back"}]}])
-    defaults = label_taps(["开启新会话", "新会话"])
+    direct_new = label_taps(["开启新会话", "新会话", "新对话"])
+    defaults = list(direct_new)
+    defaults.append({"actions": [
+        *tap("description", "更多功能")["actions"],
+        *tap("text", "新对话")["actions"],
+    ]})
+    defaults.append({"actions": [
+        *tap("description", "更多功能")["actions"],
+        {"type": "tap", "target": {"kind": "ocr", "pattern": "^(?:新对话|开启新会话|新会话)$"}},
+    ]})
     for more in label_taps(["更多"]):
-        for new in label_taps(["开启新会话", "新会话"]):
+        for new in label_taps(["开启新会话", "新会话", "新对话"]):
             defaults.append({"actions": [*more["actions"], *new["actions"]]})
-    engine.perform("xiaohe.new_session", "进入没有旧回答的新会话首页", PACKAGE, clean_session,
-                   defaults=defaults, hints=["开启新会话|新会话", "更多"])
+    defaults.extend(direct_new)
+    dispatched_at = [0.0]
+    real_device = hasattr(getattr(engine, "device", None), "_observe_once")
+
+    def mark_dispatched():
+        dispatched_at[0] = time.monotonic()
+
+    def session_ready(current):
+        if clean_session(current):
+            return True
+        if not real_device or dispatched_at[0] <= 0:
+            return False
+        toast_seen = any("暂无会话" in str(line.get("text") or "") for line in current.texts)
+        elapsed = time.monotonic() - dispatched_at[0]
+        if (toast_seen or elapsed >= 2.5) and _ended_timeline_ready(current, task.get("text", "")):
+            return True
+        return False
+
+    engine.perform("xiaohe.new_session", "进入没有旧回答的新会话首页", PACKAGE, session_ready,
+                   defaults=defaults, hints=["开启新会话|新会话|新对话", "更多|更多功能"],
+                   before_action=mark_dispatched)
 
 
 def focus_defaults():
@@ -104,6 +169,80 @@ def send_defaults():
 
 def sent(observation, task):
     return observation.package == PACKAGE and exact_question_visible(observation, task["text"])
+
+
+def auto_scrolled_after_send(observation, task):
+    """True when the draft was consumed into an active answer view that scrolled past the bubble."""
+    if observation.package != PACKAGE or sent(observation, task):
+        return False
+    if guide_visible(observation):
+        return True
+    editor = edit(observation, ID)
+    if editor is None or str(editor.get("text") or "").strip():
+        return False
+    if clean_session(observation):
+        return False
+    lh = observation.logical_size[1]
+    return any(
+        n.get("scrollable") and n["bounds"][3] - n["bounds"][1] >= lh * 0.35
+        for n in nodes(observation)
+    )
+
+
+def _wait_guide_dismissed(engine, current):
+    if current.package != PACKAGE or not guide_visible(current):
+        return current
+    for probe in range(1, 6):
+        time.sleep(1.0)
+        after = engine.observe()
+        engine.log("xiaohe_send_guide_wait", probe=probe, read_only=True)
+        if after.package != PACKAGE or not guide_visible(after):
+            return after
+        current = after
+    return current
+
+
+def confirm_submission(engine, task, observation=None):
+    """Read-only upward scroll when fast streaming pushed the newly sent question off-top."""
+    current = observation if observation is not None else engine.observe()
+    if task.get("phase") != "submitting" or current.package != PACKAGE:
+        return current
+    current = _wait_guide_dismissed(engine, current)
+    if sent(current, task) or not auto_scrolled_after_send(current, task):
+        return current
+    unchanged = 0
+    for step in range(8):
+        if current.package != PACKAGE or not auto_scrolled_after_send(current, task):
+            break
+        lh = current.logical_size[1]
+        scrollables = [
+            n["bounds"] for n in nodes(current)
+            if n.get("scrollable") and n["bounds"][3] - n["bounds"][1] >= lh * 0.35
+        ]
+        if not scrollables:
+            break
+        box = max(scrollables, key=lambda b: (b[2] - b[0]) * (b[3] - b[1]))
+        x = box[0] + (box[2] - box[0]) * (0.72 if step % 2 else 0.84)
+        height = box[3] - box[1]
+        start_y = box[1] + height * 0.20
+        end_y = box[1] + height * 0.75
+        engine.device.swipe((x, start_y), (x, end_y), duration=0.35, expected_package=PACKAGE)
+        time.sleep(0.35)
+        after = _wait_guide_dismissed(engine, engine.observe())
+        if sent(after, task):
+            engine.log("xiaohe_submission_confirmed_by_scroll", scrolls=step + 1, replayed=False)
+            return after
+        if after.package == PACKAGE and after.physical_size == current.physical_size:
+            phys_box = map_bounds(box, after.logical_size, after.physical_size)
+            if stable(current.png, after.png, bounds=phys_box):
+                unchanged += 1
+                if unchanged >= 2:
+                    current = after
+                    break
+            else:
+                unchanged = 0
+        current = after
+    return current
 
 
 def can_enter_current(observation, task):

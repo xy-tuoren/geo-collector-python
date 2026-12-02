@@ -51,18 +51,42 @@ def crop(png: bytes, bounds) -> bytes:
     return _png(image.crop(box))
 
 
-def stable(a: bytes, b: bytes, threshold: float = 2.0, *, bounds=None) -> bool:
+def _rgb_array(frame: bytes | np.ndarray) -> np.ndarray:
+    if isinstance(frame, np.ndarray):
+        if frame.ndim != 3 or frame.shape[2] != 3:
+            raise CaptureError("Probe frame must be HxWx3 RGB")
+        return frame
+    return np.asarray(_image(frame), dtype=np.uint8)
+
+
+def stable(a: bytes | np.ndarray, b: bytes | np.ndarray, threshold: float = 2.0, *, bounds=None) -> bool:
     if not isfinite(threshold) or threshold < 0:
         raise CaptureError("Stability threshold must be finite and nonnegative")
-    first, second = _image(a), _image(b)
-    if first.size != second.size:
-        return False
-    if bounds is not None:
-        box = tuple(floor(v) if i < 2 else ceil(v) for i, v in enumerate(bounds))
-        if not (0 <= box[0] < box[2] <= first.width and 0 <= box[1] < box[3] <= first.height):
-            raise CaptureError("Stability region lies outside the image")
-        first, second = first.crop(box), second.crop(box)
-    difference = np.abs(np.asarray(first, dtype=np.int16) - np.asarray(second, dtype=np.int16)).mean(axis=2)
+    if isinstance(a, np.ndarray) or isinstance(b, np.ndarray):
+        try:
+            first_arr, second_arr = _rgb_array(a), _rgb_array(b)
+        except CaptureError:
+            return False
+        if first_arr.shape != second_arr.shape:
+            return False
+        height, width = first_arr.shape[:2]
+        if bounds is not None:
+            box = tuple(floor(v) if i < 2 else ceil(v) for i, v in enumerate(bounds))
+            if not (0 <= box[0] < box[2] <= width and 0 <= box[1] < box[3] <= height):
+                raise CaptureError("Stability region lies outside the image")
+            first_arr = first_arr[box[1]:box[3], box[0]:box[2]]
+            second_arr = second_arr[box[1]:box[3], box[0]:box[2]]
+        difference = np.abs(first_arr.astype(np.int16) - second_arr.astype(np.int16)).mean(axis=2)
+    else:
+        first, second = _image(a), _image(b)
+        if first.size != second.size:
+            return False
+        if bounds is not None:
+            box = tuple(floor(v) if i < 2 else ceil(v) for i, v in enumerate(bounds))
+            if not (0 <= box[0] < box[2] <= first.width and 0 <= box[1] < box[3] <= first.height):
+                raise CaptureError("Stability region lies outside the image")
+            first, second = first.crop(box), second.crop(box)
+        difference = np.abs(np.asarray(first, dtype=np.int16) - np.asarray(second, dtype=np.int16)).mean(axis=2)
     # Check strips separately so a short paragraph moving on a mostly blank
     # screen cannot disappear into a whole-image average.
     return all(float(strip.mean()) <= threshold and float((strip > 18).mean()) <= 0.008

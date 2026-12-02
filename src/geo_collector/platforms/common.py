@@ -41,29 +41,47 @@ def edits(observation, entry):
         fields = [node for node in nodes(observation)
                   if 0 <= node["bounds"][1] < node["bounds"][3] <= height * .16
                   and node["bounds"][2] - node["bounds"][0] >= width * .35
-                  and (node.get("resource_id", "").endswith(":id/cx")
+                  and (node.get("resource_id", "").endswith((":id/cx", ":id/d0"))
                        or node.get("class_name", "").endswith("EditText")
                        or (node.get("clickable") and re.match(r"^搜索框[，,]", node.get("text", ""))))]
-        return [{**node, "text": re.sub(r"^搜索框[，,]\s*", "", node.get("text", ""))}
+        return [{**node, "_raw_text": node.get("text", ""), "text": re.sub(r"^搜索框[，,]\s*", "", node.get("text", ""))}
                 if not node.get("class_name", "").endswith("EditText") else node for node in fields]
-    return [node for node in nodes(observation) if
-            (node.get("resource_id", "").endswith(":id/et_search_kw") if entry == "douyin"
-             else node.get("class_name", "").endswith("EditText"))]
+    if entry == "douyin":
+        exact_id = [node for node in nodes(observation) if node.get("resource_id", "").endswith(":id/et_search_kw")]
+        if exact_id:
+            return exact_id
+        width, height = observation.logical_size
+        return [node for node in nodes(observation)
+                if node.get("class_name", "").endswith("EditText")
+                and 0 <= node["bounds"][1] < node["bounds"][3] <= height * .16
+                and node["bounds"][2] - node["bounds"][0] >= width * .35]
+    return [node for node in nodes(observation) if node.get("class_name", "").endswith("EditText")]
+
+
+def _toutiao_semantic_input(node):
+    if not node.get("clickable") or node.get("class_name"):
+        return False
+    raw = node.get("_raw_text", node.get("text", ""))
+    return bool(node.get("resource_id", "").endswith((":id/cx", ":id/d0")) or re.match(r"^搜索框[，,]", raw))
 
 
 def edit(observation, entry, *, focused=False):
     fields = edits(observation, entry)
     if focused:
-        fields = [node for node in fields if node.get("focused") and (
-            node.get("class_name", "").endswith("EditText")
-            or entry == "toutiao" and node.get("resource_id", "").endswith(":id/d0") and node.get("clickable"))]
-        all_focused = [node for node in nodes(observation)
-                       if node.get("focused") and (
-                           node.get("class_name", "").endswith("EditText")
-                           or entry == "toutiao" and node.get("resource_id", "").endswith(":id/d0") and node.get("clickable"))]
+        def _editable(node):
+            return bool(node.get("class_name", "").endswith("EditText")
+                        or (entry == "toutiao" and _toutiao_semantic_input(node)))
+        fields = [node for node in fields if node.get("focused") and _editable(node)]
+        all_focused = [node for node in nodes(observation) if node.get("focused") and _editable(node)]
         if len(all_focused) != 1:
             return None
-    return fields[0] if len(fields) == 1 else None
+    if len(fields) != 1:
+        return None
+    if entry == "toutiao" and "_raw_text" in fields[0]:
+        result = dict(fields[0])
+        result.pop("_raw_text", None)
+        return result
+    return fields[0]
 
 
 def tap(attr, value, region=None):
@@ -96,7 +114,7 @@ def _open_search_entry(engine, task, observation, platform):
         save_observation(engine.run_dir / "调试产物" / task["entry"] / f"{task['index']:03d}" / "entry-source", current)
 
     return engine.perform(platform.ENTRY_STEP, "打开当前搜索结果中属于小荷AI医生的回答或咨询入口",
-                          platform.PACKAGE, platform.answer_ready, defaults=platform.brand_entry_defaults(observation),
+                          platform.PACKAGE, platform.answer_ready, defaults=platform.brand_entry_defaults,
                           hints=platform.ENTRY_HINTS, before_action=before_entry)
 
 
@@ -138,6 +156,7 @@ def enter_search_answer(engine, task, evidence_dir=None):
     else:
         observation = engine.observe()
         if platform.answer_ready(observation):
+            engine.resolve_capture_request(platform.ENTRY_STEP)
             engine.state.pop("entry_scan_resume", None)
             engine.save()
             return None
@@ -162,6 +181,14 @@ def enter_search_answer(engine, task, evidence_dir=None):
             time.sleep(.5)
             observation = engine.observe()
         engine.resolve_capture_request(ready_step)
+        if platform.platform_entry_visible(observation) and not platform.brand_entry_defaults(observation):
+            # Branded AI summary header may appear 1-3s before its "查看全文" button finishes rendering.
+            entry_deadline = time.monotonic() + 8.0
+            while not platform.brand_entry_defaults(observation) and time.monotonic() < entry_deadline:
+                time.sleep(.4)
+                observation = engine.observe()
+                if not platform.search_results_ready(observation, task["text"]):
+                    break
         if platform.brand_entry_defaults(observation) or platform.platform_entry_visible(observation):
             engine.state.pop("entry_scan_resume", None)
             engine.save()

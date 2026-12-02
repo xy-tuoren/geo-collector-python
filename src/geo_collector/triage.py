@@ -1,8 +1,8 @@
 """Deterministic pre-AI failure triage for paused handoff scenes.
 
 Separates scenes that require human intervention (login, captcha, risk control,
-lockscreen) or simple transient retries from true UI drift so neither the host
-Agent nor the bounded supervisor wastes calls guessing.
+lockscreen) or simple transient retries from true UI drift so the host Agent
+does not waste turns guessing.
 """
 from __future__ import annotations
 

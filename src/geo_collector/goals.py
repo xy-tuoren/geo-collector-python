@@ -19,7 +19,7 @@ CONTRACT = {
                    "未发现入口必须保存已确认原题和已加载首屏的观察，不能将加载失败当无入口或宣称全局不存在"],
     "execution": "验收结果固定，内置动作顺序只是默认方法；Agent可围绕缺失证据选择导航、页面识别或有记录的恢复，整题通过后复用已验证路径",
     "agent_loop": "run/resume 退出码20 → `handoff` 读取目标、证据、候选和 SHA256 → `repair --preview` 离线试验，再提交能解释现场的方案 → `teach status|tap|swipe|back|perception|interrupt` 逐步驱动手机（CLI记录每跳页面证据）或 repair/recover → resume 验收；verify通过才结束",
-    "unattended": "正常采集本地连续执行，默认只返回结果或退出码20；--agent codex仅在新异常时请求受限AI建议，按需附图、累计预算、重复故障去重；已验证规则继续本地复用",
+    "unattended": "正常采集本地连续执行，默认只返回结果或退出码20；已验证规则直接本地复用，不调用任何内置模型",
 }
 ROLES = {"question", "citations_header", "citations_rows", "products_header", "products_entry", "input", "answer_page", "session_welcome", "session_divider"}
 

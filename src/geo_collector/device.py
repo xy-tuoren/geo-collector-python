@@ -1,6 +1,7 @@
 """Direct uiautomator2 actions, raw ADB PNG observations and local OCR."""
 from __future__ import annotations
 
+import base64
 import io
 from collections import OrderedDict
 from copy import deepcopy
@@ -17,6 +18,7 @@ import xml.etree.ElementTree as ET
 from dataclasses import dataclass, field
 
 import adbutils
+import numpy as np
 from PIL import Image
 import uiautomator2 as u2
 
@@ -49,6 +51,20 @@ class Observation:
     nodes: list[dict] = field(default_factory=list)
     texts: list[dict] = field(default_factory=list)
     reset_welcome: str | None = None  # Collector-derived receipt for this task’s observed reset.
+
+    def __getattribute__(self, name: str):
+        if name == "texts":
+            d = object.__getattribute__(self, "__dict__")
+            fn = d.get("_lazy_ocr")
+            if fn is not None:
+                del d["_lazy_ocr"]
+                fn(self)
+        return object.__getattribute__(self, name)
+
+    def __setattr__(self, name: str, value):
+        if name == "texts":
+            object.__getattribute__(self, "__dict__").pop("_lazy_ocr", None)
+        object.__setattr__(self, name, value)
 
 
 def validate_geometry(logical_size, physical_size, rotation=0):
@@ -137,6 +153,8 @@ def _logical_geometry(info):
 def _window_foreground(windows):
     match = re.search(r"mCurrentFocus=.*?\s([A-Za-z0-9._]+)/([A-Za-z0-9._$]+)", windows)
     if not match:
+        match = re.search(r"mFocusedApp=[^\n]*?ActivityRecord\{[^\n]*?\su\d+\s+([A-Za-z0-9._]+)/([A-Za-z0-9._$]+)", windows)
+    if not match:
         match = re.search(r"mResumeActivity:.*?\su\d+\s+([A-Za-z0-9._]+)/([A-Za-z0-9._$]+)", windows)
     if not match:
         match = re.search(r"^\s*Window #\d+ Window\{[^\n]*?\su\d+\s+([A-Za-z0-9._]+)/([A-Za-z0-9._$]*Activity[A-Za-z0-9._$]*)\}:", windows, re.MULTILINE)
@@ -161,17 +179,25 @@ _STATE_SEP = "__GEO_STATE_SEP__"
 _COMPOUND_STATE_CMD = (
     f"dumpsys trust; printf '\\n{_STATE_SEP}\\n'; "
     f"dumpsys window policy; printf '\\n{_STATE_SEP}\\n'; "
-    f"dumpsys window windows; printf '\\n{_STATE_SEP}\\n'; wm size"
+    f"dumpsys window windows; printf '\\n{_STATE_SEP}\\n'; "
+    f"dumpsys window displays"
+)
+_POST_STATE_CMD = (
+    f"dumpsys window policy; printf '\\n{_STATE_SEP}\\n'; "
+    f"dumpsys window displays"
 )
 
 
 def _parse_wm_size(output: str) -> tuple[int, int] | None:
-    override = re.search(r"Override size:\s*(\d+)x(\d+)", output)
-    if override:
-        return int(override.group(1)), int(override.group(2))
-    physical = re.search(r"Physical size:\s*(\d+)x(\d+)", output)
-    if physical:
-        return int(physical.group(1)), int(physical.group(2))
+    for pattern in (
+        r"Override size:\s*(\d+)x(\d+)",
+        r"Physical size:\s*(\d+)x(\d+)",
+        r"\bcur=(\d+)x(\d+)\b",
+        r"\binit=(\d+)x(\d+)\b",
+    ):
+        match = re.search(pattern, output)
+        if match:
+            return int(match.group(1)), int(match.group(2))
     return None
 
 
@@ -213,6 +239,7 @@ class Device:
         self._last_wm_size = None
         self._adb_device = getattr(self._device, "_adb_device", None) or getattr(self._device, "adb_device", None)
         self._fast_screencap = self._adb_device is not None
+        self._fast_probe = self._adb_device is not None
         self._compound_state = self._adb_device is not None
         self._closed = False
 
@@ -234,7 +261,11 @@ class Device:
 
     def foreground(self):
         self._open()
-        return _window_foreground(self._shell("dumpsys", "window", "windows"))
+        windows = self._shell("dumpsys", "window", "windows")
+        try:
+            return _window_foreground(windows)
+        except ForegroundUnavailable:
+            return _window_foreground(self._shell("dumpsys", "window", "displays"))
 
     def screenshot(self):
         self._open()
@@ -253,21 +284,67 @@ class Device:
         _png_size(png)
         return png
 
-    def _state(self, expected_package=None):
+    def probe_image(self):
+        """Fast read-only frame probe for settle detection; never saved as final PNG."""
+        self._open()
+        if self._fast_probe:
+            rgb = None
+            try:
+                take = getattr(getattr(self._device, "jsonrpc", None), "takeScreenshot", None)
+                if callable(take):
+                    raw_b64 = take(1, 95)
+                    if isinstance(raw_b64, str) and raw_b64:
+                        with Image.open(io.BytesIO(base64.b64decode(raw_b64))) as image:
+                            rgb = np.asarray(image.convert("RGB"), dtype=np.uint8)
+                if rgb is None:
+                    bgr = self._device.screenshot(format="opencv")
+                    if getattr(bgr, "ndim", 0) == 3 and bgr.shape[2] == 3:
+                        rgb = bgr[:, :, ::-1]
+                if rgb is not None and rgb.ndim == 3 and rgb.shape[2] == 3:
+                    if self._last_geometry is None or (rgb.shape[1], rgb.shape[0]) == tuple(self._last_geometry[1]):
+                        return rgb
+                self._fast_probe = False
+            except Exception:
+                self._fast_probe = False
+        return self.screenshot()
+
+    def _state(self, expected_package=None, *, post_check=False):
         self._open()
         info = self._device.info
         logical_size, rotation = _logical_geometry(info)
         if not info.get("screenOn"):
             raise DeviceError("手机屏幕未点亮；请解锁后继续。")
-        trust = policy = windows = None
+        if post_check and self._compound_state and expected_package is None:
+            try:
+                post = self._shell("sh", "-c", _POST_STATE_CMD)
+                parts = post.split(_STATE_SEP)
+                if len(parts) == 2:
+                    post_policy, post_displays = parts
+                    post_locked = _locked("", post_policy)
+                    if post_locked is True:
+                        raise DeviceError("手机仍被锁定或无法证明已解锁，已停止UI操作。")
+                    if post_locked is False:
+                        package, activity = _window_foreground(post_displays)
+                        return logical_size, rotation, package, activity
+            except ForegroundUnavailable:
+                pass
+            except DeviceError:
+                raise
+            except Exception:
+                pass
+        trust = policy = windows = displays = None
         self._last_wm_size = None
         if self._compound_state:
             try:
                 combined = self._shell("sh", "-c", _COMPOUND_STATE_CMD)
                 parts = combined.split(_STATE_SEP)
-                if len(parts) == 4:
-                    trust, policy, windows, wm_out = parts
-                    self._last_wm_size = _parse_wm_size(wm_out)
+                if len(parts) == 5:
+                    trust, policy, windows, displays, wm_out = parts
+                    self._last_wm_size = _parse_wm_size(wm_out) or _parse_wm_size(displays)
+                elif len(parts) == 4:
+                    trust, policy, windows, fourth = parts
+                    displays = fourth if ("Display:" in fourth or "mCurrentFocus=" in fourth or "mFocusedApp=" in fourth) else None
+                    self._last_wm_size = _parse_wm_size(fourth)
                 else:
                     self._compound_state = False
             except Exception:
@@ -279,7 +356,13 @@ class Device:
         locked = _locked(trust, policy)
         if locked is not False:
             raise DeviceError("手机仍被锁定或无法证明已解锁，已停止UI操作。")
-        package, activity = _window_foreground(windows)
+        try:
+            package, activity = _window_foreground(f"{displays}\n{windows}" if displays else windows)
+        except ForegroundUnavailable:
+            if displays is None:
+                package, activity = _window_foreground(self._shell("dumpsys", "window", "displays"))
+            else:
+                raise
         for block in re.split(r"(?=\s*Window #\d+ Window\{)", windows):
             if package + "/" in block and re.search(r"(?:mWindowingMode|windowingMode)=(?:[3456]\b|split|freeform|multi-window)", block):
                 raise DeviceError("前台应用处于分屏或浮窗布局，已停止UI操作。")
@@ -305,7 +388,7 @@ class Device:
         nodes = parse_nodes(xml)
         if not any(node["package"] == package for node in nodes):
             raise ObservationChanged("UI层级不属于前台应用，已拒绝混用不同页面的观察。")
-        after_size, after_rotation, after_package, after_activity = self._state()
+        after_size, after_rotation, after_package, after_activity = self._state(post_check=True)
         if (logical_size, rotation, package, activity) != (after_size, after_rotation, after_package, after_activity):
             raise ObservationChanged("读取截图和层级期间设备页面或尺寸发生变化，请重新观察。")
         if package not in self._versions:
@@ -313,19 +396,48 @@ class Device:
         observation = Observation(png, xml, package, activity, logical_size, physical_size, self._versions[package], nodes)
         self._last_geometry = (logical_size, physical_size, rotation)
         self._last_window = (package, activity)
-        if ocr:
+        if ocr == "lazy":
+            object.__setattr__(observation, "_lazy_ocr", self.recognize)
+        elif ocr:
             self.recognize(observation)
         return observation
+
+    @staticmethod
+    def _status_bar_px(observation) -> int:
+        lw, lh = observation.logical_size
+        pw, ph = observation.physical_size
+        bottom = max(
+            (n["bounds"][3] for n in observation.nodes
+             if n.get("package") == "com.android.systemui" and n["bounds"][1] == 0
+             and 0 < n["bounds"][3] <= lh * .08 and n["bounds"][2] - n["bounds"][0] >= lw * .8),
+            default=0,
+        )
+        return min(ph // 10, math.ceil(bottom * ph / lh)) if bottom > 0 else 0
 
     def recognize(self, observation):
         self._open()
         if _png_size(observation.png) != observation.physical_size:
             raise DeviceError("OCR截图尺寸与观察记录不一致。")
-        cache_key = hashlib.blake2b(observation.png, digest_size=16).digest()
-        if cache_key in self._ocr_cache:
-            self._ocr_cache.move_to_end(cache_key)
-            observation.texts = deepcopy(self._ocr_cache[cache_key])
+        raw_key = hashlib.blake2b(observation.png, digest_size=16).digest()
+        if raw_key in self._ocr_cache:
+            self._ocr_cache.move_to_end(raw_key)
+            observation.texts = deepcopy(self._ocr_cache[raw_key])
             return observation.texts
+        status_px = self._status_bar_px(observation)
+        rgb_arr = None
+        body_key = None
+        if status_px > 0:
+            with Image.open(io.BytesIO(observation.png)) as image:
+                rgb_arr = np.asarray(image.convert("RGB"), dtype=np.uint8)
+            body_digest = hashlib.blake2b(memoryview(rgb_arr[status_px:]), digest_size=16).digest()
+            body_key = b"body:" + body_digest
+            if body_key in self._ocr_cache:
+                self._ocr_cache.move_to_end(body_key)
+                observation.texts = deepcopy(self._ocr_cache[body_key])
+                self._ocr_cache[raw_key] = deepcopy(observation.texts)
+                while len(self._ocr_cache) > 16:
+                    self._ocr_cache.popitem(last=False)
+                return observation.texts
         if self._ocr is None:
             from rapidocr import RapidOCR
             from rapidocr.utils.log import logger
@@ -333,12 +445,19 @@ class Device:
             for handler in logger.handlers:
                 handler.setLevel(logging.WARNING)
             self._ocr = RapidOCR()
-        result = self._ocr(observation.png, use_det=True, use_cls=False, use_rec=True, text_score=0.5)
+        is_rapidocr = getattr(type(self._ocr), "__module__", "").startswith("rapidocr")
+        if is_rapidocr and rgb_arr is None:
+            with Image.open(io.BytesIO(observation.png)) as image:
+                rgb_arr = np.asarray(image.convert("RGB"), dtype=np.uint8)
+        ocr_input = rgb_arr if (is_rapidocr and rgb_arr is not None) else observation.png
+        result = self._ocr(ocr_input, use_det=True, use_cls=False, use_rec=True, text_score=0.5)
         boxes, texts, scores = (getattr(result, key, None) for key in ("boxes", "txts", "scores"))
         observation.texts = []
         if texts is None:
-            self._ocr_cache[cache_key] = []
-            while len(self._ocr_cache) > 8:
+            self._ocr_cache[raw_key] = []
+            if body_key is not None:
+                self._ocr_cache[body_key] = []
+            while len(self._ocr_cache) > 16:
                 self._ocr_cache.popitem(last=False)
             return observation.texts
         if boxes is None or scores is None or not len(boxes) == len(texts) == len(scores):
@@ -354,8 +473,11 @@ class Device:
             bounds = (max(0, math.floor(min(xs))), max(0, math.floor(min(ys))), min(width, math.ceil(max(xs))), min(height, math.ceil(max(ys))))
             if bounds[0] < bounds[2] and bounds[1] < bounds[3]:
                 observation.texts.append({"text": str(text), "confidence": confidence, "bounds": bounds})
-        self._ocr_cache[cache_key] = deepcopy(observation.texts)
-        while len(self._ocr_cache) > 8:
+        self._ocr_cache[raw_key] = deepcopy(observation.texts)
+        if body_key is not None:
+            # Exclude noisy system status bar tokens when replaying body-identical frames.
+            self._ocr_cache[body_key] = deepcopy([item for item in observation.texts if item["bounds"][1] >= status_px])
+        while len(self._ocr_cache) > 16:
             self._ocr_cache.popitem(last=False)
         return observation.texts
 

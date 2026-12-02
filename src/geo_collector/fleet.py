@@ -145,10 +145,6 @@ def _build_worker_command(
         sys.executable, "-m", "geo_collector.cli", mode,
         "--serial", shard["serial"],
         "--rule-dir", str(rule_root),
-        "--agent", getattr(args, "agent", "none"),
-        "--max-agent-calls", str(getattr(args, "max_agent_calls", 12)),
-        "--max-agent-calls-per-task", str(getattr(args, "max_agent_calls_per_task", 4)),
-        "--agent-timeout", str(getattr(args, "agent_timeout", 120)),
         "--repair", getattr(args, "repair", "pause"),
         "--wait-timeout", str(getattr(args, "wait_timeout", 180)),
     ]
@@ -156,8 +152,6 @@ def _build_worker_command(
         cmd.extend(["--adb", adb_path])
     if getattr(args, "events", False):
         cmd.append("--events")
-    if getattr(args, "retry_agent_error", False):
-        cmd.append("--retry-agent-error")
     for step in getattr(args, "teach", []) or []:
         cmd.extend(["--teach", step])
 
@@ -549,6 +543,77 @@ def resume_fleet(args, fleet_directory: Path, *, spawn=None) -> dict:
         "captured": sum(int(r.get("captured", 0)) for r in merged_rows),
         "entry_not_found": sum(int(r.get("entry_not_found", 0)) for r in merged_rows),
         "devices": merged_rows,
+    }
+
+
+def status_fleet(fleet_directory: Path) -> dict:
+    """Compact offline progress summary across all device shards in a fleet."""
+    from .cli import status_run
+
+    fleet_dir = Path(fleet_directory).resolve()
+    state = read_json(fleet_dir / FLEET_FILE)
+    by_serial = {row["serial"]: row for row in state.get("devices", []) if isinstance(row, dict)}
+    devices_summary: list[dict] = []
+    total = done = captured = entry_not_found = pending = failed = needs_repair = agent_requests = 0
+    for shard in state.get("shards", []):
+        serial = shard["serial"]
+        row = by_serial.get(serial, {})
+        run_dir_str = row.get("run_directory")
+        run_json = Path(run_dir_str) / "调试产物" / "run.json" if isinstance(run_dir_str, str) and run_dir_str else None
+        if run_json and run_json.is_file():
+            sub = status_run(Path(run_dir_str))
+            total += sub["total"]
+            done += sub["done"]
+            captured += sub["captured"]
+            entry_not_found += sub["entry_not_found"]
+            pending += sub["pending"]
+            failed += sub["failed"]
+            needs_repair += sub["needs_repair"]
+            agent_requests += sub["agent_requests"]
+            devices_summary.append({
+                "serial": serial,
+                "status": sub["status"],
+                "done": sub["done"],
+                "total": sub["total"],
+                "captured": sub["captured"],
+                "entry_not_found": sub["entry_not_found"],
+                "needs_repair": sub["needs_repair"],
+                "current": sub["current"],
+                "run_directory": sub["run_directory"],
+            })
+        else:
+            expected_count = len(shard.get("entries", [])) * len(shard.get("questions", []))
+            total += expected_count
+            pending += expected_count
+            devices_summary.append({
+                "serial": serial,
+                "status": row.get("status", "pending"),
+                "done": 0,
+                "total": expected_count,
+                "captured": 0,
+                "entry_not_found": 0,
+                "needs_repair": 0,
+                "current": None,
+                "run_directory": run_dir_str,
+            })
+    now = state.get("finished_at") or time.time()
+    created = state.get("created_at")
+    elapsed = round(max(0.0, now - created), 1) if isinstance(created, (int, float)) else None
+    return {
+        "mode": "fleet",
+        "fleet_directory": str(fleet_dir),
+        "status": state.get("status"),
+        "device_count": len(devices_summary),
+        "elapsed_seconds": elapsed,
+        "total": total,
+        "done": done,
+        "captured": captured,
+        "entry_not_found": entry_not_found,
+        "pending": pending,
+        "failed": failed,
+        "needs_repair": needs_repair,
+        "agent_requests": agent_requests,
+        "devices": devices_summary,
     }
 
 
