@@ -143,6 +143,13 @@ def parser():
     verify.add_argument("run_directory", type=Path)
     status_cmd = commands.add_parser("status", help="离线输出精简批次或多机进度摘要（~300字节，供 Agent 省 token 同步进度）；不连接手机")
     status_cmd.add_argument("run_directory", type=Path)
+    log_cmd = commands.add_parser("log", aliases=["logs"], help="离线生成浓缩执行日志与异常时间线（省略目录时自动取最新批次，供 Agent 秒级汇报）；不连接手机")
+    log_cmd.add_argument("run_directory", type=Path, nargs="?", default=None, help="批次或 fleet 目录；省略时自动查找 captures/ 下最新批次")
+    log_cmd.add_argument("--entry", choices=list(PLATFORMS), help="仅查看指定入口")
+    log_cmd.add_argument("--index", type=int, help="仅查看指定题号（配合 --entry 输出单题逐步里程碑时间线）")
+    log_cmd.add_argument("--issues", action="store_true", help="仅输出异常、自愈请求与规则晋升摘要")
+    log_cmd.add_argument("--tail", type=int, help="附带最近 N 条关键事件里程碑")
+    log_cmd.add_argument("--verbose", action="store_true", help="包含逐帧稳定等高频底层事件")
     stats = commands.add_parser("stats", help="按阶段统计实际耗时，区分稳定检测、整屏采集和恢复")
     stats.add_argument("run_directory", type=Path)
     commands.add_parser("goals", help="输出内置采集目标、不可降低的验收条件和Agent接管协议")
@@ -582,6 +589,17 @@ def execute(args):
         if is_fleet_directory(args.run_directory):
             return status_fleet(args.run_directory)
         return status_run(args.run_directory)
+    if args.command in {"log", "logs"}:
+        from .log_summary import resolve_log_target, summarize_run_log
+        target = resolve_log_target(args.run_directory)
+        return summarize_run_log(
+            target,
+            entry=args.entry,
+            index=args.index,
+            issues_only=args.issues,
+            tail=args.tail,
+            verbose=args.verbose,
+        )
     if args.command == "verify":
         from .fleet import is_fleet_directory, verify_fleet
         if is_fleet_directory(args.run_directory):

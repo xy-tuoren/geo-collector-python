@@ -38,8 +38,12 @@ description: 安装、升级并使用 geo-collect CLI 从安卓手机采集小�
 1. **直接复用内联 `handoff`（省去第 1 轮空跑）**：`run/resume` 退出 `20` 的 stdout JSON **已直接内联完整精简 `handoff`**（含 `step`、`triage`、`prior_lessons`、`candidates`、`screenshot`、`sha256`、`allowed_resolutions`），**禁止再无参数重复跑一遍 `geo-collect handoff`**！仅当 `candidates_truncated: true` 且候选不含目标控件时，才用 `geo-collect handoff <批次> --query <关键词>` 微查询（几百字节返回匹配节点与含低置信度 OCR）。
 2. **同一轮并行读图与速查卡**：在同一轮内并行读取 `screenshot` 原图与 [references/repair.md](references/repair.md)（同会话读过一次后无需重读），随后按 `repair.md` 的 **单回合 `&&` 链式模板** 一步完成「预演 + 提交 + `resume`」。日常零异常跑批无需读取 `repair.md`。
 
-## 结束与报告
+## 结束、日志查询与报告
 
-整批返回退出码 `0` 后，单轮合并执行 `geo-collect verify <批次目录> && geo-collect stats <批次目录>`，简明汇报：
-- 各入口 `captured`（已采）与 `entry_not_found`（首屏已加载无小荷入口）数量、交付目录（`交付图片/{入口}/{三位题号}/`）及逐题结果。
-- 如实区分 CLI `agent_requests`、当前对话 Agent 接管轮数、用户协助次数与规则复用情况；本地产物不提交版本库。
+- **整批结束验收**：返回退出码 `0` 后单轮合并执行 `geo-collect verify <批次目录> && geo-collect stats <批次目录>`，汇报各入口 `captured` 与 `entry_not_found` 数量、交付目录（`交付图片/{入口}/{三位题号}/`）、CLI `agent_requests`、当前对话 Agent 接管轮数、用户协助次数与规则复用情况。本地产物不提交版本库。
+- **秒级输出执行日志（用 `geo-collect log`，严禁读原始 `events.jsonl`）**：当用户要求查看执行日志、每题耗时、某题为什么慢或异常回放时，直接单轮离线执行：
+  ```bash
+  geo-collect log                              # 省略目录自动读取 captures/ 下最新批次浓缩日志
+  geo-collect log <批次或fleet目录> --issues    # 仅看异常、自愈请求与规则晋升时间线
+  geo-collect log <批次目录> --entry xiaohe --index 4  # 查看单道题逐步里程碑时间线
+  ```

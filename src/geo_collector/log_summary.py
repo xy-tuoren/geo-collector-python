@@ -1,0 +1,381 @@
+"""Compact, token-efficient execution log summarizer for Agent & human review."""
+from __future__ import annotations
+
+from datetime import datetime
+import json
+from pathlib import Path
+import statistics
+
+from .storage import read_json
+
+
+_NOISY_EVENTS = frozenset({
+    "frame_settled",
+    "product_images_ready",
+    "question_top_not_confirmed",
+    "submission_read_scroll",
+    "products_end_probe",
+})
+
+_ISSUE_EVENTS = frozenset({
+    "repair_requested",
+    "step_failed",
+    "binding_rejected",
+    "answer_capture_failed",
+    "question_incomplete",
+    "recovery_started",
+    "recovery_dispatched",
+    "guide_overlay_detected",
+    "existing_products_drawer_detected",
+    "product_seam_retry",
+    "frame_settle_extended",
+    "teach_action_failed",
+    "teach_left_app",
+})
+
+_PROMOTE_EVENTS = frozenset({
+    "rule_promoted",
+    "flow_rule_promoted",
+    "layout_rule_promoted",
+    "interrupt_rule_promoted",
+    "lesson_promoted",
+})
+
+
+def _fmt_ts(ts: float | None) -> str | None:
+    if not isinstance(ts, (int, float)):
+        return None
+    return datetime.fromtimestamp(ts).astimezone().strftime("%Y-%m-%d %H:%M:%S")
+
+
+def _fmt_hms(ts: float | None) -> str | None:
+    if not isinstance(ts, (int, float)):
+        return None
+    return datetime.fromtimestamp(ts).astimezone().strftime("%H:%M:%S")
+
+
+def resolve_log_target(target: Path | None = None, *, captures_root: Path = Path("captures")) -> Path:
+    """Resolve an explicit run/fleet directory or auto-pick the newest under captures/."""
+    if target is not None:
+        resolved = Path(target).resolve()
+        if not ((resolved / "调试产物" / "run.json").is_file() or (resolved / "fleet.json").is_file()):
+            raise ValueError(f"未找到有效批次或多机目录：{resolved}")
+        return resolved
+    base = Path(captures_root).resolve()
+    if not base.is_dir():
+        raise ValueError(f"未指定批次目录，且默认目录不存在：{base}")
+    candidates: list[tuple[float, Path]] = []
+    for child in base.iterdir():
+        if not child.is_dir():
+            continue
+        run_json = child / "调试产物" / "run.json"
+        events_file = child / "调试产物" / "events.jsonl"
+        fleet_json = child / "fleet.json"
+        if events_file.is_file():
+            candidates.append((events_file.stat().st_mtime, child))
+        elif run_json.is_file():
+            candidates.append((run_json.stat().st_mtime, child))
+        elif fleet_json.is_file():
+            candidates.append((fleet_json.stat().st_mtime, child))
+    if not candidates:
+        raise ValueError(f"在 {base} 下未找到任何采集批次目录")
+    candidates.sort(key=lambda item: item[0], reverse=True)
+    return candidates[0][1]
+
+
+def _load_events(events_file: Path) -> list[dict]:
+    if not events_file.is_file():
+        return []
+    rows = []
+    with events_file.open(encoding="utf-8", errors="replace") as stream:
+        for line in stream:
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                row = json.loads(line)
+                if isinstance(row, dict) and "event" in row:
+                    rows.append(row)
+            except ValueError:
+                continue
+    return rows
+
+
+def _compact_issue(row: dict) -> dict:
+    item = {
+        "time": _fmt_hms(row.get("time")),
+        "event": row.get("event"),
+    }
+    if row.get("entry") is not None:
+        item["entry"] = row["entry"]
+    if row.get("question_index") is not None:
+        item["index"] = row["question_index"]
+    for key in ("step", "source", "action", "method", "probe"):
+        if row.get(key) is not None:
+            item[key] = row[key]
+    for msg_key in ("error", "reason"):
+        if row.get(msg_key):
+            item[msg_key] = str(row[msg_key])[:180]
+    if row.get("request"):
+        item["request_id"] = Path(str(row["request"])).parent.name
+    return item
+
+
+def _task_timeline(events: list[dict], *, verbose: bool = False) -> list[dict]:
+    """Build a compact milestone timeline for a single (entry, index) task."""
+    timeline: list[dict] = []
+    grouped_name = None
+    grouped_count = 0
+    grouped_seconds = 0.0
+    grouped_start = None
+
+    def flush_group():
+        nonlocal grouped_name, grouped_count, grouped_seconds, grouped_start
+        if grouped_name and grouped_count:
+            entry = {"time": _fmt_hms(grouped_start), "event": f"{grouped_name} x{grouped_count}"}
+            if grouped_seconds > 0:
+                entry["seconds"] = round(grouped_seconds, 2)
+            timeline.append(entry)
+        grouped_name, grouped_count, grouped_seconds, grouped_start = None, 0, 0.0, None
+
+    for row in events:
+        ev = row.get("event", "")
+        if not verbose and ev in _NOISY_EVENTS:
+            continue
+        if not verbose and ev in {"answer_frame_captured", "product_frame_captured"}:
+            if grouped_name == ev:
+                grouped_count += 1
+                grouped_seconds += float(row.get("seconds") or 0.0)
+            else:
+                flush_group()
+                grouped_name = ev
+                grouped_count = 1
+                grouped_seconds = float(row.get("seconds") or 0.0)
+                grouped_start = row.get("time")
+            continue
+        flush_group()
+        item: dict = {"time": _fmt_hms(row.get("time")), "event": ev}
+        for key in ("step", "source", "revision", "outcome", "frames", "seams", "scrolls", "seconds", "method", "action"):
+            if row.get(key) is not None:
+                val = row[key]
+                if key == "seams" and isinstance(val, list):
+                    item["seams"] = len(val)
+                elif key == "seconds" and isinstance(val, (int, float)):
+                    item["seconds"] = round(val, 2)
+                else:
+                    item[key] = val
+        for msg_key in ("error", "reason"):
+            if row.get(msg_key):
+                item[msg_key] = str(row[msg_key])[:160]
+        timeline.append(item)
+    flush_group()
+    return timeline
+
+
+def summarize_run_log(
+    run_directory: Path,
+    *,
+    entry: str | None = None,
+    index: int | None = None,
+    issues_only: bool = False,
+    tail: int | None = None,
+    verbose: bool = False,
+) -> dict:
+    """Summarize a single batch directory's execution log without loading PNG/XML."""
+    root = Path(run_directory).resolve()
+    from .fleet import is_fleet_directory
+
+    if is_fleet_directory(root):
+        return summarize_fleet_log(
+            root, entry=entry, index=index, issues_only=issues_only, tail=tail, verbose=verbose
+        )
+
+    state = read_json(root / "调试产物" / "run.json")
+    events = _load_events(root / "调试产物" / "events.jsonl")
+
+    active_seconds = 0.0
+    paused_seconds = 0.0
+    task_active: dict[tuple[str, int], float] = {}
+    for prev, curr in zip(events, events[1:]):
+        t0, t1 = prev.get("time"), curr.get("time")
+        if not (isinstance(t0, (int, float)) and isinstance(t1, (int, float)) and t1 >= t0):
+            continue
+        dt = t1 - t0
+        key = (str(curr.get("entry") or prev.get("entry") or ""), int(curr.get("question_index") or prev.get("question_index") or 0))
+        if dt <= 60.0:
+            active_seconds += dt
+            if key[0] and key[1] > 0:
+                task_active[key] = task_active.get(key, 0.0) + dt
+        else:
+            paused_seconds += dt
+
+    started_ts = state.get("started_at") or (events[0].get("time") if events else None)
+    finished_ts = state.get("finished_at") or (events[-1].get("time") if events else None)
+
+    saved_reuses = 0
+    promotions = 0
+    timings_raw: dict[str, list[float]] = {}
+    per_task_events: dict[tuple[str, int], list[dict]] = {}
+    issues: list[dict] = []
+
+    for row in events:
+        ev = row.get("event", "")
+        if isinstance(row.get("seconds"), (int, float)):
+            timings_raw.setdefault(ev, []).append(float(row["seconds"]))
+        if (ev in {"step_verified", "layout_rule_used"} and row.get("source") == "saved") or ev == "goal_route_replayed":
+            saved_reuses += 1
+        if ev in _PROMOTE_EVENTS:
+            promotions += 1
+        if ev in _ISSUE_EVENTS or ev in _PROMOTE_EVENTS or ev in {"submission_confirmed_without_replay", "xiaohe_submission_confirmed_by_scroll"}:
+            if entry and row.get("entry") != entry:
+                pass
+            elif index is not None and row.get("question_index") != index:
+                pass
+            else:
+                issues.append(_compact_issue(row))
+        en, q_idx = row.get("entry"), row.get("question_index")
+        if en and isinstance(q_idx, int):
+            per_task_events.setdefault((en, q_idx), []).append(row)
+
+    tasks_state = state.get("tasks", [])
+    captured = sum(1 for t in tasks_state if t.get("status") == "complete" and t.get("outcome") == "captured")
+    not_found = sum(1 for t in tasks_state if t.get("status") == "complete" and t.get("outcome") == "entry_not_found")
+    failed = sum(1 for t in tasks_state if t.get("status") == "failed")
+    needs_repair = sum(1 for t in tasks_state if t.get("status") == "needs_repair")
+    pending = len(tasks_state) - captured - not_found - failed - needs_repair
+
+    result: dict = {
+        "mode": state.get("mode", "batch"),
+        "run_directory": str(root),
+        "status": state.get("status", "unknown"),
+        "serial": state.get("serial"),
+        "started_at": _fmt_ts(started_ts),
+        "finished_at": _fmt_ts(finished_ts) if state.get("status") == "complete" else None,
+        "active_seconds": round(active_seconds, 1),
+        "paused_seconds": round(paused_seconds, 1),
+        "summary": {
+            "total": len(tasks_state),
+            "captured": captured,
+            "entry_not_found": not_found,
+            "pending": pending,
+            "failed": failed,
+            "needs_repair": needs_repair,
+            "agent_requests": state.get("agent_requests", 0),
+            "saved_rule_reuses": saved_reuses,
+            "rules_promoted": promotions,
+            "recovery_actions": len(state.get("recovery_actions", [])),
+        },
+        "timings_median_seconds": {
+            k: round(statistics.median(v), 3)
+            for k, v in timings_raw.items()
+            if k in {"frame_settled", "answer_frame_captured", "product_frame_captured"} and v
+        },
+    }
+
+    if not issues_only:
+        task_rows = []
+        for t in tasks_state:
+            t_entry, t_idx = t.get("entry"), t.get("index")
+            if entry and t_entry != entry:
+                continue
+            if index is not None and t_idx != index:
+                continue
+            t_evs = per_task_events.get((t_entry, t_idx), [])
+            body_frames = sum(1 for r in t_evs if r.get("event") == "answer_frame_captured")
+            # Frame 1 is initial top frame when answer_capture_complete records total frames.
+            complete_ev = next((r for r in reversed(t_evs) if r.get("event") == "answer_capture_complete"), None)
+            if complete_ev and isinstance(complete_ev.get("frames"), int):
+                body_frames = complete_ev["frames"]
+            prod_complete = next((r for r in reversed(t_evs) if r.get("event") == "products_capture_complete"), None)
+            prod_frames = prod_complete["frames"] if prod_complete and isinstance(prod_complete.get("frames"), int) else sum(1 for r in t_evs if r.get("event") == "product_frame_captured")
+            cit_expanded = any(r.get("event") == "citations_expanded" for r in t_evs)
+            cit_details = sum(1 for r in t_evs if r.get("event") == "citation_detail_captured")
+            repairs = [r.get("step") for r in t_evs if r.get("event") == "repair_requested"]
+            notes = []
+            if cit_expanded:
+                notes.append("citations_expanded")
+            if cit_details:
+                notes.append(f"citation_details:{cit_details}")
+            if any(r.get("event") == "guide_overlay_dismissed" for r in t_evs):
+                notes.append("guide_dismissed")
+            if any(r.get("event") == "product_horizontal_complete" for r in t_evs):
+                notes.append("horizontal_carousel")
+            for step_name in repairs:
+                notes.append(f"repair:{step_name}")
+            row_summary: dict = {
+                "entry": t_entry,
+                "index": t_idx,
+                "question": str(t.get("text") or "")[:80],
+                "status": t.get("status"),
+                "outcome": t.get("outcome") or t.get("phase"),
+                "active_seconds": round(task_active.get((t_entry, t_idx), 0.0), 1),
+                "body_frames": body_frames,
+                "product_frames": prod_frames,
+            }
+            if notes:
+                row_summary["notes"] = notes
+            if entry and index is not None:
+                row_summary["timeline"] = _task_timeline(t_evs, verbose=verbose)
+            task_rows.append(row_summary)
+        result["tasks"] = task_rows
+
+    result["issues"] = issues[-50:]
+
+    if tail is not None and tail > 0:
+        filtered = [r for r in events if (verbose or r.get("event") not in _NOISY_EVENTS)]
+        if entry:
+            filtered = [r for r in filtered if r.get("entry") == entry]
+        if index is not None:
+            filtered = [r for r in filtered if r.get("question_index") == index]
+        result["tail"] = _task_timeline(filtered[-tail:], verbose=True)
+
+    return result
+
+
+def summarize_fleet_log(
+    fleet_directory: Path,
+    *,
+    entry: str | None = None,
+    index: int | None = None,
+    issues_only: bool = False,
+    tail: int | None = None,
+    verbose: bool = False,
+) -> dict:
+    root = Path(fleet_directory).resolve()
+    manifest = read_json(root / "fleet.json")
+    workers = []
+    totals = {
+        "total": 0,
+        "captured": 0,
+        "entry_not_found": 0,
+        "pending": 0,
+        "failed": 0,
+        "needs_repair": 0,
+        "agent_requests": 0,
+        "saved_rule_reuses": 0,
+        "rules_promoted": 0,
+        "recovery_actions": 0,
+    }
+    all_issues = []
+    for worker in manifest.get("workers", []):
+        run_dir = worker.get("run_directory")
+        if not run_dir or not (Path(run_dir) / "调试产物" / "run.json").is_file():
+            workers.append({"serial": worker.get("serial"), "status": worker.get("status", "missing")})
+            continue
+        sub = summarize_run_log(
+            Path(run_dir), entry=entry, index=index, issues_only=issues_only, tail=tail, verbose=verbose
+        )
+        for k in totals:
+            totals[k] += int(sub["summary"].get(k, 0))
+        for iss in sub.get("issues", []):
+            all_issues.append({"serial": worker.get("serial"), **iss})
+        workers.append(sub)
+    return {
+        "mode": "fleet",
+        "fleet_directory": str(root),
+        "status": manifest.get("status", "unknown"),
+        "worker_count": len(manifest.get("workers", [])),
+        "summary": totals,
+        "issues": all_issues[-60:],
+        "workers": workers,
+    }

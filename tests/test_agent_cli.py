@@ -114,3 +114,62 @@ def test_needs_repair_exception_inlines_handoff_and_supports_micro_query(tmp_pat
     assert queried["query"] == "吗"
     assert queried["query_matches"]["ocr"][0]["text"] == "吗？"
     assert queried["query_matches"]["ocr"][0]["confidence"] == 0.74
+
+
+def test_log_command_auto_discovers_latest_run_and_condenses_timeline(tmp_path, monkeypatch):
+    from geo_collector import device
+    from geo_collector.storage import write_json
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(device, "Device", lambda **_: pytest.fail("log must be offline"))
+
+    older = tmp_path / "captures" / "batch_old"
+    write_json(older / "调试产物" / "run.json", {"status": "complete", "tasks": []})
+
+    latest = tmp_path / "captures" / "batch_latest"
+    write_json(
+        latest / "调试产物" / "run.json",
+        {
+            "status": "complete",
+            "serial": "dev-1",
+            "agent_requests": 1,
+            "tasks": [
+                {"entry": "xiaohe", "index": 1, "text": "测试问题一？", "status": "complete", "outcome": "captured"},
+                {"entry": "toutiao", "index": 2, "text": "测试问题二？", "status": "complete", "outcome": "entry_not_found"},
+            ],
+        },
+    )
+    events_path = latest / "调试产物" / "events.jsonl"
+    raw_events = [
+        {"time": 1000.0, "event": "step_started", "entry": "xiaohe", "question_index": 1, "step": "xiaohe.new_session", "source": "saved"},
+        {"time": 1002.0, "event": "step_verified", "entry": "xiaohe", "question_index": 1, "step": "xiaohe.new_session", "source": "saved"},
+        {"time": 1005.0, "event": "repair_requested", "entry": "xiaohe", "question_index": 1, "step": "xiaohe.send", "reason": "动作可能已执行", "request": str(latest / "调试产物/repairs/r1/request.json")},
+        # 120s pause while waiting for Agent resume -> must count as paused_seconds, not active_seconds
+        {"time": 1125.0, "event": "submission_confirmed_without_replay", "entry": "xiaohe", "question_index": 1},
+        {"time": 1127.0, "event": "frame_settled", "entry": "xiaohe", "question_index": 1, "seconds": 2.0},
+        {"time": 1131.0, "event": "citations_expanded", "entry": "xiaohe", "question_index": 1},
+        {"time": 1135.0, "event": "answer_frame_captured", "entry": "xiaohe", "question_index": 1, "seconds": 4.0},
+        {"time": 1139.0, "event": "answer_frame_captured", "entry": "xiaohe", "question_index": 1, "seconds": 4.1},
+        {"time": 1140.0, "event": "answer_capture_complete", "entry": "xiaohe", "question_index": 1, "frames": 3, "seams": 2},
+        {"time": 1140.5, "event": "question_complete", "entry": "xiaohe", "question_index": 1},
+        {"time": 1150.0, "event": "question_complete", "entry": "toutiao", "question_index": 2, "outcome": "entry_not_found"},
+    ]
+    events_path.write_text("\n".join(json.dumps(e, ensure_ascii=False) for e in raw_events) + "\n", encoding="utf-8")
+
+    auto_log = cli.execute(cli.parser().parse_args(["log"]))
+    assert auto_log["run_directory"] == str(latest.resolve())
+    assert auto_log["active_seconds"] == 30.0
+    assert auto_log["paused_seconds"] == 120.0
+    assert auto_log["summary"]["captured"] == 1 and auto_log["summary"]["entry_not_found"] == 1
+    assert auto_log["summary"]["saved_rule_reuses"] == 1
+    assert "repair:xiaohe.send" in auto_log["tasks"][0]["notes"]
+    assert any(iss["event"] == "repair_requested" and iss["request_id"] == "r1" for iss in auto_log["issues"])
+
+    issues_only = cli.execute(cli.parser().parse_args(["logs", str(latest), "--issues"]))
+    assert "tasks" not in issues_only and len(issues_only["issues"]) == 2
+
+    drill = cli.execute(cli.parser().parse_args(["log", str(latest), "--entry", "xiaohe", "--index", "1"]))
+    assert len(drill["tasks"]) == 1
+    events_seen = [item["event"] for item in drill["tasks"][0]["timeline"]]
+    assert "answer_frame_captured x2" in events_seen
+    assert "frame_settled" not in events_seen
