@@ -173,3 +173,77 @@ def test_log_command_auto_discovers_latest_run_and_condenses_timeline(tmp_path, 
     events_seen = [item["event"] for item in drill["tasks"][0]["timeline"]]
     assert "answer_frame_captured x2" in events_seen
     assert "frame_settled" not in events_seen
+
+
+def test_log_export_packs_high_signal_debug_bundle_and_excludes_bulky_frames(tmp_path, monkeypatch):
+    from pathlib import Path
+    import zipfile
+    from geo_collector import device
+    from geo_collector.storage import write_json
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(device, "Device", lambda **_: pytest.fail("log --export must be offline"))
+
+    rules_dir = tmp_path / ".geo-collector"
+    write_json(rules_dir / "rules.json", {"version": 1, "rules": {"pkg:step": []}})
+    write_json(rules_dir / "lessons.json", {"version": 1, "lessons": []})
+
+    batch = tmp_path / "captures" / "batch_20261204-110000"
+    write_json(
+        batch / "调试产物" / "run.json",
+        {
+            "status": "needs_repair",
+            "serial": "dev-1",
+            "rule_root": str(rules_dir),
+            "agent_requests": 1,
+            "tasks": [{"entry": "xiaohe", "index": 1, "text": "测试题？", "status": "needs_repair", "phase": "capture"}],
+        },
+    )
+    (batch / "调试产物" / "events.jsonl").write_text(
+        json.dumps({"time": 2000.0, "event": "repair_requested", "entry": "xiaohe", "question_index": 1, "step": "xiaohe.send"}) + "\n",
+        encoding="utf-8",
+    )
+    (batch / "调试产物" / "screen.log").write_text("scrcpy ok\n", encoding="utf-8")
+    # High-signal handoff + failure files (must be included)
+    write_json(batch / "调试产物" / "repairs" / "abc123" / "request.json", {"step": "xiaohe.send"})
+    (batch / "调试产物" / "repairs" / "abc123" / "screen.png").write_bytes(b"\x89PNGfake")
+    write_json(batch / "调试产物" / "xiaohe" / "001" / "failure.json", {"error": "boom"})
+    (batch / "调试产物" / "xiaohe" / "001" / "failure").mkdir(parents=True)
+    (batch / "调试产物" / "xiaohe" / "001" / "failure" / "screen.png").write_bytes(b"\x89PNGfail")
+    # Bulky normal scroll frames and delivered PNGs (must be EXCLUDED)
+    (batch / "调试产物" / "xiaohe" / "001" / "capture-123" / "frame-001.png").parent.mkdir(parents=True)
+    (batch / "调试产物" / "xiaohe" / "001" / "capture-123" / "frame-001.png").write_bytes(b"0" * 50000)
+    (batch / "交付图片" / "xiaohe" / "001" / "回答_001.png").parent.mkdir(parents=True)
+    (batch / "交付图片" / "xiaohe" / "001" / "回答_001.png").write_bytes(b"1" * 50000)
+
+    exported = cli.execute(cli.parser().parse_args(["log", "--export"]))
+    zip_path = Path(exported["bundle"])
+    assert exported["status"] == "exported" and zip_path.is_file()
+    assert zip_path == (tmp_path / "captures" / "debug-batch_20261204-110000.zip").resolve()
+
+    with zipfile.ZipFile(zip_path) as zf:
+        names = set(zf.namelist())
+    prefix = "batch_20261204-110000-debug"
+    assert f"{prefix}/meta.json" in names
+    assert f"{prefix}/summary.json" in names
+    assert f"{prefix}/调试产物/events.jsonl" in names
+    assert f"{prefix}/调试产物/run.json" in names
+    assert f"{prefix}/调试产物/screen.log" in names
+    assert f"{prefix}/调试产物/repairs/abc123/screen.png" in names
+    assert f"{prefix}/调试产物/xiaohe/001/failure/screen.png" in names
+    assert f"{prefix}/rule_store/rules.json" in names
+    assert not any("capture-123" in n or "交付图片" in n for n in names)
+
+    # Unzipped bundle can be queried directly offline on another machine via `geo-collect log`.
+    unzip_dir = tmp_path / "received"
+    with zipfile.ZipFile(zip_path) as zf:
+        zf.extractall(unzip_dir)
+    replayed = cli.execute(cli.parser().parse_args(["log", str(unzip_dir / prefix)]))
+    assert replayed["summary"]["agent_requests"] == 1 and len(replayed["issues"]) == 1
+
+    # --no-images drops PNG screenshots for ultra-tiny text-only sharing.
+    text_out = tmp_path / "tiny.zip"
+    text_exported = cli.execute(cli.parser().parse_args(["log", str(batch), "--export", "-o", str(text_out), "--no-images"]))
+    assert text_exported["include_images"] is False
+    with zipfile.ZipFile(text_out) as zf:
+        assert not any(name.endswith(".png") for name in zf.namelist())

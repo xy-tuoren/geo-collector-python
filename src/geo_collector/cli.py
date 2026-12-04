@@ -143,13 +143,16 @@ def parser():
     verify.add_argument("run_directory", type=Path)
     status_cmd = commands.add_parser("status", help="离线输出精简批次或多机进度摘要（~300字节，供 Agent 省 token 同步进度）；不连接手机")
     status_cmd.add_argument("run_directory", type=Path)
-    log_cmd = commands.add_parser("log", aliases=["logs"], help="离线生成浓缩执行日志与异常时间线（省略目录时自动取最新批次，供 Agent 秒级汇报）；不连接手机")
+    log_cmd = commands.add_parser("log", aliases=["logs"], help="离线生成浓缩执行日志或一键导出轻量排障包（省略目录时自动取最新批次）；不连接手机")
     log_cmd.add_argument("run_directory", type=Path, nargs="?", default=None, help="批次或 fleet 目录；省略时自动查找 captures/ 下最新批次")
     log_cmd.add_argument("--entry", choices=list(PLATFORMS), help="仅查看指定入口")
     log_cmd.add_argument("--index", type=int, help="仅查看指定题号（配合 --entry 输出单题逐步里程碑时间线）")
     log_cmd.add_argument("--issues", action="store_true", help="仅输出异常、自愈请求与规则晋升摘要")
     log_cmd.add_argument("--tail", type=int, help="附带最近 N 条关键事件里程碑")
     log_cmd.add_argument("--verbose", action="store_true", help="包含逐帧稳定等高频底层事件")
+    log_cmd.add_argument("--export", action="store_true", help="一键打包轻量排障 ZIP（仅含日志、规则与异常/接管关键帧，剔除大体积正常中间截图与交付图）")
+    log_cmd.add_argument("-o", "--output", dest="export_output", type=Path, help="配合 --export 指定排障 ZIP 保存路径（默认保存到 captures/debug-<批次名>.zip）")
+    log_cmd.add_argument("--no-images", action="store_true", help="配合 --export 仅导出纯文本日志与 XML/JSON（不含 PNG 截图，体积更小）")
     stats = commands.add_parser("stats", help="按阶段统计实际耗时，区分稳定检测、整屏采集和恢复")
     stats.add_argument("run_directory", type=Path)
     commands.add_parser("goals", help="输出内置采集目标、不可降低的验收条件和Agent接管协议")
@@ -590,8 +593,10 @@ def execute(args):
             return status_fleet(args.run_directory)
         return status_run(args.run_directory)
     if args.command in {"log", "logs"}:
-        from .log_summary import resolve_log_target, summarize_run_log
+        from .log_summary import export_log_bundle, resolve_log_target, summarize_run_log
         target = resolve_log_target(args.run_directory)
+        if args.export or args.export_output is not None:
+            return export_log_bundle(target, output=args.export_output, include_images=not args.no_images)
         return summarize_run_log(
             target,
             entry=args.entry,

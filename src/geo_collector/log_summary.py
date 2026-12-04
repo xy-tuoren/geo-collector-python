@@ -4,7 +4,10 @@ from __future__ import annotations
 from datetime import datetime
 import json
 from pathlib import Path
+import platform
 import statistics
+import tempfile
+from zipfile import ZIP_DEFLATED, ZipFile
 
 from .storage import read_json
 
@@ -378,4 +381,161 @@ def summarize_fleet_log(
         "summary": totals,
         "issues": all_issues[-60:],
         "workers": workers,
+    }
+
+
+def _collect_batch_debug_files(batch_root: Path, *, include_images: bool = True) -> list[tuple[Path, str]]:
+    """Select only high-signal logs, metadata, and error/handoff scenes (never normal frames or deliveries)."""
+    debug_dir = batch_root / "调试产物"
+    items: list[tuple[Path, str]] = []
+    if not debug_dir.is_dir():
+        return items
+
+    for name in ("run.json", "events.jsonl", "screen.log"):
+        path = debug_dir / name
+        if path.is_file():
+            items.append((path, f"调试产物/{name}"))
+
+    repairs_dir = debug_dir / "repairs"
+    if repairs_dir.is_dir():
+        for path in sorted(repairs_dir.rglob("*")):
+            if not path.is_file():
+                continue
+            if not include_images and path.suffix.lower() == ".png":
+                continue
+            items.append((path, path.relative_to(batch_root).as_posix()))
+
+    # Include per-task failure diagnostics and tiny JSON outcome records, skipping capture-* frame folders.
+    for entry_dir in sorted(debug_dir.iterdir()):
+        if not entry_dir.is_dir() or entry_dir.name == "repairs":
+            continue
+        for task_dir in sorted(entry_dir.iterdir()):
+            if not task_dir.is_dir():
+                continue
+            for meta_name in ("answer.json", "entry-not-found.json", "failure.json", "failure.png"):
+                if meta_name.endswith(".png") and not include_images:
+                    continue
+                meta_path = task_dir / meta_name
+                if meta_path.is_file():
+                    items.append((meta_path, meta_path.relative_to(batch_root).as_posix()))
+            failure_dir = task_dir / "failure"
+            if failure_dir.is_dir():
+                for path in sorted(failure_dir.rglob("*")):
+                    if not path.is_file():
+                        continue
+                    if not include_images and path.suffix.lower() == ".png":
+                        continue
+                    items.append((path, path.relative_to(batch_root).as_posix()))
+
+    return items
+
+
+def _collect_rule_store_files(rule_root: Path | None) -> list[tuple[Path, str]]:
+    if not rule_root or not rule_root.is_dir():
+        return []
+    items: list[tuple[Path, str]] = []
+    for name in ("rules.json", "lessons.json"):
+        path = rule_root / name
+        if path.is_file():
+            items.append((path, f"rule_store/{name}"))
+    return items
+
+
+def export_log_bundle(
+    run_directory: Path,
+    output: Path | None = None,
+    *,
+    include_images: bool = True,
+) -> dict:
+    """Export a compact, shareable debug ZIP for developer troubleshooting."""
+    from .fleet import is_fleet_directory
+    from .setup import package_version
+
+    root = Path(run_directory).resolve()
+    fleet = is_fleet_directory(root)
+    summary = summarize_run_log(root)
+
+    if output is not None:
+        target = Path(output).expanduser().resolve()
+        if target.is_dir() or (not target.suffix and not target.exists() and str(output).endswith(("/", "\\"))):
+            target.mkdir(parents=True, exist_ok=True)
+            target = target / f"debug-{root.name}.zip"
+        elif target.suffix.lower() != ".zip":
+            target = target.with_suffix(".zip")
+    else:
+        target = root.parent / f"debug-{root.name}.zip"
+    target.parent.mkdir(parents=True, exist_ok=True)
+
+    prefix = f"{root.name}-debug"
+    files_to_pack: list[tuple[Path, str]] = []
+    rule_roots: list[Path] = []
+
+    if fleet:
+        manifest = read_json(root / "fleet.json")
+        files_to_pack.append((root / "fleet.json", "fleet.json"))
+        logs_dir = root / "logs"
+        if logs_dir.is_dir():
+            for path in sorted(logs_dir.iterdir()):
+                if path.is_file():
+                    files_to_pack.append((path, f"logs/{path.name}"))
+        for worker in manifest.get("workers", []):
+            w_dir = Path(worker["run_directory"]).resolve() if worker.get("run_directory") else None
+            if not w_dir or not w_dir.is_dir():
+                continue
+            for src, rel in _collect_batch_debug_files(w_dir, include_images=include_images):
+                files_to_pack.append((src, f"workers/{w_dir.name}/{rel}"))
+            w_state_file = w_dir / "调试产物" / "run.json"
+            if w_state_file.is_file():
+                w_root = read_json(w_state_file).get("rule_root")
+                if isinstance(w_root, str) and w_root:
+                    rule_roots.append(Path(w_root).resolve())
+    else:
+        files_to_pack.extend(_collect_batch_debug_files(root, include_images=include_images))
+        state = read_json(root / "调试产物" / "run.json")
+        r_root = state.get("rule_root")
+        if isinstance(r_root, str) and r_root:
+            rule_roots.append(Path(r_root).resolve())
+
+    seen_rules: set[Path] = set()
+    for rr in rule_roots:
+        if rr in seen_rules:
+            continue
+        seen_rules.add(rr)
+        for src, rel in _collect_rule_store_files(rr):
+            if len(seen_rules) > 1:
+                rel = f"rule_store/{rr.name}_{Path(rel).name}"
+            files_to_pack.append((src, rel))
+
+    meta = {
+        "exported_at": datetime.now().astimezone().strftime("%Y-%m-%d %H:%M:%S %z"),
+        "cli_version": package_version(),
+        "python": platform.python_version(),
+        "platform": platform.platform(),
+        "source_name": root.name,
+        "mode": "fleet" if fleet else "batch",
+        "include_images": include_images,
+        "file_count": len(files_to_pack) + 2,
+    }
+
+    with tempfile.TemporaryDirectory(dir=target.parent) as tmp_dir:
+        tmp_zip = Path(tmp_dir) / target.name
+        with ZipFile(tmp_zip, "w", compression=ZIP_DEFLATED, compresslevel=6) as archive:
+            archive.writestr(f"{prefix}/meta.json", json.dumps(meta, ensure_ascii=False, indent=2))
+            archive.writestr(f"{prefix}/summary.json", json.dumps(summary, ensure_ascii=False, indent=2))
+            for src, rel in files_to_pack:
+                if src.is_file():
+                    archive.write(src, f"{prefix}/{rel}")
+        tmp_zip.replace(target)
+
+    size_bytes = target.stat().st_size
+    return {
+        "status": "exported",
+        "bundle": str(target),
+        "size_bytes": size_bytes,
+        "size_mb": round(size_bytes / (1024 * 1024), 2),
+        "files": meta["file_count"],
+        "include_images": include_images,
+        "source": str(root),
+        "summary": summary["summary"],
+        "issue_count": len(summary.get("issues", [])),
     }

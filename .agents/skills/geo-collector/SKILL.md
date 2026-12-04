@@ -41,9 +41,10 @@ description: 安装、升级并使用 geo-collect CLI 从安卓手机采集小�
 ## 结束、日志查询与报告
 
 - **整批结束验收**：返回退出码 `0` 后单轮合并执行 `geo-collect verify <批次目录> && geo-collect stats <批次目录>`，汇报各入口 `captured` 与 `entry_not_found` 数量、交付目录（`交付图片/{入口}/{三位题号}/`）、CLI `agent_requests`、当前对话 Agent 接管轮数、用户协助次数与规则复用情况。本地产物不提交版本库。
-- **秒级输出执行日志（用 `geo-collect log`，严禁读原始 `events.jsonl`）**：当用户要求查看执行日志、每题耗时、某题为什么慢或异常回放时，直接单轮离线执行：
+- **秒级输出执行日志或一键导出排障包（用 `geo-collect log`，严禁读原始 `events.jsonl`）**：当用户要求查看执行日志、每题耗时、异常回放或**打包日志发给开发者调试**时，直接单轮离线执行：
   ```bash
-  geo-collect log                              # 省略目录自动读取 captures/ 下最新批次浓缩日志
-  geo-collect log <批次或fleet目录> --issues    # 仅看异常、自愈请求与规则晋升时间线
-  geo-collect log <批次目录> --entry xiaohe --index 4  # 查看单道题逐步里程碑时间线
+  geo-collect log                                    # 省略目录自动读取 captures/ 下最新批次浓缩日志
+  geo-collect log <批次或fleet目录> --issues          # 仅看异常、自愈请求与规则晋升时间线
+  geo-collect log <批次目录> --entry xiaohe --index 4 # 查看单道题逐步里程碑时间线
+  geo-collect log --export                           # 一键打包轻量排障 ZIP（仅含日志、规则与异常关键帧，默认存至 captures/debug-<批次名>.zip，支持 -o 指定路径或 --no-images 纯文本）
   ```
