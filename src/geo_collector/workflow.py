@@ -249,17 +249,24 @@ def _fatal_batch_blocker(error, task, state):
         return True
     if isinstance(error, NeedsRepair):
         req_path = Path(error.request)
-        if req_path.is_file():
-            req = read_json(req_path)
-            if req.get("uncertain_send") or req.get("uncertain_action"):
+        if not req_path.is_file():
+            return True
+        req = read_json(req_path)
+        if req.get("uncertain_send") or req.get("uncertain_action"):
+            return True
+        step = str(req.get("step") or "")
+        # Learnable navigation/perception/layout steps must pause once so the Agent
+        # can teach and promote a reusable rule instead of silently failing 200+ items.
+        skippable_steps = {"capture.review", "capture.question_top", "products.images_wait"}
+        if step not in skippable_steps and not step.endswith(".results_ready"):
+            return True
+        try:
+            from .handoff import build_handoff
+            ctx = build_handoff(req["run_directory"], limit=12)
+            if ctx["prompt"].get("triage", {}).get("failure_class") == "user_action_required":
                 return True
-            try:
-                from .handoff import build_handoff
-                ctx = build_handoff(req["run_directory"], limit=12)
-                if ctx["prompt"].get("triage", {}).get("failure_class") == "user_action_required":
-                    return True
-            except Exception:
-                pass
+        except Exception:
+            pass
     return False
 
 

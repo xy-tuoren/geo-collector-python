@@ -26,6 +26,10 @@ from .device import DeviceError, _resolve_adb
 
 SCRCPY_VERSION = "v5.0.1"
 SCRCPY_RELEASE_BASE = f"https://github.com/Genymobile/scrcpy/releases/download/{SCRCPY_VERSION}"
+SCRCPY_DEFAULT_MIRRORS = (
+    "https://gh-proxy.com/",
+    "https://ghfast.top/",
+)
 SCRCPY_RECEIPT = ".geo-collector-scrcpy.json"
 
 # Official Genymobile/scrcpy v5.0.1 release archives and SHA256SUMS.txt digests.
@@ -304,15 +308,42 @@ def install_scrcpy(
     backup: Path | None = None
     try:
         archive_path = staging / asset_name
-        print(
-            json.dumps(
-                {"event": "scrcpy_downloading", "version": SCRCPY_VERSION, "asset": asset_name, "url": url},
-                ensure_ascii=False,
-            ),
-            file=sys.stderr,
-            flush=True,
+        explicit_source = bool(
+            download_url or mirror_prefix
+            or os.environ.get("GEO_COLLECT_SCRCPY_URL")
+            or os.environ.get("GEO_COLLECT_SCRCPY_MIRROR")
         )
-        _download_and_verify(url, archive_path, expected_sha256, timeout=timeout)
+        candidate_urls = [url]
+        if not explicit_source:
+            for prefix in SCRCPY_DEFAULT_MIRRORS:
+                candidate_urls.append(build_download_url(asset_name, mirror_prefix=prefix))
+        used_url = url
+        last_error: ScreenError | None = None
+        for idx, candidate in enumerate(candidate_urls):
+            used_url = candidate
+            print(
+                json.dumps(
+                    {"event": "scrcpy_downloading" if idx == 0 else "scrcpy_mirror_fallback",
+                     "version": SCRCPY_VERSION, "asset": asset_name, "url": candidate},
+                    ensure_ascii=False,
+                ),
+                file=sys.stderr,
+                flush=True,
+            )
+            attempt_timeout = min(timeout, 25) if (idx == 0 and len(candidate_urls) > 1) else timeout
+            try:
+                _download_and_verify(candidate, archive_path, expected_sha256, timeout=attempt_timeout)
+                last_error = None
+                break
+            except ScreenError as exc:
+                last_error = exc
+                if "SHA256" in str(exc) or idx == len(candidate_urls) - 1:
+                    raise
+                if archive_path.exists():
+                    archive_path.unlink(missing_ok=True)
+        if last_error is not None:
+            raise last_error
+        url = used_url
         unpacked = staging / "unpacked"
         if asset_name.endswith(".zip"):
             _safe_extract_zip(archive_path, unpacked)

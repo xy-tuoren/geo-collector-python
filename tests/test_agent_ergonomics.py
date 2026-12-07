@@ -304,3 +304,89 @@ def test_entries_includes_version_and_status_computes_eta(tmp_path):
     assert st["continue_on_error"] is True
     assert st["median_task_seconds"] == 45.0
     assert st["eta_minutes"] == round(3 * 45.0 / 60.0, 1)
+
+
+def test_douyin_large_summary_card_and_shared_resource_id_matching(tmp_path):
+    from geo_collector.platforms import douyin
+    from geo_collector.rules import locate
+
+    pkg = douyin.PACKAGE
+    size = (1080, 2400)
+    # Large summary card (~48% screen area) without old tagline, where obfuscated resource_id is duplicated
+    nodes = [
+        {"package": pkg, "class_name": "android.widget.FrameLayout", "text": "", "description": "",
+         "resource_id": "", "bounds": [24, 340, 1056, 1540], "clickable": False, "enabled": True},
+        {"package": pkg, "class_name": "android.widget.TextView", "text": "小荷AI医生", "description": "",
+         "resource_id": f"{pkg}:id/dup_tv", "bounds": [120, 390, 380, 445], "clickable": False, "enabled": True},
+        {"package": pkg, "class_name": "android.widget.TextView", "text": "用药建议摘要正文...", "description": "",
+         "resource_id": f"{pkg}:id/dup_tv", "bounds": [60, 520, 1020, 1380], "clickable": False, "enabled": True},
+        {"package": pkg, "class_name": "android.widget.TextView", "text": "查看全文", "description": "",
+         "resource_id": f"{pkg}:id/dup_tv", "bounds": [420, 1440, 660, 1510], "clickable": True, "enabled": True},
+    ]
+    obs = Observation(_png_bytes(size), "<h/>", pkg, "SearchResultActivity", size, size, "40.5.0", nodes, [])
+    recipes = douyin.brand_entry_defaults(obs)
+    assert recipes
+    # Must prefer unique semantic text="查看全文" ahead of duplicated resource_id="dup_tv"
+    first_target = recipes[0]["actions"][0]["target"]
+    assert first_target["attr"] == "text" and first_target["value"] == "查看全文"
+    assert locate(first_target, obs, tmp_path) == pytest.approx((540.0, 1475.0))
+
+    # OCR-only large summary card without tagline still matches when brand is near top of shared container
+    ocr_only_nodes = [nodes[0]]
+    ocr_texts = [
+        {"text": "小荷AI医生", "confidence": 0.99, "bounds": [120, 390, 380, 445]},
+        {"text": "查看全文>", "confidence": 0.99, "bounds": [420, 1440, 660, 1510]},
+    ]
+    obs_ocr = Observation(_png_bytes(size), "<h/>", pkg, "SearchResultActivity", size, size, "40.5.0", ocr_only_nodes, ocr_texts)
+    assert douyin.platform_entry_visible(obs_ocr)
+    ocr_recipes = douyin.brand_entry_defaults(obs_ocr)
+    assert len(ocr_recipes) == 1
+    assert locate(ocr_recipes[0]["actions"][0]["target"], obs_ocr, tmp_path) == pytest.approx((540.0, 1475.0))
+
+
+def test_continue_on_error_pauses_on_learnable_navigation_needs_repair(tmp_path):
+    from geo_collector.workflow import _fatal_batch_blocker
+
+    req_dir = tmp_path / "req"
+    req_dir.mkdir()
+    nav_req = req_dir / "nav.json"
+    write_json(nav_req, {"step": "douyin.open_xiaohe", "run_directory": str(tmp_path)})
+    cap_req = req_dir / "cap.json"
+    write_json(cap_req, {"step": "capture.review", "run_directory": str(tmp_path)})
+
+    task = {"entry": "douyin", "index": 1, "phase": "submitted"}
+    assert _fatal_batch_blocker(NeedsRepair(nav_req), task, {}) is True
+    assert _fatal_batch_blocker(NeedsRepair(cap_req), {**task, "phase": "capture"}, {}) is False
+
+
+def test_scrcpy_install_falls_back_to_mirrors_on_network_error(tmp_path, monkeypatch):
+    import hashlib, io, zipfile
+    from geo_collector import screen
+
+    # Build a valid synthetic zip containing scrcpy.exe + scrcpy-server
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w") as zf:
+        zf.writestr("scrcpy-win64-v5.0.1/scrcpy.exe", b"fake-exe")
+        zf.writestr("scrcpy-win64-v5.0.1/scrcpy-server", b"fake-server")
+    payload = buf.getvalue()
+    digest = hashlib.sha256(payload).hexdigest()
+
+    monkeypatch.delenv("GEO_COLLECT_SCRCPY_URL", raising=False)
+    monkeypatch.delenv("GEO_COLLECT_SCRCPY_MIRROR", raising=False)
+    monkeypatch.setattr(screen, "platform_asset", lambda s=None, m=None: ("scrcpy-win64-v5.0.1.zip", digest))
+
+    tried = []
+
+    def fake_download(url, dest, expected, timeout=120):
+        tried.append(url)
+        if url.startswith("https://github.com/"):
+            raise screen.ScreenError("下载 scrcpy 失败：timed out")
+        dest.write_bytes(payload)
+        return digest
+
+    monkeypatch.setattr(screen, "_download_and_verify", fake_download)
+    inst = screen.install_scrcpy(cache_root=tmp_path, system="win32", machine="amd64")
+    assert inst.source == "installed"
+    assert len(tried) == 2
+    assert tried[0].startswith("https://github.com/")
+    assert tried[1].startswith("https://gh-proxy.com/")

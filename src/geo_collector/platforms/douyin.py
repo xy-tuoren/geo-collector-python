@@ -76,8 +76,8 @@ def _summary_card(brand, action, containers, size):
                and parent[0] <= action[0] < action[2] <= parent[2]
                and parent[1] <= brand[1] < brand[3] <= action[1] < action[3] <= parent[3]
                and parent[2] - parent[0] >= width * .65
-               and parent[3] - parent[1] <= height * .55
-               and (parent[2] - parent[0]) * (parent[3] - parent[1]) <= width * height * .50
+               and parent[3] - parent[1] <= height * .62
+               and (parent[2] - parent[0]) * (parent[3] - parent[1]) <= width * height * .58
                for parent in containers)
 
 
@@ -87,13 +87,33 @@ def _same_entry_card(brand, action, taglines, containers, size, label):
              and max(brand[3], action[3]) - min(brand[1], action[1]) <= height * .22
              and max(brand[0], action[0]) - min(brand[2], action[2]) <= width * .20
              and max(brand[2], action[2]) - min(brand[0], action[0]) <= width * .95)
-    summary = exact(label).rstrip(">＞") == "查看全文" and any(_summary_header(brand, tagline, size)
-                  and 0 <= action[1] - tagline[3] <= height * .3
-                  and action[3] <= height * .65
-                  and abs((action[0] + action[2]) / 2 - width / 2) <= width * .28
-                  and _summary_card(brand, action, containers, size)
-                  for tagline in taglines)
-    return close or summary
+    is_full_text = exact(label).rstrip(">＞") == "查看全文"
+    summary_with_tagline = is_full_text and any(
+        _summary_header(brand, tagline, size)
+        and 0 <= action[1] - tagline[3] <= height * .35
+        and action[3] <= height * .75
+        and abs((action[0] + action[2]) / 2 - width / 2) <= width * .28
+        and _summary_card(brand, action, containers, size)
+        for tagline in taglines
+    )
+    summary_without_tagline = (
+        is_full_text
+        and not taglines
+        and height * .12 <= brand[1] < brand[3] <= height * .45
+        and action[3] <= height * .78
+        and abs((action[0] + action[2]) / 2 - width / 2) <= width * .28
+        and any(
+            parent[0] <= brand[0] < brand[2] <= parent[2]
+            and parent[0] <= action[0] < action[2] <= parent[2]
+            and 0 <= brand[1] - parent[1] <= height * .09
+            and brand[3] <= action[1] < action[3] <= parent[3]
+            and parent[2] - parent[0] >= width * .65
+            and parent[3] - parent[1] <= height * .62
+            and (parent[2] - parent[0]) * (parent[3] - parent[1]) <= width * height * .58
+            for parent in containers
+        )
+    )
+    return close or summary_with_tagline or summary_without_tagline
 
 
 def platform_entry_visible(observation):
@@ -169,20 +189,27 @@ def brand_entry_defaults(observation):
         if not _entry_label(label):
             continue
         button = node["bounds"]
+        is_full_text = exact(label).rstrip(">＞") == "查看全文"
+        area_limit = lw * lh * (.58 if is_full_text else .30)
         for brand in brands:
+            if is_full_text and brand[3] > button[1]:
+                continue
             shared = [parent["bounds"] for parent in visible_nodes
                       if parent["bounds"][0] <= min(brand[0], button[0]) and parent["bounds"][1] <= min(brand[1], button[1])
                       and parent["bounds"][2] >= max(brand[2], button[2]) and parent["bounds"][3] >= max(brand[3], button[3])
                       and .2 * lw <= parent["bounds"][2] - parent["bounds"][0]
-                      and (parent["bounds"][2] - parent["bounds"][0]) * (parent["bounds"][3] - parent["bounds"][1]) <= lw * lh * .30]
+                      and parent["bounds"][3] - parent["bounds"][1] <= lh * (.62 if is_full_text else .55)
+                      and (parent["bounds"][2] - parent["bounds"][0]) * (parent["bounds"][3] - parent["bounds"][1]) <= area_limit]
             if not shared:
                 continue
             card = min(shared, key=lambda bounds: (bounds[2] - bounds[0]) * (bounds[3] - bounds[1]))
             region = [max(0, card[0] / lw), max(0, card[1] / lh), min(1, card[2] / lw), min(1, card[3] / lh)]
-            attr = "resource_id" if node.get("resource_id") else "text" if node.get("text") else "description"
-            defaults.append(tap(attr, node[attr], region))
-    if defaults:
-        return defaults
+            # Prefer semantic text/description before obfuscated resource_id (which Douyin often shares across card children).
+            for attr in ("text", "description", "resource_id"):
+                if node.get(attr):
+                    candidate = tap(attr, node[attr], region)
+                    if candidate not in defaults:
+                        defaults.append(candidate)
     visible = _label_boxes(observation)
     taglines = [box for label, box in visible if label == ENTRY_TAGLINE]
     for line in observation.texts:
@@ -196,8 +223,10 @@ def brand_entry_defaults(observation):
         l, t, r, b = button
         region = [max(0, l / lw - .2), max(0, t / lh - .06), min(1, r / lw + .2), min(1, b / lh + .06)]
         label = exact(line["text"]).rstrip(">＞")
-        defaults.append({"actions": [{"type": "tap", "target": {
-            "kind": "ocr", "pattern": "^" + re.escape(label) + r"[>＞]?$", "region": region}}]})
+        candidate = {"actions": [{"type": "tap", "target": {
+            "kind": "ocr", "pattern": "^" + re.escape(label) + r"[>＞]?$", "region": region}}]}
+        if candidate not in defaults:
+            defaults.append(candidate)
     return defaults
 
 
