@@ -26,6 +26,8 @@ _ISSUE_EVENTS = frozenset({
     "binding_rejected",
     "answer_capture_failed",
     "question_incomplete",
+    "question_failed_continued",
+    "batch_stopped_consecutive_failures",
     "recovery_started",
     "recovery_dispatched",
     "guide_overlay_detected",

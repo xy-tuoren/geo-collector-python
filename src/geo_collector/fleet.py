@@ -152,6 +152,8 @@ def _build_worker_command(
         cmd.extend(["--adb", adb_path])
     if getattr(args, "events", False):
         cmd.append("--events")
+    if getattr(args, "continue_on_error", False) and mode in {"run", "resume", "retry-failed"}:
+        cmd.append("--continue-on-error")
     for step in getattr(args, "teach", []) or []:
         cmd.extend(["--teach", step])
 
@@ -182,9 +184,9 @@ def _build_worker_command(
         cmd.extend(["--output", str(device_output)])
         if getattr(args, "learn", False):
             cmd.append("--learn")
-    elif mode == "resume":
+    elif mode in {"resume", "retry-failed"}:
         if run_directory is None:
-            raise ValueError("worker resume 缺少批次目录")
+            raise ValueError(f"worker {mode} 缺少批次目录")
         cmd.append(str(run_directory))
     else:
         raise ValueError(f"不支持的 worker 模式：{mode}")
@@ -546,14 +548,109 @@ def resume_fleet(args, fleet_directory: Path, *, spawn=None) -> dict:
     }
 
 
+def retry_failed_fleet(args, fleet_directory: Path, *, spawn=None) -> dict:
+    """Retry only failed tasks across device shards in a fleet directory."""
+    fleet_dir = Path(fleet_directory).resolve()
+    state = read_json(fleet_dir / FLEET_FILE)
+    shards = state.get("shards", [])
+    by_serial = {row["serial"]: row for row in state.get("devices", []) if isinstance(row, dict)}
+    rule_root = Path(state["rule_root"])
+    adb_path = getattr(args, "adb", None) or state.get("adb")
+
+    retry_shards: list[tuple[dict, Path, Path]] = []
+    untouched_rows: dict[str, dict] = {}
+    for shard in shards:
+        serial = shard["serial"]
+        row = by_serial.get(serial, {"serial": serial, "status": "unknown"})
+        run_dir_str = row.get("run_directory")
+        run_dir = Path(run_dir_str) if isinstance(run_dir_str, str) and run_dir_str else None
+        run_json = run_dir / "调试产物" / "run.json" if run_dir else None
+        has_failed = False
+        if run_json and run_json.is_file():
+            sub = read_json(run_json)
+            has_failed = any(t.get("status") == "failed" for t in sub.get("tasks", []))
+        if has_failed and run_dir is not None:
+            retry_shards.append((shard, run_dir, run_dir.parent))
+        else:
+            untouched_rows[serial] = row
+
+    if not retry_shards:
+        rows = [untouched_rows[s["serial"]] for s in shards]
+        status, complete = _aggregate_status(rows)
+        return {
+            "status": status,
+            "complete": complete,
+            "fleet_directory": str(fleet_dir),
+            "device_count": len(rows),
+            "retried_devices": 0,
+            "captured": sum(int(r.get("captured", 0)) for r in rows),
+            "entry_not_found": sum(int(r.get("entry_not_found", 0)) for r in rows),
+            "devices": rows,
+        }
+
+    mirror_enabled = bool(getattr(args, "screen", False) or getattr(args, "screen_control", False))
+    scrcpy_bin = None
+    windows: list[dict[str, int] | None] = [None] * len(retry_shards)
+    if mirror_enabled:
+        inst = resolve_scrcpy(scrcpy_path=getattr(args, "scrcpy", None), auto_install=True)
+        scrcpy_bin = inst.executable
+        windows = tile_window_layout(
+            len(retry_shards),
+            window_width=getattr(args, "window_width", 360),
+            columns=getattr(args, "columns", None),
+        )
+
+    worker_specs = []
+    for (shard, run_dir, device_output), window in zip(retry_shards, windows):
+        cmd = _build_worker_command(
+            args,
+            mode="retry-failed",
+            shard=shard,
+            rule_root=rule_root,
+            adb_path=adb_path,
+            run_directory=run_dir,
+            scrcpy_path=scrcpy_bin,
+            window=window,
+        )
+        worker_specs.append({
+            "mode": "retry-failed",
+            "shard": shard,
+            "device_output": device_output,
+            "run_directory": run_dir,
+            "window": window,
+            "command": cmd,
+        })
+
+    ran_rows = {row["serial"]: row for row in _execute_workers(fleet_dir, worker_specs, spawn=spawn)}
+    merged_rows = [
+        ran_rows[shard["serial"]] if shard["serial"] in ran_rows else untouched_rows[shard["serial"]]
+        for shard in shards
+    ]
+    status, complete = _aggregate_status(merged_rows)
+    state.update(status=status, complete=complete, updated_at=time.time(), devices=merged_rows)
+    write_json(fleet_dir / FLEET_FILE, state)
+    return {
+        "status": status,
+        "complete": complete,
+        "fleet_directory": str(fleet_dir),
+        "device_count": len(merged_rows),
+        "retried_devices": len(retry_shards),
+        "captured": sum(int(r.get("captured", 0)) for r in merged_rows),
+        "entry_not_found": sum(int(r.get("entry_not_found", 0)) for r in merged_rows),
+        "devices": merged_rows,
+    }
+
+
 def status_fleet(fleet_directory: Path) -> dict:
     """Compact offline progress summary across all device shards in a fleet."""
     from .cli import status_run
+    from .setup import package_version
 
     fleet_dir = Path(fleet_directory).resolve()
     state = read_json(fleet_dir / FLEET_FILE)
     by_serial = {row["serial"]: row for row in state.get("devices", []) if isinstance(row, dict)}
     devices_summary: list[dict] = []
+    shard_etas: list[float] = []
     total = done = captured = entry_not_found = pending = failed = needs_repair = agent_requests = 0
     for shard in state.get("shards", []):
         serial = shard["serial"]
@@ -570,6 +667,8 @@ def status_fleet(fleet_directory: Path) -> dict:
             failed += sub["failed"]
             needs_repair += sub["needs_repair"]
             agent_requests += sub["agent_requests"]
+            if isinstance(sub.get("eta_minutes"), (int, float)):
+                shard_etas.append(float(sub["eta_minutes"]))
             devices_summary.append({
                 "serial": serial,
                 "status": sub["status"],
@@ -577,7 +676,9 @@ def status_fleet(fleet_directory: Path) -> dict:
                 "total": sub["total"],
                 "captured": sub["captured"],
                 "entry_not_found": sub["entry_not_found"],
+                "failed": sub["failed"],
                 "needs_repair": sub["needs_repair"],
+                "eta_minutes": sub.get("eta_minutes"),
                 "current": sub["current"],
                 "run_directory": sub["run_directory"],
             })
@@ -592,19 +693,24 @@ def status_fleet(fleet_directory: Path) -> dict:
                 "total": expected_count,
                 "captured": 0,
                 "entry_not_found": 0,
+                "failed": 0,
                 "needs_repair": 0,
+                "eta_minutes": None,
                 "current": None,
                 "run_directory": run_dir_str,
             })
     now = state.get("finished_at") or time.time()
     created = state.get("created_at")
     elapsed = round(max(0.0, now - created), 1) if isinstance(created, (int, float)) else None
+    eta_minutes = round(max(shard_etas), 1) if shard_etas else (0.0 if pending == 0 and needs_repair == 0 else None)
     return {
         "mode": "fleet",
+        "version": package_version(),
         "fleet_directory": str(fleet_dir),
         "status": state.get("status"),
         "device_count": len(devices_summary),
         "elapsed_seconds": elapsed,
+        "eta_minutes": eta_minutes,
         "total": total,
         "done": done,
         "captured": captured,

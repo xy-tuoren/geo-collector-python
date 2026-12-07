@@ -215,9 +215,62 @@ def recover_current(device, store, run_dir, state, action, reason):
     engine.save()
 
 
-def run_questions(device, store, run_dir, state, wait=0, teach=()):
+def prepare_retry_failed(run_dir, state):
+    """Reset non-uncertain failed tasks back to pending/start so a batch can retry only failures."""
+    tasks = state.get("tasks", [])
+    uncertain = [t for t in tasks if t.get("status") != "complete" and t.get("phase") == "submitting"]
+    if uncertain or state.get("inflight"):
+        raise ValueError("存在发送状态不确定的题目，请先 resume 只读确认，不能通过 retry-failed 重跑")
+    retried = []
+    for task in tasks:
+        if task.get("status") == "failed":
+            task["status"] = "pending"
+            task["phase"] = "start"
+            task["retry_count"] = int(task.get("retry_count", 0)) + 1
+            for stale in ("failure", "failure_request", "error", "direct_open"):
+                task.pop(stale, None)
+            retried.append(f"{task['entry']}/{task['index']:03d}")
+    if retried:
+        for key in ("pending_request", "inflight", "body_resume", "products_resume",
+                    "capture_preparation", "exploration", "entry_scan_resume", "last_pause"):
+            state.pop(key, None)
+        state["cursor"] = 0
+        state["status"] = "running"
+        state.pop("finished_at", None)
+        write_json(Path(run_dir).resolve() / "调试产物" / "run.json", state)
+    return retried
+
+
+def _fatal_batch_blocker(error, task, state):
+    if task.get("phase") == "submitting" or state.get("inflight"):
+        return True
+    message = str(error)
+    if any(token in message for token in ("手机仍被锁定", "已断开", "未连接", "ADB命令失败", "分屏或浮窗", "未授权")):
+        return True
+    if isinstance(error, NeedsRepair):
+        req_path = Path(error.request)
+        if req_path.is_file():
+            req = read_json(req_path)
+            if req.get("uncertain_send") or req.get("uncertain_action"):
+                return True
+            try:
+                from .handoff import build_handoff
+                ctx = build_handoff(req["run_directory"], limit=12)
+                if ctx["prompt"].get("triage", {}).get("failure_class") == "user_action_required":
+                    return True
+            except Exception:
+                pass
+    return False
+
+
+def run_questions(device, store, run_dir, state, wait=0, teach=(), *, continue_on_error=None):
     run_dir = Path(run_dir).resolve()
     tasks = state.get("tasks", [])
+    if continue_on_error is None:
+        continue_on_error = bool(state.get("continue_on_error", False))
+    else:
+        continue_on_error = bool(continue_on_error)
+        state["continue_on_error"] = continue_on_error
     if not tasks or any(task.get("entry") not in PACKAGES or isinstance(task.get("index"), bool) or not isinstance(task.get("index"), int) or task["index"] < 1
                         or not isinstance(task.get("text"), str) or not task["text"].strip() or task.get("phase", "start") not in PHASES for task in tasks):
         raise ValueError("任务必须包含支持的入口、明确题号、完整题目和有效断点。")
@@ -231,12 +284,16 @@ def run_questions(device, store, run_dir, state, wait=0, teach=()):
         raise ValueError("不能在另一台手机恢复当前问题。")
     # Older incomplete checkpoints may have advanced past a failed task. Resume
     # that task's existing phase; capture still has to prove its exact question.
-    unfinished = next((index for index, task in enumerate(tasks) if task.get("status") != "complete"), len(tasks))
+    if continue_on_error:
+        unfinished = next((index for index, task in enumerate(tasks) if task.get("status") not in {"complete", "failed"}), len(tasks))
+    else:
+        unfinished = next((index for index, task in enumerate(tasks) if task.get("status") != "complete"), len(tasks))
     state["cursor"] = min(state.get("cursor", 0), unfinished)
     engine = StepEngine(device, store, run_dir, state, wait=wait, teach=teach)
+    consecutive_failures = 0
     for cursor in range(state.get("cursor", 0), len(tasks)):
         task = tasks[cursor]
-        if task.get("status") == "complete":
+        if task.get("status") == "complete" or (continue_on_error and task.get("status") == "failed"):
             continue
         state.update(cursor=cursor, status="running")
         task["status"] = "running"
@@ -318,8 +375,30 @@ def run_questions(device, store, run_dir, state, wait=0, teach=()):
                 engine.commit_flows(result)
                 task.update(status="complete", outcome="captured", answer=str(debug / "answer.json"))
                 _phase(engine, task, "done")
+                state.pop("last_pause", None)
                 engine.log("question_complete", answer=task["answer"])
+            consecutive_failures = 0
         except NeedsRepair as error:
+            if continue_on_error and state.get("mode") != "current" and not _fatal_batch_blocker(error, task, state):
+                _save_failure(engine, task, debug, error)
+                task.update(status="failed", failure=str(debug / "failure.json"),
+                            failure_request=str(error.request), error=str(error))
+                for key in ("pending_request", "inflight", "body_resume", "products_resume",
+                            "capture_preparation", "exploration", "entry_scan_resume", "last_pause"):
+                    state.pop(key, None)
+                consecutive_failures += 1
+                engine.log("question_failed_continued", error=str(error), phase=task["phase"],
+                           failure=task["failure"], failure_request=task["failure_request"],
+                           consecutive_failures=consecutive_failures)
+                if consecutive_failures >= 3:
+                    state["status"] = "incomplete"
+                    engine.log("batch_stopped_consecutive_failures", consecutive_failures=consecutive_failures)
+                    engine.save()
+                    return state
+                state["cursor"] = cursor + 1
+                state["status"] = "running"
+                engine.save()
+                continue
             task["status"] = "needs_repair"
             state["status"] = "needs_repair"
             _save_failure(engine, task, debug, error)
@@ -339,9 +418,23 @@ def run_questions(device, store, run_dir, state, wait=0, teach=()):
                 state["status"] = "incomplete"
                 engine.save()
                 raise
-            task.update(status="failed", failure=str(debug / "failure.json"))
-            state.pop("inflight", None)
-            state.pop("pending_request", None)
+            task.update(status="failed", failure=str(debug / "failure.json"), error=str(error))
+            for key in ("pending_request", "inflight", "body_resume", "products_resume",
+                        "capture_preparation", "exploration", "entry_scan_resume", "last_pause"):
+                state.pop(key, None)
+            if continue_on_error and state.get("mode") != "current" and not _fatal_batch_blocker(error, task, state):
+                consecutive_failures += 1
+                engine.log("question_failed_continued", error=str(error), phase=task["phase"],
+                           failure=task["failure"], consecutive_failures=consecutive_failures)
+                if consecutive_failures >= 3:
+                    state["status"] = "incomplete"
+                    engine.log("batch_stopped_consecutive_failures", consecutive_failures=consecutive_failures)
+                    engine.save()
+                    return state
+                state["cursor"] = cursor + 1
+                state["status"] = "running"
+                engine.save()
+                continue
             state["status"] = "incomplete"
             engine.log("question_incomplete", error=str(error), failure=task["failure"])
             engine.save()

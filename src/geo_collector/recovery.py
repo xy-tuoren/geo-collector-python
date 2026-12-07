@@ -459,15 +459,33 @@ class StepEngine:
             request = read_json(request_file)
             if request["step"] != step or request["question_index"] != self.state["index"] or request["entry"] != self.state["entry"]:
                 raise RuntimeError("断点的步骤或题目身份不匹配")
+            response_exists = (request_file.parent / "response.json").exists()
+            if not response_exists:
+                request["resume_repeats"] = int(request.get("resume_repeats", 0)) + 1
+                write_json(request_file, request)
+                self.state["last_pause"] = {
+                    "key": [self.state["entry"], self.state["index"], step, request.get("sha256")],
+                    "repeats": request["resume_repeats"],
+                }
+                self.save()
         else:
+            if not observation.texts and callable(getattr(self.device, "recognize", None)):
+                try:
+                    self.device.recognize(observation)
+                except Exception:
+                    pass
             directory = self.run_dir / "调试产物" / "repairs" / uuid.uuid4().hex
             save_observation(directory, observation)
             request_file = directory / "request.json"
+            digest = hashlib.sha256(observation.png).hexdigest()
+            pause_key = [self.state["entry"], self.state["index"], step, digest]
+            last_pause = self.state.get("last_pause") or {}
+            repeats = int(last_pause.get("repeats", 0)) + 1 if last_pause.get("key") == pause_key else 0
             request = {"version": 1, "request_id": directory.name, "status": "pending", "step": step, "goal": goal,
                        "reason": str(reason), "entry": self.state["entry"], "question_index": self.state["index"],
                        "package": observation.package, "hints": list(hints), "uncertain_send": uncertain_send,
-                       "uncertain_action": uncertain_action,
-                       "sha256": hashlib.sha256(observation.png).hexdigest(), "screenshot": str(directory / "screen.png"),
+                       "uncertain_action": uncertain_action, "resume_repeats": repeats,
+                       "sha256": digest, "screenshot": str(directory / "screen.png"),
                        "observation": str(directory / "observation.json"), "run_directory": str(self.run_dir),
                        "rule_assets": str(self.store.assets), "coordinate_space": "physical_pixels",
                        "contract": CONTRACT, "phase": self.state.get("phase"), "mode": self.state.get("mode"),
@@ -479,10 +497,11 @@ class StepEngine:
             if uncertain_send or uncertain_action:
                 request["allowed_resolutions"] = ["resume"]
             write_json(request_file, request)
-            self.state.update(status="needs_repair", pending_request=str(request_file))
+            self.state.update(status="needs_repair", pending_request=str(request_file),
+                              last_pause={"key": pause_key, "repeats": repeats})
             self.state["agent_requests"] = self.state.get("agent_requests", 0) + 1
             self.save()
-            self.log("repair_requested", request=str(request_file), step=step, reason=str(reason))
+            self.log("repair_requested", request=str(request_file), step=step, reason=str(reason), repeat_count=repeats + 1)
         if hand_back:
             raise NeedsRepair(request_file)
         response_file = request_file.parent / "response.json"

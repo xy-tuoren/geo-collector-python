@@ -13,29 +13,31 @@ description: 安装、升级并使用 geo-collect CLI 从安卓手机采集小�
 2. **一步启动整批（默认带 `--screen`，严禁加 `--learn`）**：
    ```bash
    # 单题直接传 --question（无需先写题库文件）；多题传 UTF-8 每行一题的 --questions-file
-   geo-collect run --entry xiaohe douyin toutiao douyin-direct \
+   geo-collect run --entry xiaohe doubao douyin toutiao douyin-direct \
      --questions-file captures/questions.txt --serial <设备序列号> --screen
 
-   # 未指定序列号且仅连 1 台手机时可省略 --serial；多台空闲手机并行平铺用 --all-devices
-   geo-collect run --all-devices --screen --entry xiaohe douyin toutiao douyin-direct \
-     --questions-file captures/questions.txt
+   # 大批量（如 >50 题或通宵跑批）推荐加 --continue-on-error 防单题偶发异常卡死整批，跑完后用 retry-failed 补跑失败题；
+   # 多台空闲手机并行平铺直接用 --all-devices（N 台手机 ≈ N 倍提速）：
+   geo-collect run --all-devices --continue-on-error --screen \
+     --entry xiaohe doubao --questions-file captures/questions.txt
    ```
-   - **严禁在日常或新设备首次采集时加 `--learn`**：四个入口均内置自动规则，普通 `run` 即可全自动跑通；`--learn` 会强制跳过内置规则故意触发退出码 `20`，仅在用户明确要求强制示教时使用。
+   - **严禁在日常或新设备首次采集时加 `--learn`**：五个入口均内置自动规则，普通 `run` 即可全自动跑通；`--learn` 会强制跳过内置规则故意触发退出码 `20`，仅在用户明确要求强制示教时使用。
+   - **严禁手写外部土法监控/滑动脚本绕过 CLI**：不要自己写 `adb swipe`、正则解析 `screen.xml` 或无限循环 `resume` 的外挂监控脚本；长批防卡死请直接使用 CLI 内置的 `--continue-on-error` 与 `geo-collect retry-failed <批次目录>`。
    - **桌面环境默认带 `--screen`**（无图形界面 SSH 除外）。若在 Git 仓库内，确保 `captures/` 与 `.geo-collector/` 已在 `.gitignore` 中。
-3. **仅在命令报错时按需补查**：
-   - 未找到命令：唯一官方 PyPI 包名 `xiaohe-geo-collector`，执行 `uv tool install --force --python 3.11 --default-index https://pypi.tuna.tsinghua.edu.cn/simple xiaohe-geo-collector` 并运行 `geo-collect setup --installed`（升级用 `geo-collect upgrade --mirror tuna`）。
+3. **仅在命令报错或缺少入口时按需补查**：
+   - 未找到命令或老版本缺少入口（例如 `geo-collect entries` 不含 `doubao`）：唯一官方 PyPI 包名 `xiaohe-geo-collector`，优先升级 `geo-collect upgrade`（或国内源 `geo-collect upgrade --mirror tuna`），切勿切回废弃的旧版外部插件；首次安装执行 `uv tool install --force --python 3.11 --default-index https://pypi.tuna.tsinghua.edu.cn/simple xiaohe-geo-collector && geo-collect setup --installed`。
    - 报设备未指定/未授权/环境缺失：跑 `geo-collect devices` 或 `geo-collect doctor`，仅在 `uv`/`adb`/系统依赖报错时读取 [references/install.md](references/install.md)。
 
 ## 低延迟运行与上下文瘦身铁律
 
 - **严禁读取巨型调试文件（防止上下文膨胀拖慢每轮推理）**：**绝对不要**用 `read_file`/`cat` 直接读取 `observation.json`（70KB+ 原始 XML）、`screen.xml`、`run.json`（90KB+）或全量 `events.jsonl`。
-- **被动等待 + 300B 轻量同步**：启动后台 `run/resume` 后利用进程退出回调或 3～5 分钟超时通知（如 `NotificationTimeoutSeconds`）等待，不要高频轮询。需要汇报进度时仅离线执行 **`geo-collect status <批次或fleet目录>`**（约 300 字节 JSON）。
-- 已有回答采集用 `--capture-current-answer`（须明确 1 个入口和准确 1 题）。暂停后始终 `resume <原批次目录> --screen`，绝不新开批次绕过发送断点。
+- **被动等待 + 400B 轻量同步**：启动后台 `run/resume` 后利用进程退出回调或 3～5 分钟超时通知（如 `NotificationTimeoutSeconds`）等待，不要高频轮询。需要汇报进度时仅离线执行 **`geo-collect status <批次或fleet目录>`**（内置版本号、单题中位耗时 `median_task_seconds` 与剩余预估 `eta_minutes`）。
+- 已有回答采集用 `--capture-current-answer`（须明确 1 个入口和准确 1 题）。暂停后始终 `resume <原批次目录> --screen`，绝不新开批次绕过发送断点；带 `--continue-on-error` 跑完后若有失败题，用 `geo-collect retry-failed <批次或fleet目录> --screen` 补跑。
 
 ## 退出码 20 极速接管（目标 1～2 轮闭环）
 
 仅当 `run/resume` 返回退出码 `20` 时介入：
-1. **直接复用内联 `handoff`（省去第 1 轮空跑）**：`run/resume` 退出 `20` 的 stdout JSON **已直接内联完整精简 `handoff`**（含 `step`、`triage`、`prior_lessons`、`candidates`、`screenshot`、`sha256`、`allowed_resolutions`），**禁止再无参数重复跑一遍 `geo-collect handoff`**！仅当 `candidates_truncated: true` 且候选不含目标控件时，才用 `geo-collect handoff <批次> --query <关键词>` 微查询（几百字节返回匹配节点与含低置信度 OCR）。
+1. **直接复用内联 `handoff` 且严禁盲目空转 `resume`**：`run/resume` 退出 `20` 的 stdout JSON **已直接内联完整精简 `handoff`**（含 `step`、`triage`、`prior_lessons`、`candidates`、`screenshot`、`sha256`、`repeat_count`、`stop_blind_resume`、`allowed_resolutions`），**禁止再无参数重复跑一遍 `geo-collect handoff`**！一旦 `stop_blind_resume: true`（`repeat_count >= 2`），**严禁再次无修改空跑 `resume`**，必须先读图分析并按 `allowed_resolutions` 修复/恢复或询问用户。仅当 `candidates_truncated: true` 且候选不含目标控件时，才用 `geo-collect handoff <批次> --query <关键词>` 微查询。
 2. **同一轮并行读图与速查卡**：在同一轮内并行读取 `screenshot` 原图与 [references/repair.md](references/repair.md)（同会话读过一次后无需重读），随后按 `repair.md` 的 **单回合 `&&` 链式模板** 一步完成「预演 + 提交 + `resume`」。日常零异常跑批无需读取 `repair.md`。
 
 ## 结束、日志查询与报告

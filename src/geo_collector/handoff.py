@@ -299,7 +299,8 @@ def build_handoff(run_directory, status=None, *, limit=24):
     fingerprint = hashlib.sha256(json.dumps(fingerprint_data, ensure_ascii=False, sort_keys=True).encode()).hexdigest()
     return {"prompt": prompt, "targets": targets, "fingerprint": fingerprint,
             "request": str(Path(pending).resolve()) if pending else None,
-            "request_sha256": request.get("sha256"), "scene": str(scene) if scene else None,
+            "request_sha256": request.get("sha256"), "resume_repeats": int(request.get("resume_repeats", 0)),
+            "scene": str(scene) if scene else None,
             "screenshot": str(screenshot) if screenshot else None, "sha256": digest,
             "task_key": f"{task.get('entry')}:{task.get('index')}", "run_directory": str(root)}
 
@@ -356,10 +357,17 @@ def handoff_summary(run_directory, *, limit=24, query=None):
         return {"status": state.get("status", "unknown"), "pending": False, "run_directory": str(root),
                 "request": None, "screenshot": None, "scene": None}
     context = build_handoff(run_directory, limit=limit)
+    repeat_count = int(context.get("resume_repeats", 0)) + 1
     result = {"status": state.get("status", "needs_repair"), "pending": True, **context["prompt"],
               "fingerprint": context["fingerprint"], "request": context["request"], "sha256": context["sha256"],
-              "preview": "repair <request> --sha256 <sha256> --preview [--candidate <id> --role <role> | --plan <file>]",
+              "repeat_count": repeat_count, "stop_blind_resume": repeat_count >= 2,
+              "preview": "repair <request> --sha256 <sha256> --preview [--candidate <id> --role <role> | --plan <file|json>]",
               "screenshot": context["screenshot"], "scene": context["scene"]}
+    if repeat_count >= 2:
+        result["warning"] = (
+            f"同一未变化现场已连续暂停 {repeat_count} 次，严禁继续盲目空转 resume；"
+            "请查看 screenshot 并按 allowed_resolutions 执行修复、恢复或询问用户"
+        )
     if query:
         scene_path = _inside(context["scene"], root) if context.get("scene") else None
         obs_file = _inside(scene_path if scene_path.name == "observation.json" else scene_path / "observation.json", root) if scene_path else None

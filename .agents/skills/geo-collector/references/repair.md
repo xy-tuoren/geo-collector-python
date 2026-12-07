@@ -31,13 +31,14 @@ geo-collect repair <request.json> --sha256 <sha256> --candidate o5 --role sessio
   && geo-collect repair <request.json> --sha256 <sha256> --candidate o5 --role session_welcome \
   && geo-collect resume <批次目录> --screen
 
-# 模板 B：自定义弹性定位 JSON（OCR 空白用 \s* 容错，避免窄 region，不写动态题目文本）+ 单轮恢复
+# 模板 B：直接传内联 JSON（跨 bash/sh/PowerShell 通用，无需临时文件或 <(...) 进程替换；也兼容文件路径）+ 单轮恢复
 PLAN='{"actions":[{"type":"tap","target":{"kind":"node","attr":"class_name","value":"android.widget.EditText"}}]}'
-geo-collect repair <request.json> --sha256 <sha256> --plan <(printf '%s' "$PLAN") --preview \
-  && geo-collect repair <request.json> --sha256 <sha256> --plan <(printf '%s' "$PLAN") \
+geo-collect repair <request.json> --sha256 <sha256> --plan "$PLAN" --preview \
+  && geo-collect repair <request.json> --sha256 <sha256> --plan "$PLAN" \
   && geo-collect resume <批次目录> --screen
 ```
 
+- 一旦退出 `20` JSON 出现 `"stop_blind_resume": true`，**禁止再无修改重复执行 `resume`**；必须先读取 `screenshot` 并执行对应修复/恢复动作或向用户说明阻塞点。
 - 若用户在对话点拨了排障经验，顺手记录：`geo-collect teach <批次> lesson --strategy <策略> --match '<关键词>' --note '<一句话经验>'`（人工阻塞类加 `--immediate`）。
 
 ## 3. 不可妥协的安全与验收约束

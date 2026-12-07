@@ -4,6 +4,7 @@ from __future__ import annotations
 import base64
 import io
 from collections import OrderedDict
+from concurrent.futures import ThreadPoolExecutor
 from copy import deepcopy
 import hashlib
 import logging
@@ -381,8 +382,15 @@ class Device:
 
     def _observe_once(self, ocr=False):
         logical_size, rotation, package, activity = self._state()
-        xml = self._device.dump_hierarchy(compressed=False, pretty=False, max_depth=70)
-        png = self.screenshot()
+        if self._adb_device is not None and self._fast_screencap:
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                xml_future = pool.submit(self._device.dump_hierarchy, compressed=False, pretty=False, max_depth=70)
+                png_future = pool.submit(self.screenshot)
+                xml = xml_future.result()
+                png = png_future.result()
+        else:
+            xml = self._device.dump_hierarchy(compressed=False, pretty=False, max_depth=70)
+            png = self.screenshot()
         physical_size = _png_size(png)
         validate_geometry(logical_size, physical_size, rotation)
         nodes = parse_nodes(xml)

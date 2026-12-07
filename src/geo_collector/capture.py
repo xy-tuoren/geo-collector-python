@@ -41,6 +41,8 @@ GUIDE_HINT = r"^在这里查看[「『“\"]?历史对话[」』”\"]?$"
 
 
 def guide_visible(observation):
+    if observation.package == "com.larus.nova":
+        return False
     return any(normalized(_label(item)) == "在这里查看历史对话" for item in [*observation.nodes, *_ocr(observation)])
 
 
@@ -1178,8 +1180,10 @@ class AnswerCapture:
                     return (self.viewport[0], avatar_bottom + 4, self.viewport[2], self.viewport[3])
         return self.viewport
 
-    def _settled(self, initial=None, *, deadline=None, navigation=False):
+    def _settled(self, initial=None, *, deadline=None, navigation=False, need_ocr=None):
         started = self._clock()
+        if need_ocr is None:
+            need_ocr = self.package != "com.larus.nova"
         probe_fn = getattr(self.device, "probe_image", None)
         fast_probe = callable(probe_fn)
         if fast_probe:
@@ -1228,7 +1232,8 @@ class AnswerCapture:
                 next_current = after.png
                 method = "adb_png_hierarchy_png"
             if pair_ok:
-                self.device.recognize(after)
+                if need_ocr:
+                    self.device.recognize(after)
                 if hasattr(self.engine, "decorate"):
                     after = self.engine.decorate(after)
                 if not guide_visible(after):
@@ -1266,11 +1271,13 @@ class AnswerCapture:
         content_seen = _answer_content_visible(current, self.viewport, question)
         direct = self.engine.state.get("entry") == "douyin-direct"
         is_doubao = self.package == "com.larus.nova"
+        is_xiaohe = self.package == "com.aurora.xiaohe.aidoctor"
         probe_fn = getattr(self.device, "probe_image", None)
         fast_seek = callable(probe_fn) and not direct
+        explicit_complete = False
         end_observations = [self._save("tail-initial", current)] if direct else []
         while self._clock() < deadline:
-            if fast_seek and unchanged == 0:
+            if fast_seek and unchanged == 0 and not explicit_complete:
                 before_probe = probe_fn()
                 for hop in range(4):
                     if self._clock() >= deadline:
@@ -1289,10 +1296,15 @@ class AnswerCapture:
             loading = any(re.search(r"停止生成|停止回答|正在思考|思考中|生成中|正在生成|加载中|加载失败|重新加载|联网搜索中", _label(line)) for line in _physical_labels(after))
             loading = loading or any(node.get("class_name", "").endswith("ProgressBar") for node in after.nodes)
             platform_complete = True
+            explicit_complete = False
             if is_doubao:
                 from .platforms import doubao
                 loading = loading or doubao.loading_visible(after)
                 platform_complete = doubao.answer_complete_visible(after)
+                explicit_complete = platform_complete
+            elif is_xiaohe:
+                from .platforms import xiaohe
+                explicit_complete = (not loading) and xiaohe.answer_complete_toolbar_visible(after, self.viewport)
             content_seen = content_seen or _answer_content_visible(after, self.viewport, question)
             compare_bounds = self._stability_bounds(after, navigation=is_doubao)
             if platform_complete and not loading and stable(current.png, after.png, bounds=compare_bounds):
@@ -1302,7 +1314,7 @@ class AnswerCapture:
             current = after
             if direct:
                 end_observations.append(self._save("tail-probe", current))
-            quiet_target = min(self.quiet_seconds, 2.5) if (is_doubao and platform_complete) else self.quiet_seconds
+            quiet_target = min(self.quiet_seconds, 2.5) if explicit_complete else self.quiet_seconds
             elapsed_quiet = self._clock() - quiet_since
             if content_seen and platform_complete and unchanged >= 2 and elapsed_quiet >= quiet_target:
                 self.engine.log("answer_generation_complete", probes=unchanged, quiet_seconds=elapsed_quiet, answer_content_confirmed=True)
@@ -2116,9 +2128,14 @@ class AnswerCapture:
             first_bounds = (first_viewport[0], max(first_viewport[1], target["bounds"][1] - current.physical_size[1] * .006), first_viewport[2], first_viewport[3])
             frame_file = self.attempt / "frame-001.png"
             frame_file.write_bytes(crop(current.png, first_bounds))
+            first_products = (
+                {"present": False, "mode": "none", "complete": True, "first_item_confirmed": True,
+                 "end_confirmed": True, "images_ready": True, "seams_verified": True}
+                if self.package == "com.larus.nova" else product_state(current, self.viewport)
+            )
             checkpoint = {"question": question, "package": self.package, "entry": self.engine.state.get("entry"), "index": self.engine.state.get("index"),
                           "attempt": str(self.attempt), "frame_files": [str(frame_file)], "seams": [], "citations": citations, "citation_details": citation_details, "target": target,
-                          "frame_viewports": [{**first_info, "viewport_physical": list(first_bounds)}], "products": product_state(current, self.viewport),
+                          "frame_viewports": [{**first_info, "viewport_physical": list(first_bounds)}], "products": first_products,
                           "geometry": {"logical_size": list(self.geometry[0]), "physical_size": list(self.geometry[1]), "viewport_physical": list(self.viewport)},
                           "last_observation": self._save("first-frame", current), "counter": self.counter}
             self.engine.state["body_resume"] = checkpoint
@@ -2136,6 +2153,8 @@ class AnswerCapture:
         deadline, unchanged = self._clock() + self.timeout_seconds, 0
         def inspect_products(observation):
             nonlocal products
+            if self.package == "com.larus.nova":
+                return
             candidate = product_state(observation, self.viewport, pending=products.get("pending", False), image_evidence=products.get("image_regions_checked", 0) > 0,
                                       text_only_evidence=products.get("text_only", False))
             if candidate["present"]:
@@ -2277,7 +2296,7 @@ class AnswerCapture:
                 self.viewport = tuple(prepared["viewport_physical"])
                 self._last = current
             else:
-                current = self._observe(ocr=True)
+                current = self._observe(ocr=package != "com.larus.nova")
             if not hasattr(self.engine, "review_capture"):
                 self.engine.resolve_capture_request("capture.review")
             if checkpoint:

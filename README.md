@@ -38,8 +38,11 @@ geo-collect screen --all --window-width 360 --columns 3            # 网格平�
 geo-collect run --all-devices --screen --entry xiaohe douyin \
   --questions-file captures/questions.txt                          # 多机并行分片采集 + 自动平铺投屏
 geo-collect resume /绝对路径/fleet_日期时间 --screen               # 多机断点续跑（已完成设备自动跳过）
+geo-collect retry-failed /绝对路径/批次或fleet目录 --screen        # 仅补跑标记为 failed 的失败题（保留已采完题，拒绝重放不确定发送）
 geo-collect verify /绝对路径/fleet_日期时间                        # 联合验收所有分片覆盖与产物完整性
 ```
+
+长批次（例如数百题通宵采集）可附加 `--continue-on-error`：单题遇到非人工阻塞、非发送不确定的异常时保留现场与 `failure.json` 并标记 `failed` 后继续后续题目（连续失败 3 题自动停机防雪崩），整批结束后用 `geo-collect retry-failed` 集中补跑失败题。`geo-collect repair --plan` 同时支持文件路径与直接传 `'{...}'` 内联 JSON。
 
 默认规则库为当前工作目录的 `.geo-collector/`，换目录执行请显式传 `--rule-dir /绝对路径/.geo-collector`。
 

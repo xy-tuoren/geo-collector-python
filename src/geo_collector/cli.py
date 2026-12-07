@@ -22,7 +22,7 @@ def parser():
     root = argparse.ArgumentParser(description="Python 手机采集：规则自动运行，当前 Agent 按需修复，无额外模型配置。")
     root.add_argument("--version", action="version", version=f"geo-collect {package_version()}")
     commands = root.add_subparsers(dest="command", required=True)
-    for name in ("doctor", "inspect", "run", "resume", "recover"):
+    for name in ("doctor", "inspect", "run", "resume", "recover", "retry-failed"):
         command = commands.add_parser(name)
         command.add_argument("--serial")
         command.add_argument("--adb")
@@ -39,6 +39,9 @@ def parser():
             command.add_argument("--scrcpy", help="配合 --screen 使用，指定自定义 scrcpy 路径")
             command.add_argument("--screen-window", type=int, nargs=3, metavar=("X", "Y", "WIDTH"),
                                  help="指定 --screen 窗口左上角坐标与宽度（多机平铺自动传入）")
+            if name in {"run", "resume", "retry-failed"}:
+                command.add_argument("--continue-on-error", action="store_true",
+                                     help="大批量防单题卡死：单题非发送不确定/非人工阻塞异常时保存现场并标记 failed 后继续跑后续题，连续失败 3 题自动停机；跑完后用 retry-failed 补跑")
             if name == "run":
                 command.add_argument("--serials", help="多机并行采集：逗号分隔手机序列号，自动分摊题目")
                 command.add_argument("--all-devices", action="store_true", help="多机并行采集：自动使用所有已授权手机分摊题目")
@@ -53,7 +56,7 @@ def parser():
                 command.add_argument("--output", type=Path, default=Path("captures"))
             else:
                 command.add_argument("run_directory", type=Path)
-                if name == "resume":
+                if name in {"resume", "retry-failed"}:
                     command.add_argument("--window-width", type=int, default=360, help="多机 --screen 平铺单窗宽度（默认 360）")
                     command.add_argument("--columns", type=int, help="多机 --screen 平铺每行窗口数（默认最多 4 列）")
                 if name == "recover":
@@ -67,7 +70,8 @@ def parser():
     target = repair.add_mutually_exclusive_group()
     target.add_argument("--candidate", help="handoff 中与原始截图绑定的候选 ID")
     target.add_argument("--point", type=float, nargs=2, metavar=("X", "Y"), help="原始PNG物理坐标，自动提取锚点或模板")
-    target.add_argument("--plan", type=Path, help="tap/back/swipe动作，或有节点锚点的layout修复方案")
+    target.add_argument("--plan", help="tap/back/swipe 动作或 layout 修复方案（支持 JSON 文件路径或直接传 '{...}' 内联 JSON）")
+    target.add_argument("--plan-json", dest="plan_json", help="直接传入内联修复方案 JSON 字符串（与 --plan '{...}' 等价）")
     rules = commands.add_parser("rules", help="列出规则及健康度：成功/失败次数、已验证版本、失活原因")
     rules.add_argument("--rule-dir", type=Path, default=Path(".geo-collector"))
     lessons = commands.add_parser("lessons", help="管理本地排障经验库 lessons.json（离线，不连接手机）")
@@ -248,6 +252,7 @@ def new_run(args):
     state = {"artifact_layout_version": 1, "goal_contract_version": CONTRACT["version"], "business_flow_version": 4,
              "status": "running", "created_at": time.time(),
              "mode": "current" if args.capture_current_answer else "batch", "serial": args.serial,
+             "continue_on_error": bool(getattr(args, "continue_on_error", False)),
              "entries": list(dict.fromkeys(args.entry)), "questions": items, "cursor": 0,
              "rule_root": str(rule_root), "agent_requests": 0, "teach": teach,
              "tasks": [{"entry": entry, **item, "status": "pending", "phase": "start"}
@@ -256,12 +261,66 @@ def new_run(args):
     return directory, state
 
 
+def _parse_plan_arg(raw: str) -> dict:
+    text = str(raw).strip()
+    if text.startswith("{"):
+        try:
+            parsed = json.loads(text)
+        except json.JSONDecodeError as exc:
+            raise ValueError(f"内联修复方案 JSON 格式无效：{exc}") from exc
+        if not isinstance(parsed, dict):
+            raise ValueError("内联修复方案 JSON 必须是对象")
+        return parsed
+    return read_json(Path(raw))
+
+
+def _recent_task_median_seconds(directory: Path, completed_keys: set[tuple[str, int]]) -> float | None:
+    events_file = directory / "调试产物" / "events.jsonl"
+    if not completed_keys or not events_file.is_file():
+        return None
+    task_active: dict[tuple[str, int], float] = {}
+    prev_ts: float | None = None
+    prev_key: tuple[str, int] | None = None
+    try:
+        with events_file.open(encoding="utf-8") as stream:
+            for line in stream:
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    row = json.loads(line)
+                except ValueError:
+                    continue
+                ts = row.get("time")
+                if not isinstance(ts, (int, float)):
+                    continue
+                key = (str(row.get("entry") or ""), int(row.get("question_index") or 0))
+                if prev_ts is not None and ts >= prev_ts:
+                    dt = ts - prev_ts
+                    if dt <= 60.0:
+                        target = key if (key[0] and key[1] > 0) else prev_key
+                        if target and target[0] and target[1] > 0:
+                            task_active[target] = task_active.get(target, 0.0) + dt
+                prev_ts = ts
+                if key[0] and key[1] > 0:
+                    prev_key = key
+    except OSError:
+        return None
+    samples = [task_active[k] for k in completed_keys if task_active.get(k, 0.0) > 0.0]
+    if not samples:
+        return None
+    return round(statistics.median(samples[-20:]), 1)
+
+
 def status_run(directory):
+    from .setup import package_version
+
     directory = Path(directory).resolve()
     state = read_json(directory / "调试产物" / "run.json")
     tasks = state.get("tasks", [])
     by_entry = {}
     current = None
+    completed_keys: set[tuple[str, int]] = set()
     captured = entry_not_found = pending = failed = needs_repair = 0
     for task in tasks:
         entry = task.get("entry", "unknown")
@@ -270,6 +329,8 @@ def status_run(directory):
         st = task.get("status")
         outcome = task.get("outcome")
         if st == "complete":
+            if isinstance(task.get("index"), int):
+                completed_keys.add((entry, task["index"]))
             if outcome == "entry_not_found":
                 entry_not_found += 1
                 bucket["entry_not_found"] += 1
@@ -292,12 +353,24 @@ def status_run(directory):
     now = state.get("finished_at") or time.time()
     created = state.get("created_at")
     elapsed = round(max(0.0, now - created), 1) if isinstance(created, (int, float)) else None
+    median_sec = _recent_task_median_seconds(directory, completed_keys)
+    remaining = pending + needs_repair
+    if remaining == 0:
+        eta_minutes = 0.0
+    elif median_sec is not None:
+        eta_minutes = round(remaining * median_sec / 60.0, 1)
+    else:
+        eta_minutes = None
     return {
         "mode": "batch",
+        "version": package_version(),
         "run_directory": str(directory),
         "status": state.get("status"),
         "serial": state.get("serial"),
+        "continue_on_error": bool(state.get("continue_on_error", False)),
         "elapsed_seconds": elapsed,
+        "median_task_seconds": median_sec,
+        "eta_minutes": eta_minutes,
         "total": len(tasks),
         "done": captured + entry_not_found,
         "captured": captured,
@@ -520,7 +593,9 @@ def execute(args):
                            dry_run=args.dry_run, refresh_skills=not args.no_refresh_skills)
     if args.command == "entries":
         from .platforms import ENTRY_LABELS
-        return {"entries": [{"id": key, "name": ENTRY_LABELS[key], "package": platform.PACKAGE,
+        from .setup import package_version
+        return {"version": package_version(),
+                "entries": [{"id": key, "name": ENTRY_LABELS[key], "package": platform.PACKAGE,
                              "default_selected": key in {"xiaohe", "douyin"}}
                             for key, platform in PLATFORMS.items()]}
     if args.command == "handoff":
@@ -544,7 +619,8 @@ def execute(args):
                   "agent_requests": state.get("agent_requests", 0), "recovery_actions": len(state.get("recovery_actions", []))}
         return result
     if args.command == "repair":
-        return submit_repair(args.request, point=args.point, plan=read_json(args.plan) if args.plan else None,
+        raw_plan = getattr(args, "plan_json", None) if getattr(args, "plan_json", None) is not None else args.plan
+        return submit_repair(args.request, point=args.point, plan=_parse_plan_arg(raw_plan) if raw_plan is not None else None,
                              sha256=args.sha256, candidate=args.candidate, role=args.role, preview=args.preview)
     if args.command == "rules":
         return {"rules": RuleStore(args.rule_dir).health()}
@@ -644,17 +720,26 @@ def execute(args):
         from .fleet import is_fleet_directory, resume_fleet
         if is_fleet_directory(args.run_directory):
             return resume_fleet(args, args.run_directory)
+    if args.command == "retry-failed":
+        from .fleet import is_fleet_directory, retry_failed_fleet
+        if is_fleet_directory(args.run_directory):
+            return retry_failed_fleet(args, args.run_directory)
     from .device import Device
-    directory, state = None, None
+    directory, state, retried_tasks = None, None, None
     if args.command == "run":
         directory, state = new_run(args)
-    elif args.command in {"resume", "recover", "teach"}:
+    elif args.command in {"resume", "recover", "teach", "retry-failed"}:
         directory = args.run_directory.resolve()
         state = read_json(directory / "调试产物" / "run.json")
         if args.serial and state.get("serial") and args.serial != state["serial"]:
             raise ValueError("不能在另一台手机恢复未完成的会话，请新建批次")
         if getattr(args, "rule_dir", None) and args.rule_dir.resolve() != Path(state["rule_root"]):
             raise ValueError("恢复必须使用原规则库")
+        if args.command == "retry-failed":
+            from .workflow import prepare_retry_failed
+            retried_tasks = prepare_retry_failed(directory, state)
+            if not retried_tasks:
+                return {**verify_run(directory), "retried": []}
     rule_root = Path(state["rule_root"]) if state else (args.rule_dir or Path(".geo-collector")).resolve()
     lease_key = args.serial or (state or {}).get("serial") or "phone-control"
     with DeviceLease(Path.home() / ".cache" / "geo-collector", lease_key):
@@ -702,8 +787,11 @@ def execute(args):
 
                 run_questions(device, store, directory, state,
                               wait=args.wait_timeout if args.repair == "wait" else 0,
-                              teach=sorted(set(args.teach) | set(state.get("teach", []))))
-                return verify_run(directory)
+                              teach=sorted(set(args.teach) | set(state.get("teach", []))),
+                              continue_on_error=(True if getattr(args, "continue_on_error", False)
+                                                 else (False if args.command == "retry-failed" else None)))
+                verified = verify_run(directory)
+                return {**verified, "retried": retried_tasks} if retried_tasks is not None else verified
         finally:
             device.close()
 

@@ -255,3 +255,33 @@ def enter_answer(engine, task, evidence_dir=None):
 
 def answer_ready(observation):
     return observation.package == PACKAGE
+
+
+def answer_complete_toolbar_visible(observation, viewport_physical) -> bool:
+    """Detect Xiaohe's explicit 5-button answer completion toolbar row inside the viewport."""
+    if observation.package != PACKAGE:
+        return False
+    lw, lh = observation.logical_size
+    _, ph = observation.physical_size
+    required = ("复制", "语音播报", "点赞", "点踩", "分享")
+    by_label: dict[str, list[tuple[int, int, int, int]]] = {label: [] for label in required}
+    for node in nodes(observation):
+        if not node.get("clickable") or not node.get("enabled", True):
+            continue
+        label = str(node.get("description") or node.get("text") or "").strip()
+        if label not in by_label:
+            continue
+        nb = node.get("bounds")
+        if not nb or not (0 <= nb[0] < nb[2] <= lw and 0 <= nb[1] < nb[3] <= lh):
+            continue
+        box = map_bounds(nb, observation.logical_size, observation.physical_size)
+        if viewport_physical[1] <= box[1] < box[3] <= viewport_physical[3]:
+            by_label[label].append(box)
+    if any(not boxes for boxes in by_label.values()):
+        return False
+    tol = max(12, round(ph * .02))
+    for anchor in sorted(by_label["复制"], key=lambda b: b[1], reverse=True):
+        if all(any(abs(box[1] - anchor[1]) <= tol and abs(box[3] - anchor[3]) <= tol for box in by_label[label])
+               for label in required[1:]):
+            return True
+    return False
