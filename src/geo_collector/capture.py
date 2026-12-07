@@ -299,6 +299,39 @@ def question_bubble(observation, question, viewport):
     return None
 
 
+def _probe_has_user_bubble(probe, package, viewport):
+    """Fast pixel-only early-stop check for a right-aligned user bubble (including clipped edges)."""
+    arr = probe if isinstance(probe, np.ndarray) else np.asarray(_image(probe), dtype=np.uint8)
+    if arr.ndim != 3 or arr.shape[2] < 3:
+        return False
+    ph, pw = arr.shape[:2]
+    left = max(0, min(pw, int(viewport[0])))
+    top = max(0, min(ph, int(viewport[1])))
+    right = max(0, min(pw, int(viewport[2])))
+    bottom = max(0, min(ph, int(viewport[3])))
+    width, height = right - left, bottom - top
+    if width < 20 or height < 20:
+        return False
+    patch = arr[top:bottom, left:right].astype(np.int16, copy=False)
+    r, g, b = patch[:, :, 0], patch[:, :, 1], patch[:, :, 2]
+    if package == "com.larus.nova":
+        area = (r <= 110) & (g >= 55) & (g <= 190) & (b >= 170) & (b - r >= 80) & (b - g >= 35)
+    else:
+        area = (r <= 100) & (g >= 150) & (g <= 240) & (b >= 85) & (b <= 235) & (g - r >= 70) & (b - r >= 45) & (np.abs(g - b) <= 105)
+    rows = (area.sum(axis=1) >= width * .12) & area[:, int(width * .88):].any(axis=1)
+    if not rows.any():
+        return False
+    edges = np.diff(np.r_[False, rows, False].astype(np.int8))
+    min_band = max(6, int(ph * .006))
+    for start, end in zip(np.flatnonzero(edges == 1), np.flatnonzero(edges == -1)):
+        if end - start < min_band:
+            continue
+        _, xx = np.nonzero(area[start:end])
+        if len(xx) and area[start:end, xx.min():xx.max() + 1].mean() >= .50:
+            return True
+    return False
+
+
 def latest_user_bubble(observation, viewport):
     """Return the nearest visible user bubble, including a clipped/unread one.
 
@@ -663,6 +696,23 @@ def citation_state(observation, viewport, expected=None):
                 "header": {**header, "canonical": canonical}, "method": "learned_roles_with_visible_reference_text"}
     if observation.package == "com.larus.nova":
         from .platforms import doubao
+        sheet = doubao.reference_sheet_state(observation)
+        if sheet is not None:
+            header_text = sheet["header_text"] or (expected or "参考资料")
+            canonical = _exact_question(sheet["header_text"]) if sheet["header_text"] else (expected or "参考资料")
+            expanded = (
+                bool(sheet["rows"])
+                and any(row["index"] == 1 for row in sheet["rows"])
+                and (expected is None or sheet["header_text"] is None or expected == canonical)
+            )
+            return {
+                "present": True,
+                "expanded": bool(expanded),
+                "mode": "sheet",
+                "header": {"text": header_text, "bounds": sheet["header_bounds"] or sheet["viewport"], "canonical": canonical},
+                "sheet": sheet,
+                "method": "doubao_reference_sheet",
+            }
         title_node = doubao.reference_title_node(observation)
         if title_node is None:
             return {"present": False, "expanded": False, "header": None}
@@ -680,6 +730,7 @@ def citation_state(observation, viewport, expected=None):
         return {
             "present": True,
             "expanded": bool(expanded),
+            "mode": "inline",
             "header": {"text": header_text, "bounds": tuple(box), "canonical": canonical},
             "method": "doubao_reference_nodes",
         }
@@ -1063,6 +1114,10 @@ class AnswerCapture:
             if hasattr(self.engine, "decorate"):
                 observation = self.engine.decorate(observation)
         if check is not None and not check(observation):
+            if getattr(self, "_allow_citation_sheet", False) and self.package == "com.larus.nova":
+                from .platforms import doubao
+                if doubao.reference_sheet_state(observation) is not None:
+                    return observation
             raise CaptureError(message or "当前页面不属于已确认的目标平台回答页，不能继续滚动")
         if guide_visible(observation):
             observation = self._dismiss_guide(observation)
@@ -1181,15 +1236,28 @@ class AnswerCapture:
         return self.viewport
 
     def _settled(self, initial=None, *, deadline=None, navigation=False, need_ocr=None):
+        from .device import DeviceError
         started = self._clock()
         if need_ocr is None:
             need_ocr = self.package != "com.larus.nova"
         probe_fn = getattr(self.device, "probe_image", None)
         fast_probe = callable(probe_fn)
+
+        def next_probe():
+            nonlocal fast_probe
+            if fast_probe:
+                try:
+                    return probe_fn()
+                except DeviceError:
+                    raise
+                except Exception:
+                    fast_probe = False
+            return self.device.screenshot()
+
         if fast_probe:
             if initial is not None:
                 self._dismiss_guide(initial)
-            current = probe_fn()
+            current = next_probe()
         else:
             current = self._dismiss_guide(initial).png if initial is not None else self.device.screenshot()
         expires = deadline if deadline is not None else started + self.settle_seconds
@@ -1206,7 +1274,7 @@ class AnswerCapture:
                 expires = self._clock() + self.settle_seconds
                 self.engine.log("frame_settle_extended", seconds=round(self._clock() - started, 3), png_probes=probes)
             self._sleep(.15 if fast_probe else .25)
-            probe = probe_fn() if fast_probe else self.device.screenshot()
+            probe = next_probe()
             probes += 1
             if type(current) is not type(probe) or not stable(current, probe, bounds=probe_bounds):
                 current = probe
@@ -1222,7 +1290,7 @@ class AnswerCapture:
                     pair_ok = True
                     next_current = probe
                 else:
-                    confirm = probe_fn()
+                    confirm = next_probe()
                     probes += 1
                     pair_ok = type(probe) is type(confirm) and stable(probe, confirm, bounds=check_bounds)
                     next_current = confirm
@@ -1242,12 +1310,12 @@ class AnswerCapture:
                                     method=method, stable_pairs=2)
                     return after
                 after = self._dismiss_guide(after)
-                next_current = probe_fn() if fast_probe else after.png
+                next_current = next_probe() if fast_probe else after.png
             current = next_current
         raise CaptureError("回答视口持续变化，无法取得稳定无损帧")
 
-    def _swipe(self, direction, fraction=.43, alternate=False, *, duration=.32):
-        left, top, right, bottom = self.viewport
+    def _swipe_in(self, bounds, direction, fraction=.43, alternate=False, *, duration=.32):
+        left, top, right, bottom = bounds
         height = bottom - top
         x = left + (right - left) * (.68 if alternate else .84)
         distance = height * min(.70, max(.07, fraction))
@@ -1257,6 +1325,9 @@ class AnswerCapture:
         pw, ph = self.geometry[1]
         self.device.swipe((x * lw / pw, start_y * lh / ph), (x * lw / pw, end_y * lh / ph), duration=duration, expected_package=self.package)
         return distance
+
+    def _swipe(self, direction, fraction=.43, alternate=False, *, duration=.32):
+        return self._swipe_in(self.viewport, direction, fraction, alternate, duration=duration)
 
     def _stride(self, seams):
         recent = seams[-2:]
@@ -1333,21 +1404,34 @@ class AnswerCapture:
         return douyin_direct.capture_identity(self.engine, question)
 
     def _top(self, current, question):
+        from .device import DeviceError
         deadline, unchanged = self._clock() + 90, 0
         top_observations = []
         direct = self.engine.state.get("entry") == "douyin-direct"
+        is_doubao = self.package == "com.larus.nova"
         if direct:
             if not self._direct_identity_verified(question) or not getattr(self, "_direct_tail_ready", False):
                 raise CaptureError("直接入口缺少本次发送证据或最新回答末尾证据，不能查找历史同题")
             self._direct_tail_ready = False
             self._direct_backtrack = [{"observation": self._save("latest-tail-start", current)}]
+        source = None if (direct or not getattr(self, "attempt", None)) else self._search_source(question)
+        probe_fn = getattr(self.device, "probe_image", None)
+        fast_seek = callable(probe_fn) and not direct
+        # Search-entry single-answer pages (Douyin / Toutiao) have no prior chat history above;
+        # chat apps (Xiaohe / Doubao) use a controlled non-fling stride and stop as soon as any
+        # user bubble band appears so older history is never overshot.
+        seek_fraction = .65 if source else .48
+        seek_duration = .32 if source else .38
+        seek_sleep = .18 if source else .22
+        seek_max_hops = 6 if source else 4
+        expected_size = tuple(self.geometry[1]) if getattr(self, "geometry", None) else tuple(current.physical_size)
         while self._clock() < deadline:
             target = direct_question_bubble(current, question, self.viewport) if direct else question_bubble(current, question, self.viewport)
             if target:
                 return current, target
             self.engine.log("question_top_not_confirmed", exact_question_found=False, unchanged=unchanged)
             if unchanged >= 2:
-                source = self._search_source(question)
+                source = source or self._search_source(question)
                 if source and _answer_content_visible(current, self.viewport, question):
                     top_observations.append(self._save("answer-top", current))
                     return current, {"bounds": self.viewport, "method": "search_entry_and_verified_answer_top",
@@ -1357,13 +1441,85 @@ class AnswerCapture:
             top_observations.append(self._save("top-search", current))
             fragment = latest_user_bubble(current, self.viewport) if direct else None
             direction = "down" if fragment and fragment["clipped_bottom"] else "up"
-            self._swipe(direction, .12 if fragment else .43 if direct else .65, unchanged > 0)
-            after = self._settled(navigation=self.package == "com.larus.nova")
+            did_swipe = False
+            bubble_near = False
+            if fast_seek and unchanged == 0:
+                seek_started = self._clock()
+                probe_bounds = self._stability_bounds(current, navigation=is_doubao)
+                before_probe = None
+                stop_reason = None
+                hops = 0
+                try:
+                    t0 = self._clock()
+                    cand = probe_fn()
+                    probe_dt = self._clock() - t0
+                    if probe_dt > 2.5 or (isinstance(cand, np.ndarray) and (cand.shape[1], cand.shape[0]) != expected_size):
+                        fast_seek = False
+                        stop_reason = "slow_probe" if probe_dt > 2.5 else "probe_shape_mismatch"
+                    else:
+                        before_probe = cand
+                except DeviceError:
+                    raise
+                except Exception:
+                    fast_seek = False
+                    stop_reason = "probe_error"
+                if before_probe is not None and not source and _probe_has_user_bubble(before_probe, self.package, self.viewport):
+                    bubble_near = True
+                    stop_reason = "bubble_already_visible"
+                    before_probe = None
+                if before_probe is not None:
+                    for hop in range(seek_max_hops):
+                        if self._clock() >= deadline:
+                            stop_reason = "deadline"
+                            break
+                        self._swipe("up", seek_fraction, hop % 2 == 1, duration=seek_duration)
+                        did_swipe = True
+                        hops += 1
+                        self._sleep(seek_sleep)
+                        try:
+                            t0 = self._clock()
+                            after_probe = probe_fn()
+                            probe_dt = self._clock() - t0
+                        except DeviceError:
+                            raise
+                        except Exception:
+                            fast_seek = False
+                            stop_reason = "probe_error"
+                            break
+                        if probe_dt > 2.5:
+                            fast_seek = False
+                            stop_reason = "slow_probe"
+                            break
+                        if type(before_probe) is not type(after_probe) or (
+                            isinstance(after_probe, np.ndarray) and (after_probe.shape[1], after_probe.shape[0]) != expected_size
+                        ):
+                            fast_seek = False
+                            stop_reason = "probe_type_mismatch"
+                            break
+                        if stable(before_probe, after_probe, bounds=probe_bounds):
+                            stop_reason = "stable"
+                            break
+                        if not source and _probe_has_user_bubble(after_probe, self.package, self.viewport):
+                            stop_reason = "bubble_detected"
+                            break
+                        before_probe = after_probe
+                    else:
+                        stop_reason = "max_hops"
+                if hops > 0 or stop_reason is not None:
+                    self.engine.log("top_fast_seek", hops=hops, stop_reason=stop_reason,
+                                    seconds=round(self._clock() - seek_started, 3),
+                                    search_entry=bool(source))
+            if not did_swipe:
+                if bubble_near:
+                    self._swipe("up", .40, unchanged > 0, duration=.38)
+                else:
+                    self._swipe(direction, .12 if fragment else .43 if direct else .65, unchanged > 0)
+            after = self._settled(navigation=is_doubao)
             if direct:
                 path = self._save("latest-question-backtrack", after)
                 seam = direct_scroll_seam(current, after, self.viewport, direction)
                 self._direct_backtrack.append({"observation": path, "seam": seam})
-            compare_bounds = self._stability_bounds(after, navigation=self.package == "com.larus.nova")
+            compare_bounds = self._stability_bounds(after, navigation=is_doubao)
             unchanged = unchanged + 1 if stable(current.png, after.png, bounds=compare_bounds) else 0
             current = after
         raise CaptureError("90秒内未定位到本题完整问题气泡")
@@ -1499,12 +1655,137 @@ class AnswerCapture:
         result = self.engine.perform("citation.expand", "保留当前回答展开后的真实引用资料；可逐步导航或重新识别，完成条件是同一引用标题及独立资料行", self.package,
                                      lambda observation: observation.package == self.package and citation_state(observation, self.viewport, canonical)["expanded"],
                                      defaults=defaults, hints=hints, risk="toggle")
-        current = self._settled(result)
+        in_sheet = False
+        if self.package == "com.larus.nova":
+            from .platforms import doubao
+            in_sheet = doubao.reference_sheet_state(result) is not None
+        prev_allow = getattr(self, "_allow_citation_sheet", False)
+        if in_sheet:
+            self._allow_citation_sheet = True
+        try:
+            current = self._settled(result, navigation=self.package == "com.larus.nova")
+        finally:
+            self._allow_citation_sheet = prev_allow
         verified = citation_state(current, self.viewport, canonical)
         if not verified["expanded"]:
             raise CaptureError("引用点击后未能独立确认真实资料行，不能重放切换控件")
-        self.engine.log("citations_expanded", independent_rows_verified=True)
+        self.engine.log("citations_expanded", independent_rows_verified=True, mode=verified.get("mode", "inline"))
         return current, verified
+
+    def _close_citation_sheet(self, current):
+        from .platforms import doubao
+        if self.package != "com.larus.nova" or doubao.reference_sheet_state(current) is None:
+            return current
+        defaults = (
+            {"actions": [{"type": "tap", "target": {"kind": "node", "attr": "resource_id", "value": "com.larus.nova:id/bottom_sheet_close"}}]},
+        )
+        def closed(obs):
+            return obs.package == self.package and doubao.reference_sheet_state(obs) is None and answer_page_ready(obs)
+        result = self.engine.perform(
+            "citation.close_sheet",
+            "关闭豆包参考资料底栏并恢复当前回答正文页；点击底栏关闭按钮，不新建会话、不切换题目",
+            self.package,
+            closed,
+            defaults=defaults,
+            hints=(r"^(?:关闭|close)$",),
+            risk="toggle",
+        )
+        self._allow_citation_sheet = False
+        return self._settled(result, navigation=True)
+
+    def _capture_citation_sheet(self, current, citations):
+        from .platforms import doubao
+        if self.package != "com.larus.nova" or citations.get("mode") != "sheet":
+            return current, None
+        prev_allow = getattr(self, "_allow_citation_sheet", False)
+        self._allow_citation_sheet = True
+        try:
+            sheet = doubao.reference_sheet_state(current)
+            if sheet is None or not sheet["rows"]:
+                raise CaptureError("豆包参考资料底栏不可用，无法采集引用列表")
+            sheet_vp = tuple(sheet["viewport"])
+            saved_vp = self.viewport
+            self.viewport = sheet_vp
+            try:
+                frame1 = crop(current.png, sheet_vp)
+                frame1_file = self.attempt / "citation-sheet-001.png"
+                frame1_file.write_bytes(frame1)
+                frames = [frame1]
+                frame_files = [str(frame1_file)]
+                seams = []
+                frame_viewports = [{"viewport_physical": list(sheet_vp)}]
+                self._save("citation-sheet-first", current)
+                deadline, unchanged = self._clock() + self.timeout_seconds, 0
+                while unchanged < 2:
+                    if self._clock() >= deadline:
+                        raise CaptureError("豆包参考资料底栏滚动采集超时且未证明到底")
+                    stride = self._stride(seams)
+                    distance = self._swipe_in(sheet_vp, "down", stride, alternate=unchanged > 0, duration=.34)
+                    after = self._settled(navigation=True)
+                    after_sheet = doubao.reference_sheet_state(after)
+                    if after_sheet is None:
+                        raise CaptureError("豆包参考资料底栏在滚动期间意外关闭")
+                    after_vp = tuple(after_sheet["viewport"])
+                    # Half-expanded BottomSheetBehavior may expand to full height on the first upward drag.
+                    if after_vp[1] < sheet_vp[1] - after.physical_size[1] * .05:
+                        sheet_vp = after_vp
+                        self.viewport = sheet_vp
+                        if len(frames) == 1 and 1 in after_sheet["row_indices"]:
+                            frame1 = crop(after.png, sheet_vp)
+                            frame1_file.write_bytes(frame1)
+                            frames = [frame1]
+                            frame_viewports = [{"viewport_physical": list(sheet_vp)}]
+                            seams = []
+                            current = after
+                            unchanged = 0
+                            self._save("citation-sheet-expanded", after)
+                            continue
+                    if after_vp == sheet_vp and stable(crop(current.png, sheet_vp), crop(after.png, sheet_vp)):
+                        unchanged += 1
+                        current = after
+                        continue
+                    unchanged = 0
+                    frame = crop(after.png, after_vp)
+                    try:
+                        seam = match_overlap(frames[-1], frame, expected_shift=distance)
+                    except CaptureError:
+                        after = self._settled(after, navigation=True)
+                        after_sheet = doubao.reference_sheet_state(after)
+                        if after_sheet is None:
+                            raise CaptureError("豆包参考资料底栏在重试接缝期间意外关闭")
+                        after_vp = tuple(after_sheet["viewport"])
+                        frame = crop(after.png, after_vp)
+                        seam = match_overlap(frames[-1], frame, expected_shift=distance)
+                    if not seam["verified"] or seam["shift"] < 0 or image_size(frame)[1] <= seam["overlap"]:
+                        raise CaptureError("豆包参考资料底栏接缝未证明连续新增内容")
+                    sheet_vp = after_vp
+                    self.viewport = sheet_vp
+                    frames.append(frame)
+                    seams.append(seam)
+                    frame_viewports.append({"viewport_physical": list(sheet_vp)})
+                    f = self.attempt / f"citation-sheet-{len(frames):03d}.png"
+                    f.write_bytes(frame)
+                    frame_files.append(str(f))
+                    self._save("citation-sheet-scroll", after)
+                    self.engine.log("citation_sheet_frame_captured", frame=len(frames), seam=seam)
+                    current = after
+            finally:
+                self.viewport = saved_vp
+            current = self._close_citation_sheet(current)
+            self.engine.log("citation_sheet_captured", frames=len(frames), seams=len(seams))
+            return current, {
+                "present": True,
+                "complete": True,
+                "header": citations["header"]["canonical"],
+                "frame_count": len(frames),
+                "frame_files": frame_files,
+                "seams": seams,
+                "frame_viewports": frame_viewports,
+                "end_confirmed": True,
+                "seams_verified": True,
+            }
+        finally:
+            self._allow_citation_sheet = prev_allow
 
     def _safe_leave_citation_detail(self, detail_obs):
         try:
@@ -2018,7 +2299,7 @@ class AnswerCapture:
                         "horizontal": checkpoint["horizontal"],
                         "vertical_scroll_mode": "short_slow" if conservative else "adaptive"}
 
-    def _body(self, current, question, checkpoint=None):
+    def _body(self, current, question, checkpoint=None, *, pre_captured_citation_sheet=None):
         resumed = checkpoint is not None
         if not resumed:
             prepared = self.engine.state.get("capture_preparation")
@@ -2097,9 +2378,13 @@ class AnswerCapture:
                         current, top_target = self._question_start(current, question)
                         top_verified = (current, top_target)
             saved_cd = prepared.get("citation_details") if isinstance(prepared, dict) and prepared.get("identity") == identity else None
+            saved_cs = pre_captured_citation_sheet or (
+                prepared.get("citation_sheet") if isinstance(prepared, dict) and prepared.get("identity") == identity else None
+            )
             self.engine.state["capture_preparation"] = {
                 "identity": identity, "stage": "citations", "observation": self._save("prepared-top", current),
                 **({"citation_details": saved_cd} if saved_cd else {}),
+                **({"citation_sheet": saved_cs} if saved_cs else {}),
             }
             self.engine.save()
             teaching = getattr(self.engine, "teach", set()) & {"page.perception", "page.perception." + self.engine.state.get("entry", "")}
@@ -2108,21 +2393,34 @@ class AnswerCapture:
                 self.engine.teach.difference_update(teaching)
                 self.engine.save()
             self.engine.state["capture_objective"] = "citation.expand"
-            current, citations = self._citations(current)
+            if isinstance(saved_cs, dict) and saved_cs.get("complete") is True and saved_cs.get("frame_files"):
+                citations = {
+                    "present": True, "expanded": True, "mode": "sheet",
+                    "header": {"canonical": saved_cs.get("header", "参考资料")},
+                    "method": "doubao_reference_sheet",
+                }
+                citation_sheet = saved_cs
+            else:
+                current, citations = self._citations(current)
+                if citations.get("mode") == "sheet":
+                    current, citation_sheet = self._capture_citation_sheet(current, citations)
+                else:
+                    citation_sheet = None
             current = self._refresh_answer_viewport(current)
             current, target = self._position(current, question, verified_top=top_verified)
-            if citations["present"] and not citation_state(current, self.viewport, citations["header"]["canonical"])["expanded"]:
+            if citations["present"] and citations.get("mode") != "sheet" and not citation_state(current, self.viewport, citations["header"]["canonical"])["expanded"]:
                 raise CaptureError("首帧位置调整后不能确认引用仍完整展开")
             self.engine.state["capture_preparation"] = {
                 "identity": identity, "stage": "citations",
                 "observation": self._save("citations-expanded", current),
                 **({"citation_details": saved_cd} if saved_cd else {}),
+                **({"citation_sheet": citation_sheet} if citation_sheet else {}),
             }
             self.engine.save()
             current, citation_details = self._capture_citation_details(current, question, citations)
             if citation_details and citation_details.get("present"):
                 current, target = self._position(current, question)
-                if citations["present"] and not citation_state(current, self.viewport, citations["header"]["canonical"])["expanded"]:
+                if citations["present"] and citations.get("mode") != "sheet" and not citation_state(current, self.viewport, citations["header"]["canonical"])["expanded"]:
                     raise CaptureError("采集参考文献详情返回后不能确认引用仍完整展开")
             first_viewport, first_info = capture_viewport(current, self.viewport)
             first_bounds = (first_viewport[0], max(first_viewport[1], target["bounds"][1] - current.physical_size[1] * .006), first_viewport[2], first_viewport[3])
@@ -2134,7 +2432,8 @@ class AnswerCapture:
                 if self.package == "com.larus.nova" else product_state(current, self.viewport)
             )
             checkpoint = {"question": question, "package": self.package, "entry": self.engine.state.get("entry"), "index": self.engine.state.get("index"),
-                          "attempt": str(self.attempt), "frame_files": [str(frame_file)], "seams": [], "citations": citations, "citation_details": citation_details, "target": target,
+                          "attempt": str(self.attempt), "frame_files": [str(frame_file)], "seams": [], "citations": citations,
+                          "citation_details": citation_details, "citation_sheet": citation_sheet, "target": target,
                           "frame_viewports": [{**first_info, "viewport_physical": list(first_bounds)}], "products": first_products,
                           "geometry": {"logical_size": list(self.geometry[0]), "physical_size": list(self.geometry[1]), "viewport_physical": list(self.viewport)},
                           "last_observation": self._save("first-frame", current), "counter": self.counter}
@@ -2146,6 +2445,7 @@ class AnswerCapture:
         frame_files, seams, frame_viewports = checkpoint["frame_files"], checkpoint["seams"], checkpoint["frame_viewports"]
         citations, target, products = checkpoint["citations"], checkpoint["target"], checkpoint["products"]
         citation_details = checkpoint.get("citation_details")
+        citation_sheet = checkpoint.get("citation_sheet")
         resume_after = self._settled(current) if resumed else None
         if resumed:
             current = load_observation(checkpoint["last_observation"])
@@ -2214,6 +2514,7 @@ class AnswerCapture:
                          "citation_confirmation_method": citations.get("method", "builtin"),
                          "citations_checked": True, "citations_found": citations["present"], "citations_expanded": citations["expanded"],
                          **({"citation_details": citation_details} if citation_details is not None else {}),
+                         **({"citation_sheet": citation_sheet} if citation_sheet is not None else {}),
                          "completion_confirmed": True, "answer_content_confirmed": True, "end_confirmed": True, "frame_count": len(frames), "seams": seams,
                          "occlusion_checked": True, "frame_viewports": frame_viewports,
                          "frame_files": frame_files, "products": products,
@@ -2296,7 +2597,14 @@ class AnswerCapture:
                 self.viewport = tuple(prepared["viewport_physical"])
                 self._last = current
             else:
-                current = self._observe(ocr=package != "com.larus.nova")
+                pending_file_init = self.engine.state.get("pending_request")
+                pending_step_init = read_json(Path(pending_file_init)).get("step") if pending_file_init else None
+                if package == "com.larus.nova" and not existing:
+                    self._allow_citation_sheet = True
+                try:
+                    current = self._observe(ocr=package != "com.larus.nova")
+                finally:
+                    self._allow_citation_sheet = False
             if not hasattr(self.engine, "review_capture"):
                 self.engine.resolve_capture_request("capture.review")
             if checkpoint:
@@ -2309,6 +2617,23 @@ class AnswerCapture:
             elif question_pending:
                 current, metadata = self._body(current, question)
             else:
+                pre_captured_sheet = None
+                if package == "com.larus.nova":
+                    from .platforms import doubao
+                    open_sheet = doubao.reference_sheet_state(current)
+                    if open_sheet is not None:
+                        pending_file = self.engine.state.get("pending_request")
+                        request = read_json(Path(pending_file)) if pending_file else None
+                        if request and request.get("step") == "citation.expand":
+                            if (request.get("package") != package or request.get("entry") != self.engine.state.get("entry")
+                                    or request.get("question_index") != self.engine.state.get("index")):
+                                raise CaptureError("修复断点不属于当前题目或入口")
+                            self.geometry = tuple(current.logical_size), tuple(current.physical_size)
+                            self.viewport = tuple(open_sheet["viewport"])
+                            current, verified_sheet = self._citations(current, pending=True)
+                            current, pre_captured_sheet = self._capture_citation_sheet(current, verified_sheet)
+                        else:
+                            current = self._close_citation_sheet(current)
                 current = self._close_existing_drawer(current)
                 if answer_page_ready(current):
                     if hasattr(self.engine, "resolve_capture_request"):
@@ -2335,8 +2660,10 @@ class AnswerCapture:
                         if request["step"] == "overlay.dismiss":
                             current = self._dismiss_guide(current, pending=True)
                         else:
-                            current, _ = self._citations(current, pending=True)
-                current, metadata = self._body(current, question)
+                            current, verified_cit = self._citations(current, pending=True)
+                            if verified_cit.get("mode") == "sheet":
+                                current, pre_captured_sheet = self._capture_citation_sheet(current, verified_cit)
+                current, metadata = self._body(current, question, pre_captured_citation_sheet=pre_captured_sheet)
             if direct_proof is not None:
                 metadata["direct_submission"] = direct_proof
                 first_frame = Path(metadata["frame_files"][0]).resolve()
@@ -2352,6 +2679,10 @@ class AnswerCapture:
             self.engine.state["capture_objective"] = "capture.delivery"
             frames = [Path(path).read_bytes() for path in metadata["frame_files"]]
             output = [("回答", compose(frames, [item["overlap"] for item in metadata["seams"]]))]
+            citation_sheet = metadata.get("citation_sheet")
+            if isinstance(citation_sheet, dict) and citation_sheet.get("present") and citation_sheet.get("frame_files"):
+                cs_frames = [Path(path).read_bytes() for path in citation_sheet["frame_files"]]
+                output.append(("回答_参考资料", compose(cs_frames, [item["overlap"] for item in citation_sheet["seams"]])))
             if products_frames:
                 output.append(("回答_参考药品", compose(products_frames, [item["overlap"] for item in metadata["products"]["seams"]])))
                 horizontal_files = [file for row in metadata["products"]["horizontal"]["rows"]
@@ -2360,7 +2691,7 @@ class AnswerCapture:
                     output.append(("回答_参考药品_横向", [Path(file).read_bytes() for file in horizontal_files]))
             delivery = Path(delivery).resolve()
             delivery.mkdir(parents=True, exist_ok=True)
-            paths, product_paths, horizontal_paths = [], [], []
+            paths, product_paths, horizontal_paths, citation_sheet_paths = [], [], [], []
             for prefix, parts in output:
                 for index, part in enumerate(parts, 1):
                     destination = delivery / f"{prefix}_{index:03d}.png"
@@ -2370,7 +2701,11 @@ class AnswerCapture:
                         product_paths.append(str(destination))
                     elif prefix == "回答_参考药品_横向":
                         horizontal_paths.append(str(destination))
+                    elif prefix == "回答_参考资料":
+                        citation_sheet_paths.append(str(destination))
             metadata["image_paths"] = paths
+            if citation_sheet_paths:
+                citation_sheet["image_paths"] = citation_sheet_paths
             citation_details = metadata.get("citation_details")
             if isinstance(citation_details, dict) and citation_details.get("items"):
                 citation_detail_paths = []
@@ -2554,7 +2889,24 @@ def verify_capture_images(result, debug, delivery):
         first = crop(observations[-1].png, result["frame_viewports"][0]["viewport_physical"])
         if _image(first).tobytes() != _image(Path(result["frame_files"][0]).read_bytes()).tobytes():
             raise CaptureError("首帧不对应已验证的回答顶部")
-    groups = [(result, [path for path in paths if path not in product_paths + horizontal_paths + source_paths + citation_detail_paths])]
+    citation_sheet = result.get("citation_sheet")
+    citation_sheet_paths = []
+    if citation_sheet is not None:
+        if (not isinstance(citation_sheet, dict) or citation_sheet.get("present") is not True
+                or citation_sheet.get("complete") is not True or citation_sheet.get("end_confirmed") is not True):
+            raise CaptureError("参考资料底栏记录格式无效或未完成")
+        cs_paths = citation_sheet.get("image_paths")
+        if (not isinstance(cs_paths, list) or not cs_paths or any(not isinstance(path, str) for path in cs_paths)
+                or len(set(cs_paths)) != len(cs_paths) or not set(cs_paths).issubset(paths)
+                or set(cs_paths) & set(product_paths + horizontal_paths + source_paths + citation_detail_paths)):
+            raise CaptureError("参考资料底栏图片清单无效或与其他图片重复")
+        for seq, out_path in enumerate(cs_paths, 1):
+            if Path(out_path).resolve() != delivery / f"回答_参考资料_{seq:03d}.png":
+                raise CaptureError("参考资料底栏交付路径无效")
+        citation_sheet_paths = list(cs_paths)
+    groups = [(result, [path for path in paths if path not in product_paths + horizontal_paths + source_paths + citation_detail_paths + citation_sheet_paths])]
+    if citation_sheet_paths:
+        groups.append((citation_sheet, citation_sheet_paths))
     if drawer:
         groups.append((products, product_paths))
     for metadata, outputs in groups:

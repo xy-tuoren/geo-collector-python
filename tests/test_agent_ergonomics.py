@@ -390,3 +390,44 @@ def test_scrcpy_install_falls_back_to_mirrors_on_network_error(tmp_path, monkeyp
     assert len(tried) == 2
     assert tried[0].startswith("https://github.com/")
     assert tried[1].startswith("https://gh-proxy.com/")
+
+
+def test_status_run_computes_per_entry_median_eta(tmp_path):
+    run_dir = tmp_path / "mixed-eta"
+    debug = run_dir / "调试产物"
+    debug.mkdir(parents=True)
+    state = {
+        "status": "running",
+        "serial": "dev-1",
+        "created_at": 1000.0,
+        "tasks": [
+            {"entry": "douyin", "index": 1, "text": "q1", "status": "complete", "outcome": "entry_not_found"},
+            {"entry": "douyin", "index": 2, "text": "q2", "status": "complete", "outcome": "entry_not_found"},
+            {"entry": "douyin", "index": 3, "text": "q3", "status": "complete", "outcome": "entry_not_found"},
+            {"entry": "xiaohe", "index": 1, "text": "q1", "status": "complete", "outcome": "captured"},
+            {"entry": "xiaohe", "index": 2, "text": "q2", "status": "running", "phase": "capture"},
+            {"entry": "xiaohe", "index": 3, "text": "q3", "status": "pending", "phase": "start"},
+            {"entry": "xiaohe", "index": 4, "text": "q4", "status": "pending", "phase": "start"},
+            {"entry": "xiaohe", "index": 5, "text": "q5", "status": "pending", "phase": "start"},
+            {"entry": "xiaohe", "index": 6, "text": "q6", "status": "pending", "phase": "start"},
+        ],
+    }
+    write_json(debug / "run.json", state)
+    rows = [
+        {"time": 1000.0, "event": "step_verified", "entry": "douyin", "question_index": 1},
+        {"time": 1015.0, "event": "question_complete", "entry": "douyin", "question_index": 1},
+        {"time": 1030.0, "event": "question_complete", "entry": "douyin", "question_index": 2},
+        {"time": 1045.0, "event": "question_complete", "entry": "douyin", "question_index": 3},
+        {"time": 1085.0, "event": "answer_frame_captured", "entry": "xiaohe", "question_index": 1},
+        {"time": 1125.0, "event": "answer_frame_captured", "entry": "xiaohe", "question_index": 1},
+        {"time": 1165.0, "event": "question_complete", "entry": "xiaohe", "question_index": 1},
+    ]
+    (debug / "events.jsonl").write_text("\n".join(json.dumps(r) for r in rows) + "\n", encoding="utf-8")
+
+    st = cli.status_run(run_dir)
+    assert st["by_entry"]["douyin"]["median_task_seconds"] == 15.0
+    assert st["by_entry"]["douyin"]["eta_minutes"] == 0.0
+    assert st["by_entry"]["xiaohe"]["median_task_seconds"] == 120.0
+    assert st["by_entry"]["xiaohe"]["eta_minutes"] == 10.0
+    # Remaining 5 xiaohe tasks must use xiaohe's 120s median (=10.0m), not douyin's 15s (~1.3m).
+    assert st["eta_minutes"] == 10.0

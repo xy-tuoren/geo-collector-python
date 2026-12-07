@@ -361,6 +361,9 @@ def run_questions(device, store, run_dir, state, wait=0, teach=(), *, continue_o
                 citation_details = result.get("citation_details")
                 if citation_details is not None and citation_details.get("complete") is not True:
                     raise CaptureError("参考文献详情截图尚未完整采集。")
+                citation_sheet = result.get("citation_sheet")
+                if citation_sheet is not None and (citation_sheet.get("complete") is not True or citation_sheet.get("end_confirmed") is not True):
+                    raise CaptureError("参考资料底栏截图尚未完整采集。")
                 if task["entry"] == "douyin-direct" and result.get("citations_found"):
                     if not isinstance(citation_details, dict) or citation_details.get("complete") is not True:
                         raise CaptureError("抖音小程序入口缺少参考文献详情截图验证结果。")

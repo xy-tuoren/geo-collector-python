@@ -274,10 +274,10 @@ def _parse_plan_arg(raw: str) -> dict:
     return read_json(Path(raw))
 
 
-def _recent_task_median_seconds(directory: Path, completed_keys: set[tuple[str, int]]) -> float | None:
+def _recent_task_medians(directory: Path, completed_keys: list[tuple[str, int]]) -> tuple[float | None, dict[str, float]]:
     events_file = directory / "调试产物" / "events.jsonl"
     if not completed_keys or not events_file.is_file():
-        return None
+        return None, {}
     task_active: dict[tuple[str, int], float] = {}
     prev_ts: float | None = None
     prev_key: tuple[str, int] | None = None
@@ -305,11 +305,19 @@ def _recent_task_median_seconds(directory: Path, completed_keys: set[tuple[str, 
                 if key[0] and key[1] > 0:
                     prev_key = key
     except OSError:
-        return None
-    samples = [task_active[k] for k in completed_keys if task_active.get(k, 0.0) > 0.0]
+        return None, {}
+    samples: list[float] = []
+    entry_samples: dict[str, list[float]] = {}
+    for key in completed_keys:
+        val = task_active.get(key, 0.0)
+        if val > 0.0:
+            samples.append(val)
+            entry_samples.setdefault(key[0], []).append(val)
     if not samples:
-        return None
-    return round(statistics.median(samples[-20:]), 1)
+        return None, {}
+    overall = round(statistics.median(samples[-20:]), 1)
+    per_entry = {entry: round(statistics.median(vals[-20:]), 1) for entry, vals in entry_samples.items() if vals}
+    return overall, per_entry
 
 
 def status_run(directory):
@@ -320,7 +328,8 @@ def status_run(directory):
     tasks = state.get("tasks", [])
     by_entry = {}
     current = None
-    completed_keys: set[tuple[str, int]] = set()
+    completed_keys: list[tuple[str, int]] = []
+    seen_completed: set[tuple[str, int]] = set()
     captured = entry_not_found = pending = failed = needs_repair = 0
     for task in tasks:
         entry = task.get("entry", "unknown")
@@ -330,7 +339,10 @@ def status_run(directory):
         outcome = task.get("outcome")
         if st == "complete":
             if isinstance(task.get("index"), int):
-                completed_keys.add((entry, task["index"]))
+                k = (entry, task["index"])
+                if k not in seen_completed:
+                    seen_completed.add(k)
+                    completed_keys.append(k)
             if outcome == "entry_not_found":
                 entry_not_found += 1
                 bucket["entry_not_found"] += 1
@@ -353,14 +365,29 @@ def status_run(directory):
     now = state.get("finished_at") or time.time()
     created = state.get("created_at")
     elapsed = round(max(0.0, now - created), 1) if isinstance(created, (int, float)) else None
-    median_sec = _recent_task_median_seconds(directory, completed_keys)
+    median_sec, entry_medians = _recent_task_medians(directory, completed_keys)
     remaining = pending + needs_repair
     if remaining == 0:
         eta_minutes = 0.0
     elif median_sec is not None:
-        eta_minutes = round(remaining * median_sec / 60.0, 1)
+        eta_seconds = 0.0
+        for entry, bucket in by_entry.items():
+            entry_rem = bucket["pending"] + bucket["needs_repair"]
+            entry_med = entry_medians.get(entry)
+            if entry_med is not None:
+                bucket["median_task_seconds"] = entry_med
+                bucket["eta_minutes"] = round(entry_rem * entry_med / 60.0, 1)
+            if entry_rem > 0:
+                eta_seconds += entry_rem * (entry_med if entry_med is not None else median_sec)
+        eta_minutes = round(eta_seconds / 60.0, 1)
     else:
         eta_minutes = None
+    if remaining == 0:
+        for entry, bucket in by_entry.items():
+            entry_med = entry_medians.get(entry)
+            if entry_med is not None:
+                bucket["median_task_seconds"] = entry_med
+                bucket["eta_minutes"] = 0.0
     return {
         "mode": "batch",
         "version": package_version(),
@@ -538,6 +565,17 @@ def verify_run(directory):
             cd_paths = citation_details.get("image_paths", [])
             if not cd_paths or not set(cd_paths).issubset(result.get("image_paths", [])):
                 problems.append(f"{prefix} 参考文献详情交付图片缺失")
+        citation_sheet = result.get("citation_sheet")
+        if citation_sheet is not None:
+            if not isinstance(citation_sheet, dict) or citation_sheet.get("complete") is not True or citation_sheet.get("end_confirmed") is not True:
+                problems.append(f"{prefix} 参考资料底栏采集不完整")
+            else:
+                cs_count = citation_sheet.get("frame_count", 0)
+                cs_seams = citation_sheet.get("seams", [])
+                if type(cs_count) is not int or cs_count < 1 or len(cs_seams) != cs_count - 1 or any(s.get("verified") is not True for s in cs_seams):
+                    problems.append(f"{prefix} 参考资料底栏原始帧或接缝记录不完整")
+                if not citation_sheet.get("image_paths") or not set(citation_sheet["image_paths"]).issubset(result.get("image_paths", [])):
+                    problems.append(f"{prefix} 参考资料底栏交付图片缺失")
         products = result.get("products", {})
         if not isinstance(products.get("present"), bool) or products.get("complete") is not True:
             problems.append(f"{prefix} 参考药品检查不完整")

@@ -272,6 +272,56 @@ def reference_rows_visible(observation, viewport_physical) -> list[dict]:
     return rows
 
 
+def reference_sheet_state(observation) -> dict | None:
+    """Detect Doubao 16.x modal '参考资料' bottom sheet and return its scrollable viewport."""
+    if observation.package != PACKAGE:
+        return None
+    sheet = _by_id(observation, "design_bottom_sheet")
+    rv = _by_id(observation, "recyclerView")
+    if sheet is None or rv is None:
+        return None
+    title = _by_id(observation, "bottom_sheet_title")
+    close = _by_id(observation, "bottom_sheet_close")
+    ref_title = reference_title_node(observation)
+    has_sheet_title = title is not None and str(title.get("text") or "").strip() == "参考资料"
+    has_ref_inside = ref_title is not None and _inside_vertical(rv["bounds"], ref_title["bounds"])
+    if not has_sheet_title and not (close is not None and has_ref_inside):
+        return None
+    pw, ph = observation.physical_size
+    rv_phys = map_bounds(rv["bounds"], observation.logical_size, observation.physical_size)
+    sheet_phys = map_bounds(sheet["bounds"], observation.logical_size, observation.physical_size)
+    # Some Android 10 / EMUI builds report a slightly inset dialog width (e.g. 991 of 1080px)
+    # even though the bottom sheet visibly spans full screen width.
+    full_width = rv_phys[0] <= pw * 0.05 and rv_phys[2] >= pw * 0.85
+    left = 0 if full_width else max(0, int(rv_phys[0]))
+    right = int(pw) if full_width else min(int(pw), int(rv_phys[2]))
+    top = max(0, int(rv_phys[1]))
+    bottom = min(int(ph), int(rv_phys[3]))
+    if bottom - top < ph * 0.20 or right - left < pw * 0.85:
+        return None
+    viewport = (left, top, right, bottom)
+    rows = reference_rows_visible(observation, viewport)
+    header_text = str(ref_title.get("text") or "").strip() if ref_title is not None else None
+    header_bounds = (
+        tuple(map(int, map_bounds(ref_title["bounds"], observation.logical_size, observation.physical_size)))
+        if ref_title is not None else None
+    )
+    close_bounds = (
+        tuple(map(int, map_bounds(close["bounds"], observation.logical_size, observation.physical_size)))
+        if close is not None else None
+    )
+    return {
+        "expanded": True,
+        "sheet_bounds": tuple(map(int, sheet_phys)),
+        "viewport": viewport,
+        "close_bounds": close_bounds,
+        "header_text": header_text,
+        "header_bounds": header_bounds,
+        "rows": rows,
+        "row_indices": sorted({row["index"] for row in rows}),
+    }
+
+
 def onboarding_bottom_physical(observation) -> int | None:
     """Physical bottom Y of the animated onboarding avatar when visible in message_list."""
     if observation.package != PACKAGE:

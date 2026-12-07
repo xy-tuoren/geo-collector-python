@@ -468,3 +468,231 @@ def test_standalone_headerless_welcome_card_and_obfuscated_search_resilience():
     field.update(resource_id="com.ss.android.article.news:id/zz9", text="搜索框，新版本测试词", class_name="", clickable=True)
     selected = edit(tobs, "toutiao", focused=True)
     assert selected is not None and selected["text"] == "新版本测试词"
+
+
+def test_top_fast_seek_accelerates_long_chat_and_stops_at_user_bubble(tmp_path):
+    import numpy as np
+    from PIL import Image
+    import io
+
+    phone = FakeDevice(references=False)
+    phone.height = 3600
+    phone.offset = phone.height - 600  # Start at bottom of a 6-screen answer.
+    obs_calls = []
+    orig_observe = phone.observe
+    phone.observe = lambda **kw: (obs_calls.append(1), orig_observe(**kw))[1]
+    phone.probe_image = lambda: np.asarray(Image.open(io.BytesIO(orig_observe().png)).convert("RGB"), dtype=np.uint8)
+
+    capture, engine = fast_capture(phone)
+    capture.package = PACKAGE
+    capture.viewport = (0, 80, 360, 680)
+    capture.geometry = ((360, 800), (360, 800))
+    capture.counter = 0
+    capture.attempt = tmp_path / "attempt"
+    capture.attempt.mkdir()
+
+    initial = orig_observe()
+    obs_calls.clear()
+    top_obs, target = capture._top(initial, phone.question)
+    assert target is not None
+    assert top_obs.package == PACKAGE
+    # Multi-hop upward fast-seek should take far fewer full observations than ~10 swipes.
+    assert len(obs_calls) <= 4
+    seek_events = [details for name, details in engine.events if name == "top_fast_seek"]
+    assert seek_events and any(ev["stop_reason"] in ("bubble_detected", "stable", "max_hops") for ev in seek_events)
+
+
+def test_top_fast_seek_never_overshoots_older_history_bubble(tmp_path):
+    import io
+    import numpy as np
+    from PIL import Image, ImageDraw
+    from geo_collector.capture import _probe_has_user_bubble
+
+    # Older question bubble sits at y=40..100, current question bubble sits at y=900..960,
+    # current answer extends down to y=2600. Fast-seek starting at y=2000 must stop at y=900
+    # and return the current question rather than jumping past it into older history.
+    class MultiHistoryPhone(FakeDevice):
+        def __init__(self):
+            super().__init__(references=False)
+            self.height = 2600
+            self.offset = 2000
+            self.question = "Current question text"
+            self.older_question = "Older session question"
+
+        def observe(self, ocr=False):
+            doc = Image.new("RGB", (360, self.height), "white")
+            draw = ImageDraw.Draw(doc)
+            draw.rounded_rectangle((90, 40, 340, 100), 18, fill="#00bdb2")
+            draw.rounded_rectangle((90, 900, 340, 960), 18, fill="#00bdb2")
+            rng = np.random.default_rng(7)
+            texts = [
+                {"text": self.older_question, "confidence": .99, "bounds": (105, 55, 325, 85)},
+                {"text": self.question, "confidence": .99, "bounds": (105, 915, 325, 945)},
+            ]
+            for y in range(140, self.height - 60, 32):
+                if 870 <= y <= 985:
+                    continue
+                line = " ".join(str(n) for n in rng.integers(100, 999, 10))
+                draw.text((16, y), line, fill="black")
+                texts.append({"text": "Answer " + line, "confidence": .99, "bounds": (16, y, 344, y + 14)})
+            screen = Image.new("RGB", (360, 800), "#eeeeee")
+            screen.paste(doc.crop((0, round(self.offset), 360, round(self.offset) + 600)), (0, 80))
+            buf = io.BytesIO()
+            screen.save(buf, format="PNG")
+            visible = []
+            for t in texts:
+                l, top, r, bot = t["bounds"]
+                top, bot = top - self.offset + 80, bot - self.offset + 80
+                if 80 <= top < bot <= 680:
+                    visible.append({**t, "bounds": (round(l), round(top), round(r), round(bot))})
+            nodes = [
+                {"text": "", "class_name": "android.widget.ScrollView", "scrollable": True, "bounds": (0, 80, 360, 680), "package": self.package},
+                {"text": "输入问题", "class_name": "android.widget.EditText", "bounds": (0, 700, 360, 775), "package": self.package},
+            ]
+            from geo_collector.device import Observation
+            return Observation(buf.getvalue(), "<h/>", self.package, "DoctorActivity", (360, 800), (360, 800), "4.6.0", nodes, visible)
+
+    phone = MultiHistoryPhone()
+    orig_observe = phone.observe
+    phone.probe_image = lambda: np.asarray(Image.open(io.BytesIO(orig_observe().png)).convert("RGB"), dtype=np.uint8)
+    capture, engine = fast_capture(phone)
+    capture.package = PACKAGE
+    capture.viewport = (0, 80, 360, 680)
+    capture.geometry = ((360, 800), (360, 800))
+    capture.counter = 0
+    capture.attempt = tmp_path / "attempt"
+    capture.attempt.mkdir()
+
+    top_obs, target = capture._top(orig_observe(), phone.question)
+    assert target is not None
+    assert _probe_has_user_bubble(top_obs.png, PACKAGE, capture.viewport)
+    assert phone.offset >= 600  # Stopped at the current question around y=900, never overshot to y=40.
+    seek_events = [details for name, details in engine.events if name == "top_fast_seek"]
+    assert any(ev["stop_reason"] == "bubble_detected" for ev in seek_events)
+
+
+def test_top_fast_seek_search_entry_preserves_three_top_observations_and_degrades_safely(tmp_path):
+    import io
+    import numpy as np
+    from PIL import Image, ImageDraw
+    from geo_collector.device import DeviceError, Observation
+
+    # No-bubble search landing page (like Douyin / Toutiao MiniApp).
+    class NoBubblePhone(FakeDevice):
+        def __init__(self):
+            super().__init__(references=False)
+            self.height = 3000
+            self.offset = 2400
+
+        def observe(self, ocr=False):
+            doc = Image.new("RGB", (360, self.height), "white")
+            draw = ImageDraw.Draw(doc)
+            rng = np.random.default_rng(11)
+            texts = []
+            for y in range(40, self.height - 60, 30):
+                line = " ".join(str(n) for n in rng.integers(100, 999, 12))
+                draw.text((16, y), line, fill="black")
+                texts.append({"text": "医生建议正文 " + line, "confidence": .99, "bounds": (16, y, 344, y + 14)})
+            screen = Image.new("RGB", (360, 800), "#eeeeee")
+            screen.paste(doc.crop((0, round(self.offset), 360, round(self.offset) + 600)), (0, 80))
+            buf = io.BytesIO()
+            screen.save(buf, format="PNG")
+            visible = []
+            for t in texts:
+                l, top, r, bot = t["bounds"]
+                top, bot = top - self.offset + 80, bot - self.offset + 80
+                if 80 <= top < bot <= 680:
+                    visible.append({**t, "bounds": (round(l), round(top), round(r), round(bot))})
+            nodes = [
+                {"text": "", "class_name": "android.widget.ScrollView", "scrollable": True, "bounds": (0, 80, 360, 680), "package": self.package},
+                {"text": "输入问题", "class_name": "android.widget.EditText", "bounds": (0, 700, 360, 775), "package": self.package},
+            ]
+            return Observation(buf.getvalue(), "<h/>", self.package, "MiniApp", (360, 800), (360, 800), "1", nodes, visible)
+
+    # 1. Normal fast-seek on search entry skips intermediate full observations & keeps 3 identical top_observations.
+    phone = NoBubblePhone()
+    obs_calls = []
+    orig = phone.observe
+    phone.observe = lambda **kw: (obs_calls.append(1), orig(**kw))[1]
+    phone.probe_image = lambda: np.asarray(Image.open(io.BytesIO(orig().png)).convert("RGB"), dtype=np.uint8)
+    capture, engine = fast_capture(phone)
+    capture.package = PACKAGE
+    capture.viewport = (0, 80, 360, 680)
+    capture.geometry = ((360, 800), (360, 800))
+    capture.counter = 0
+    capture.attempt = tmp_path / "search-ok"
+    capture.attempt.mkdir()
+    capture._search_source = lambda q: tmp_path / "entry-source"
+
+    initial = orig()
+    obs_calls.clear()
+    top_obs, target = capture._top(initial, phone.question)
+    assert target["question_visible"] is False
+    assert len(target["top_observations"]) == 3
+    assert phone.offset == 0
+    # 1 settled at top + 2 unchanged confirmations = 3 (instead of ~9 without fast-seek).
+    assert len(obs_calls) <= 4
+    seek_events = [d for n, d in engine.events if n == "top_fast_seek"]
+    assert seek_events and all(ev["search_entry"] is True for ev in seek_events)
+    assert seek_events[0]["stop_reason"] == "max_hops"
+    assert any(ev["stop_reason"] == "stable" for ev in seek_events)
+
+    # 2. Broken probe_image gracefully degrades to lossless loop and still succeeds.
+    phone2 = NoBubblePhone()
+    phone2.offset = 900
+    phone2.probe_image = lambda: (_ for _ in ()).throw(RuntimeError("codec failed"))
+    capture2, engine2 = fast_capture(phone2)
+    capture2.package = PACKAGE
+    capture2.viewport = (0, 80, 360, 680)
+    capture2.geometry = ((360, 800), (360, 800))
+    capture2.counter = 0
+    capture2.attempt = tmp_path / "search-degrade"
+    capture2.attempt.mkdir()
+    capture2._search_source = lambda q: tmp_path / "entry-source"
+    _, target2 = capture2._top(phone2.observe(), phone2.question)
+    assert target2["question_visible"] is False and len(target2["top_observations"]) == 3
+    assert any(n == "top_fast_seek" and d["stop_reason"] == "probe_error" for n, d in engine2.events)
+
+    # 3. DeviceError from probe_image propagates immediately (never swallowed).
+    phone3 = NoBubblePhone()
+    phone3.probe_image = lambda: (_ for _ in ()).throw(DeviceError("手机仍被锁定"))
+    capture3, _ = fast_capture(phone3)
+    capture3.package = PACKAGE
+    capture3.viewport = (0, 80, 360, 680)
+    capture3.geometry = ((360, 800), (360, 800))
+    capture3.counter = 0
+    capture3.attempt = tmp_path / "search-locked"
+    capture3.attempt.mkdir()
+    capture3._search_source = lambda q: tmp_path / "entry-source"
+    with pytest.raises(DeviceError, match="锁定"):
+        capture3._top(phone3.observe(), phone3.question)
+
+
+def test_top_fast_seek_is_disabled_for_douyin_direct(tmp_path):
+    import io
+    import numpy as np
+    from PIL import Image
+
+    phone = FakeDevice(references=False)
+    phone.package = "com.ss.android.ugc.aweme"
+    phone.height = 1800
+    phone.offset = 1200
+    orig = phone.observe
+    probe_calls = []
+    phone.probe_image = lambda: (probe_calls.append(1), np.asarray(Image.open(io.BytesIO(orig().png)).convert("RGB"), dtype=np.uint8))[1]
+    capture, engine = fast_capture(phone)
+    engine.state["entry"] = "douyin-direct"
+    capture.package = phone.package
+    capture.answer_page_check = lambda obs: True
+    capture.viewport = (0, 80, 360, 680)
+    capture.geometry = ((360, 800), (360, 800))
+    capture.counter = 0
+    capture.attempt = tmp_path / "direct-top"
+    capture.attempt.mkdir()
+    capture._direct_identity_verified = lambda q: True
+    capture._direct_tail_ready = True
+
+    top_obs, target = capture._top(orig(), phone.question)
+    assert target is not None
+    assert not any(n == "top_fast_seek" for n, _ in engine.events)
+    assert len(capture._direct_backtrack) >= 2

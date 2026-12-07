@@ -635,3 +635,122 @@ def test_drawer_ready_waits_for_blank_loading_frame_before_layout_request():
     res_obs, boxes = cap._drawer_ready(blank_obs)
     assert res_obs is loaded_obs
     assert len(boxes) >= 1
+
+
+def test_doubao_16_reference_bottom_sheet_end_to_end_and_verify(tmp_path, monkeypatch):
+    from geo_collector import capture as cap_mod
+    from geo_collector import cli
+
+    orig_init = cap_mod.AnswerCapture.__init__
+
+    def fast_init(self, *args, **kwargs):
+        orig_init(self, *args, **kwargs)
+        self._sleep = lambda _: None
+        self.quiet_seconds = 0.0
+
+    monkeypatch.setattr(cap_mod.AnswerCapture, "__init__", fast_init)
+
+    class Doubao16SheetPhone(SyntheticDoubaoPhone):
+        def __init__(self):
+            super().__init__()
+            self.voice_mode = False
+            self.sheet_open = False
+            self.sheet_expanded_full = False
+            self.sheet_offset = 0.0
+            self.sheet_doc_height = 1200
+
+        def tap(self, point, expected_package=None):
+            x, y = point
+            if self.sheet_open:
+                close_top = 150 if self.sheet_expanded_full else 620
+                if self._hit(x, y, (20, close_top, 75, close_top + 60)):
+                    self.sheet_open = False
+                    self.sheet_offset = 0.0
+                    self.sheet_expanded_full = False
+                return
+            was_expanded = self.expanded
+            super().tap(point, expected_package=expected_package)
+            if self.expanded and not was_expanded:
+                # Doubao 16.x opens modal bottom sheet instead of expanding inline
+                self.expanded = False
+                self.sheet_open = True
+                self.sheet_offset = 0.0
+                self.sheet_expanded_full = False
+
+        def swipe(self, start, end, duration=0.4, expected_package=None):
+            if self.sheet_open:
+                assert expected_package == self.package
+                if not self.sheet_expanded_full and start[1] > end[1]:
+                    # Simulate half-expanded BottomSheetBehavior expanding taller on first upward drag
+                    self.sheet_expanded_full = True
+                    return
+                rv_h = 900 if self.sheet_expanded_full else 450
+                max_off = max(0, self.sheet_doc_height - rv_h)
+                self.sheet_offset = max(0.0, min(float(max_off), self.sheet_offset + (start[1] - end[1])))
+                return
+            super().swipe(start, end, duration=duration, expected_package=expected_package)
+
+        def observe(self, ocr=False):
+            if not self.sheet_open:
+                return super().observe(ocr=ocr)
+            sheet_top = 140 if self.sheet_expanded_full else 610
+            rv_top = sheet_top + 90
+            rv_bottom = 1130
+            rv_h = rv_bottom - rv_top
+            # Simulate EMUI Android 10 right-edge dialog inset (495 of 540px)
+            doc = Image.new("RGB", (540, self.sheet_doc_height), "white")
+            draw = ImageDraw.Draw(doc)
+            draw.text((24, 16), "搜索 8 个关键词，参考 57 篇资料", fill=(50, 50, 50))
+            rng = np.random.default_rng(19)
+            row_nodes = []
+            for idx in range(1, 13):
+                ry = 80 + (idx - 1) * 85
+                title = f"临床肥胖治疗指南与共识条目{idx:02d} ({int(rng.integers(2018, 2026))})"
+                draw.text((24, ry), f"{idx}. {title}", fill=(20, 80, 210))
+                sy = int(ry - self.sheet_offset + rv_top)
+                if rv_top <= sy and sy + 32 <= rv_bottom:
+                    row_nodes.append(_node("tv_reference_index", text=f"{idx}.", cls="android.widget.TextView", bounds=(24, sy, 62, sy + 32)))
+                    row_nodes.append(_node("tv_reference_content", text=title, cls="android.widget.TextView", bounds=(64, sy, 490, sy + 32), clickable=True))
+            screen = Image.new("RGB", (540, 1200), (140, 140, 140))
+            ImageDraw.Draw(screen).rectangle((0, sheet_top, 540, 1200), fill="white")
+            screen.paste(doc.crop((0, round(self.sheet_offset), 540, round(self.sheet_offset) + rv_h)), (0, rv_top))
+            nodes = [
+                _node("design_bottom_sheet", cls="android.widget.FrameLayout", bounds=(0, sheet_top, 495, rv_bottom)),
+                _node("bottom_sheet_close", cls="android.widget.ImageView", bounds=(22, sheet_top + 18, 72, sheet_top + 68), clickable=True),
+                _node("bottom_sheet_title", text="参考资料", cls="android.widget.TextView", bounds=(100, sheet_top + 26, 440, sheet_top + 60)),
+                _node("recyclerView", cls="androidx.recyclerview.widget.RecyclerView", bounds=(0, rv_top, 495, rv_bottom), scrollable=True),
+            ]
+            if self.sheet_offset < 10:
+                nodes.append(_node("tv_reference_title", text="搜索 8 个关键词，参考 57 篇资料", cls="android.widget.TextView",
+                                   bounds=(24, rv_top + 12, 420, rv_top + 48)))
+            nodes.extend(row_nodes)
+            return _make_obs(nodes, screen, [])
+
+    phone = Doubao16SheetPhone()
+    run_dir = tmp_path / "doubao16-batch"
+    questions = [{"index": 1, "text": "冠心病吃什么中成药"}]
+    run_state = {
+        "mode": "batch",
+        "serial": phone.serial,
+        "entries": ["doubao"],
+        "questions": questions,
+        "tasks": [{"entry": "doubao", "index": 1, "text": "冠心病吃什么中成药", "status": "pending", "phase": "start"}],
+        "cursor": 0,
+        "status": "pending",
+        "rule_root": str(tmp_path / "rules"),
+    }
+    store = RuleStore(tmp_path / "rules")
+    run_questions(phone, store, run_dir, run_state)
+
+    assert run_state["status"] == "complete", (run_state, [p.read_text() for p in run_dir.rglob("failure.json")])
+    assert run_state.get("agent_requests", 0) == 0
+    assert phone.sheet_open is False
+    delivery_dir = run_dir / "交付图片" / "doubao" / "001"
+    assert (delivery_dir / "回答_001.png").is_file()
+    assert (delivery_dir / "回答_参考资料_001.png").is_file()
+    # EMUI inset width 495 must have been widened to full 540px in delivered reference sheet image.
+    with Image.open(delivery_dir / "回答_参考资料_001.png") as im:
+        assert im.size[0] == 540
+    verified = cli.verify_run(run_dir)
+    assert verified["complete"] is True and not verified["problems"], verified
+    assert verified["captured"] == 1 and verified["agent_requests"] == 0
