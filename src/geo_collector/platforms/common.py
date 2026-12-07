@@ -55,6 +55,10 @@ def edits(observation, entry):
                 if node.get("class_name", "").endswith("EditText")
                 and 0 <= node["bounds"][1] < node["bounds"][3] <= height * .16
                 and node["bounds"][2] - node["bounds"][0] >= width * .35]
+    if entry == "doubao":
+        exact_id = [node for node in nodes(observation) if node.get("resource_id") == "com.larus.nova:id/input_text"]
+        if exact_id:
+            return exact_id
     return [node for node in nodes(observation) if node.get("class_name", "").endswith("EditText")]
 
 

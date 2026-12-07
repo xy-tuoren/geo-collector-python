@@ -229,7 +229,7 @@ def summarize_run_log(
             saved_reuses += 1
         if ev in _PROMOTE_EVENTS:
             promotions += 1
-        if ev in _ISSUE_EVENTS or ev in _PROMOTE_EVENTS or ev in {"submission_confirmed_without_replay", "xiaohe_submission_confirmed_by_scroll"}:
+        if ev in _ISSUE_EVENTS or ev in _PROMOTE_EVENTS or ev in {"submission_confirmed_without_replay", "xiaohe_submission_confirmed_by_scroll", "doubao_submission_confirmed_by_scroll"}:
             if entry and row.get("entry") != entry:
                 pass
             elif index is not None and row.get("question_index") != index:

@@ -241,7 +241,10 @@ def new_run(args):
     if args.learn:
         teach.extend("page.perception." + entry for entry in args.entry)
         if not args.capture_current_answer:
-            teach.extend("xiaohe.new_session" if entry == "xiaohe" else entry + ".open_search" for entry in args.entry)
+            teach.extend(
+                entry + ".new_session" if entry in {"xiaohe", "doubao"} else entry + ".open_search"
+                for entry in args.entry
+            )
     state = {"artifact_layout_version": 1, "goal_contract_version": CONTRACT["version"], "business_flow_version": 4,
              "status": "running", "created_at": time.time(),
              "mode": "current" if args.capture_current_answer else "batch", "serial": args.serial,

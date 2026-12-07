@@ -9,7 +9,7 @@ from .device import DeviceError
 from .images import CaptureError
 from .goals import CONTRACT
 from .platforms import PACKAGES, PLATFORMS
-from .platforms.common import edit as _edit, exact_question_visible
+from .platforms.common import edit as _edit, exact_question_visible, nodes as _nodes
 from .recovery import NeedsRepair, StepEngine, save_observation
 from .storage import read_json, write_json
 
@@ -58,6 +58,17 @@ def _open(engine, task):
     PLATFORMS[task["entry"]].open(engine, task)
 
 
+def _readback_editor(observation, entry, platform):
+    editor = _edit(observation, entry, focused=True)
+    if editor is not None:
+        return editor
+    if not getattr(platform, "ALLOW_UNFOCUSED_SEND_READBACK", False):
+        return None
+    if any(n.get("focused") and n.get("class_name", "").endswith("EditText") for n in _nodes(observation)):
+        return None
+    return _edit(observation, entry, focused=False)
+
+
 def _input_and_send(engine, task):
     entry, question = task["entry"], task["text"]
     platform, package = PLATFORMS[entry], PACKAGES[entry]
@@ -72,13 +83,13 @@ def _input_and_send(engine, task):
     if str(editor.get("text", "")) != question:
         engine.device.input_text(question, expected_package=package, clear=True)
         observation = engine.observe()
-        editor = _edit(observation, entry, focused=True)
+        editor = _readback_editor(observation, entry, platform)
         if editor is None or str(editor.get("text", "")) != question:
             raise DeviceError("输入后无法完整回读原题，未执行发送。")
     engine.log("question_input_verified", characters=len(question), entry_id=entry)
     def before_send():
         current = engine.observe()
-        field = _edit(current, entry, focused=True)
+        field = _readback_editor(current, entry, platform)
         if current.package != package or field is None or str(field.get("text", "")) != question:
             raise DeviceError("发送前原题或唯一聚焦输入框已变化，未执行发送。")
         _phase(engine, task, "submitting")

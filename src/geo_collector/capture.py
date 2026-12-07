@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from difflib import SequenceMatcher
+import math
 from pathlib import Path
 import re
 import time
@@ -47,7 +48,7 @@ def _composer_bounds(observation):
     w, h = observation.logical_size
     nodes = [n for n in observation.nodes if n.get("package") in ("", observation.package)]
     editors = [n["bounds"] for n in nodes
-               if (n.get("class_name", "").endswith("EditText") or re.match(r"^(?:输入问题|输入消息|发送消息|按住说话)", _label(n)))
+               if (n.get("class_name", "").endswith("EditText") or re.match(r"^(?:输入问题|输入消息|发送消息|发消息|按住说话)", _label(n)))
                and 0 <= n["bounds"][0] < n["bounds"][2] <= w and h * .6 <= n["bounds"][1] < n["bounds"][3] <= h
                and n["bounds"][2] - n["bounds"][0] >= w * .4]
     containers = [n["bounds"] for n in nodes
@@ -55,7 +56,7 @@ def _composer_bounds(observation):
                   and n["bounds"][2] - n["bounds"][0] >= w * .4
                   and n["bounds"][3] - n["bounds"][1] <= h * .2]
     for line in _ocr(observation):
-        if not re.match(r"^(?:输入问题|输入消息|发送消息|按住说话)", _label(line)):
+        if not re.match(r"^(?:输入问题|输入消息|发送消息|发消息|按住说话)", _label(line)):
             continue
         box = map_bounds(line["bounds"], observation.physical_size, observation.logical_size)
         center = ((box[0] + box[2]) / 2, (box[1] + box[3]) / 2)
@@ -101,6 +102,22 @@ def answer_viewport(observation):
         raise CaptureError("历史对话引导浮层遮挡底层层级，需先关闭引导再识别回答视口")
     lw, lh = observation.logical_size
     validate_geometry(observation.logical_size, observation.physical_size)
+    if observation.package == "com.larus.nova":
+        from .platforms import doubao
+        msg_list = doubao.message_list_node(observation)
+        inputs = _composer_bounds(observation)
+        if msg_list is None or not inputs:
+            raise CaptureError("无法从豆包消息列表和输入栏确定回答视口，拒绝猜测裁剪边界")
+        mb = msg_list["bounds"]
+        # Exclude Doubao's transient right-edge RecyclerView scrollbar (~1.5% width)
+        # while keeping full content_view margins (~3% width) untouched.
+        rail = max(4, min(20, math.ceil(lw * .015)))
+        left, top = max(0, mb[0]), mb[1]
+        right = min(lw, mb[2]) - rail
+        bottom = min([lh * .96, mb[3], *(box[1] - lh * .012 for box in inputs)])
+        if not 0 <= left < right <= lw or not 0 <= top < bottom <= lh or bottom - top < lh * .30:
+            raise CaptureError("豆包回答视口异常，已在滚动前停止")
+        return map_bounds((left, top, right, bottom), observation.logical_size, observation.physical_size)
     nodes = [node for node in observation.nodes if node.get("package") in ("", observation.package)]
     scrolls = [node["bounds"] for node in nodes if node.get("scrollable")
                and node["bounds"][2] - node["bounds"][0] >= lw * .65
@@ -210,7 +227,7 @@ def question_bubble(observation, question, viewport):
     boundary = session_boundary(observation, viewport)
     content_top = boundary[3] if boundary else viewport[1]
     latest_first = (
-        observation.package == "com.aurora.xiaohe.aidoctor"
+        observation.package in {"com.aurora.xiaohe.aidoctor", "com.larus.nova"}
         or (observation.package == "com.ss.android.ugc.aweme" and "miniapp" in observation.activity.lower())
     )
     learned = sorted(role_nodes(observation, "question"), key=lambda node: node["bounds"][1], reverse=latest_first)
@@ -231,7 +248,34 @@ def question_bubble(observation, question, viewport):
             return {"bounds": tuple(map(int, box)), "text_bounds": tuple(map(int, box)), "method": "learned_question_role_and_exact_ocr"}
     rgb = np.asarray(_image(observation.png), dtype=np.int16)
     r, g, b = rgb[:, :, 0], rgb[:, :, 1], rgb[:, :, 2]
-    mask = (r <= 100) & (g >= 150) & (g <= 240) & (b >= 85) & (b <= 235) & (g - r >= 70) & (b - r >= 45) & (np.abs(g - b) <= 105)
+    if observation.package == "com.larus.nova":
+        pw, ph = observation.physical_size
+        blue_mask = (r <= 110) & (g >= 55) & (g <= 190) & (b >= 170) & (b - r >= 80) & (b - g >= 35)
+        node_candidates = [
+            node for node in observation.nodes
+            if node.get("package") in ("", "com.larus.nova")
+            and not node.get("class_name", "").endswith("EditText")
+            and not str(node.get("resource_id") or "").endswith((":id/input_text", ":id/title"))
+            and _exact_question(node.get("text", "")) == expected
+        ]
+        for node in sorted(node_candidates, key=lambda n: n["bounds"][1], reverse=True):
+            box = map_bounds(node["bounds"], observation.logical_size, observation.physical_size)
+            clamped = (max(viewport[0], box[0]), box[1], min(viewport[2], box[2]), box[3])
+            if not (clamped[0] < clamped[2] and content_top < clamped[1] < clamped[3] < viewport[3]):
+                continue
+            if box[2] < pw * .80 or clamped[3] - clamped[1] < ph * .014 or clamped[3] - clamped[1] > (viewport[3] - viewport[1]) * .55:
+                continue
+            patch_blue = blue_mask[clamped[1]:clamped[3], clamped[0]:clamped[2]]
+            if patch_blue.size and float(patch_blue.mean()) >= .40:
+                return {"bounds": tuple(map(int, clamped)), "text_bounds": tuple(map(int, clamped)),
+                        "method": "doubao_question_node_and_blue_bubble"}
+            lines = _bubble_ocr(observation, clamped)
+            if lines and _exact_question("".join(_label(line) for line in lines)) == expected:
+                return {"bounds": tuple(map(int, clamped)), "text_bounds": tuple(map(int, clamped)),
+                        "method": "doubao_question_node_and_exact_ocr"}
+        mask = blue_mask
+    else:
+        mask = (r <= 100) & (g >= 150) & (g <= 240) & (b >= 85) & (b <= 235) & (g - r >= 70) & (b - r >= 45) & (np.abs(g - b) <= 105)
     left, top, right, bottom = map(int, viewport)
     area = mask[top:bottom, left:right]
     width, height = right - left, bottom - top
@@ -262,7 +306,10 @@ def latest_user_bubble(observation, viewport):
     """
     rgb = np.asarray(_image(observation.png), dtype=np.int16)
     r, g, b = rgb[:, :, 0], rgb[:, :, 1], rgb[:, :, 2]
-    mask = (r <= 100) & (g >= 150) & (g <= 240) & (b >= 85) & (b <= 235) & (g - r >= 70) & (b - r >= 45) & (np.abs(g - b) <= 105)
+    if observation.package == "com.larus.nova":
+        mask = (r <= 110) & (g >= 55) & (g <= 190) & (b >= 170) & (b - r >= 80) & (b - g >= 35)
+    else:
+        mask = (r <= 100) & (g >= 150) & (g <= 240) & (b >= 85) & (b <= 235) & (g - r >= 70) & (b - r >= 45) & (np.abs(g - b) <= 105)
     left, top, right, bottom = map(int, viewport)
     area = mask[top:bottom, left:right]
     width, height = right - left, bottom - top
@@ -391,14 +438,26 @@ def capture_viewport(observation, base):
         physical = map_bounds(box, observation.logical_size, observation.physical_size)
         if base[1] < physical[1] < physical[3] <= base[3] + observation.physical_size[1] * .025 and base[3] - physical[3] <= observation.physical_size[1] * .12:
             blockers.append(physical)
+    top = base[1]
     bottom = min([base[3], *(box[1] - observation.physical_size[1] * .004 for box in blockers)])
     direct = _direct_scroll_button(observation, base)
     if direct:
         blockers.append(direct)
         # The MiniApp has a large soft shadow outside its accessibility box.
         bottom = min(bottom, direct[1] - (direct[2] - direct[0]) * .5)
-    bounds = (base[0], base[1], base[2], int(bottom))
-    if bounds[3] - bounds[1] < observation.physical_size[1] * .35:
+    if observation.package == "com.larus.nova":
+        from .platforms import doubao
+        pw, ph = observation.physical_size
+        floating = doubao.floating_scroll_button_physical(observation)
+        if floating and base[1] < floating[1] < floating[3] <= base[3] + ph * .05:
+            blockers.append(floating)
+            bottom = min(bottom, floating[1] - math.ceil(pw * .01))
+        sticky_ref = doubao.sticky_reference_wrapper_physical(observation)
+        if sticky_ref and abs(sticky_ref[1] - base[1]) <= max(8, math.ceil(ph * .015)) and sticky_ref[3] < bottom - ph * .25:
+            blockers.append(sticky_ref)
+            top = max(top, sticky_ref[3] + math.ceil(pw * .005))
+    bounds = (base[0], int(top), base[2], int(bottom))
+    if bounds[3] - bounds[1] < observation.physical_size[1] * .30:
         raise CaptureError("浮动控件使正式正文视口过小，无法可靠采集")
     return bounds, {"occlusion_checked": True, "viewport_physical": list(bounds), "excluded_controls": [list(box) for box in blockers]}
 
@@ -600,6 +659,28 @@ def citation_state(observation, viewport, expected=None):
         return {"present": True, "expanded": bool(rows) and (bibliography or source) and (expected is None or expected == canonical)
                 and not _collapsed_reference_preview(observation, {**header, "canonical": canonical}, lines),
                 "header": {**header, "canonical": canonical}, "method": "learned_roles_with_visible_reference_text"}
+    if observation.package == "com.larus.nova":
+        from .platforms import doubao
+        title_node = doubao.reference_title_node(observation)
+        if title_node is None:
+            return {"present": False, "expanded": False, "header": None}
+        box = map_bounds(title_node["bounds"], observation.logical_size, observation.physical_size)
+        if not viewport[1] <= box[1] <= viewport[1] + (viewport[3] - viewport[1]) * .65:
+            return {"present": False, "expanded": False, "header": None}
+        header_text = str(title_node.get("text") or "").strip()
+        canonical = _exact_question(header_text)
+        rows = doubao.reference_rows_visible(observation, viewport)
+        expanded = (
+            bool(rows)
+            and any(row["index"] == 1 for row in rows)
+            and (expected is None or expected == canonical)
+        )
+        return {
+            "present": True,
+            "expanded": bool(expanded),
+            "header": {"text": header_text, "bounds": tuple(box), "canonical": canonical},
+            "method": "doubao_reference_nodes",
+        }
     headers = []
     for line in lines:
         box = line["bounds"]
@@ -699,6 +780,7 @@ def _physical_labels(observation):
 
 def drawer_state(observation):
     """Identify an overlay by its title and separate list below that title."""
+    lw, lh = observation.logical_size
     w, h = observation.physical_size
     labels = _physical_labels(observation)
     headings = [line for line in labels if re.fullmatch(PRODUCT_TITLE, _label(line))]
@@ -710,7 +792,10 @@ def drawer_state(observation):
             is_list = node.get("scrollable") or node.get("class_name", "").endswith("RecyclerView")
             if node.get("package") not in ("", observation.package) or not is_list:
                 continue
-            box = map_bounds(node["bounds"], observation.logical_size, observation.physical_size)
+            nb = node["bounds"]
+            if not (0 <= nb[0] < nb[2] <= lw and 0 <= nb[1] < nb[3] <= lh):
+                continue
+            box = map_bounds(nb, observation.logical_size, observation.physical_size)
             if (box[2] - box[0] >= w * .75 and box[3] >= h * .85 and box[3] - box[1] >= h * .22
                     and hb[3] - h * .025 <= box[1] <= hb[3] + h * .10 and hb[1] < h * .70):
                 candidates.append((header, box))
@@ -719,7 +804,9 @@ def drawer_state(observation):
     header, viewport = min(candidates, key=lambda pair: pair[1][1])
     hb = header["bounds"]
     panels = [map_bounds(node["bounds"], observation.logical_size, observation.physical_size)
-              for node in observation.nodes if node.get("package") in ("", observation.package)]
+              for node in observation.nodes if node.get("package") in ("", observation.package)
+              and 0 <= node["bounds"][0] < node["bounds"][2] <= lw
+              and 0 <= node["bounds"][1] < node["bounds"][3] <= lh]
     panels = [box for box in panels if box[0] <= min(hb[0], viewport[0]) and box[2] >= max(hb[2], viewport[2])
               and 0 <= hb[1] - box[1] <= h * .10 and box[3] >= viewport[3]]
     panel = min(panels, key=lambda box: (box[2] - box[0]) * (box[3] - box[1]), default=None)
@@ -764,14 +851,20 @@ def _product_image_boxes(observation, viewport, *, canvas_cards=False):
         pw, ph = observation.physical_size
         lists = [map_bounds(node["bounds"], observation.logical_size, observation.physical_size)
                  for node in observation.nodes if node.get("package") in ("", observation.package)
-                 and node.get("class_name", "").endswith("RecyclerView")]
+                 and node.get("class_name", "").endswith("RecyclerView")
+                 and 0 <= node["bounds"][0] < node["bounds"][2] <= w
+                 and 0 <= node["bounds"][1] < node["bounds"][3] <= h]
         # Restrict the clipping check to horizontal descendants of this drawer,
         # including a one-card row that Android marks as non-scrollable.
         horizontal_rows = product_carousels(observation, viewport, include_static=True) if lists else []
+        card_boxes = []
         for node in observation.nodes:
             if node.get("package") not in ("", observation.package) or node.get("class_name") != "android.widget.FrameLayout":
                 continue
-            box = map_bounds(node["bounds"], observation.logical_size, observation.physical_size)
+            nb = node["bounds"]
+            if not (0 <= nb[0] < nb[2] <= w and 0 <= nb[1] < nb[3] <= h):
+                continue
+            box = map_bounds(nb, observation.logical_size, observation.physical_size)
             bw, bh = box[2] - box[0], box[3] - box[1]
             if (bw >= pw * .75 and ph * .08 <= bh <= ph * .25
                     and viewport[0] <= box[0] < box[2] <= viewport[2] and viewport[1] <= box[1] < box[3] <= viewport[3]
@@ -782,12 +875,18 @@ def _product_image_boxes(observation, viewport, *, canvas_cards=False):
                         and any(box[0] <= l < r <= box[2] and box[1] <= t < b <= box[3] and r-l >= bw*.8
                                 for l, t, r, b in horizontal_rows)):
                     continue
-                if bh < ph * .12 and (box[1] <= viewport[1] + ph * .005 or box[3] >= viewport[3] - ph * .005):
-                    continue
-                side = min(round(bh * .5), round(pw * .18))
-                left = box[0] + round(bw * .03)
-                top = box[1] + (bh - side) // 2
-                candidates.add((left, top, left + side, top + side))
+                card_boxes.append(box)
+        interior_heights = [box[3] - box[1] for box in card_boxes
+                            if box[1] > viewport[1] + ph * .005 and box[3] < viewport[3] - ph * .005]
+        edge_min = min(ph * .12, min(interior_heights) * .92) if interior_heights else ph * .12
+        for box in card_boxes:
+            bw, bh = box[2] - box[0], box[3] - box[1]
+            if bh < edge_min and (box[1] <= viewport[1] + ph * .005 or box[3] >= viewport[3] - ph * .005):
+                continue
+            side = min(round(bh * .5), round(pw * .18))
+            left = box[0] + round(bw * .03)
+            top = box[1] + (bh - side) // 2
+            candidates.add((left, top, left + side, top + side))
         # Douyin cards use the repeated name and CTA to bound a larger photo.
         homoglyphs = str.maketrans("奧膠腸顆劑藥黴浴", "奥胶肠颗剂药霉溶")
         def _fold(value):
@@ -796,7 +895,10 @@ def _product_image_boxes(observation, viewport, *, canvas_cards=False):
         for node in observation.nodes:
             if node.get("package") not in ("", observation.package) or _label(node) or node.get("class_name") != "android.view.ViewGroup":
                 continue
-            box = map_bounds(node["bounds"], observation.logical_size, observation.physical_size)
+            nb = node["bounds"]
+            if not (0 <= nb[0] < nb[2] <= w and 0 <= nb[1] < nb[3] <= h):
+                continue
+            box = map_bounds(nb, observation.logical_size, observation.physical_size)
             bw, bh = box[2] - box[0], box[3] - box[1]
             if not (pw * .15 <= bw <= pw * .5 and .35 <= bw / max(bh, 1) <= .85
                     and viewport[0] <= box[0] < box[2] <= viewport[2] and viewport[1] <= box[1] < box[3] <= viewport[3]):
@@ -891,8 +993,8 @@ def _answer_content_visible(observation, viewport, question):
         value = normalized(text)
         if not content_top <= box[1] < box[3] <= viewport[3] or len(value) < 6 or value in expected:
             continue
-        if (re.match(r"^(?:小荷AI医生|AI回答仅供参考|AI生成|停止生成|正在思考|生成中|正在生成|加载中|你还可以问|猜你想问)", text, re.I)
-                or re.fullmatch(r"(?:发送消息|按住说话|输入问题|输入消息|开启新会话|新会话|报告解读|立即下载|拍患处|拍报告|免费咨询|参考药品|推荐药品)", text)
+        if (re.match(r"^(?:小荷AI医生|AI回答仅供参考|AI生成|本回答由AI生成|豆包|嗨[，,]我是豆包|有什么我能帮你的吗|为你推荐|停止生成|停止回答|正在思考|思考中|生成中|正在生成|加载中|联网搜索中|你还可以问|猜你想问|搜索\s*\d+\s*个关键词)", text, re.I)
+                or re.fullmatch(r"(?:发送消息|发消息或按住说话[…\.]*|按住说话|输入问题|输入消息|开启新会话|新会话|报告解读|立即下载|拍患处|拍报告|免费咨询|参考药品|推荐药品|对话|AI\s*创作|拍题答疑|出行用豆包)", text)
                 or re.fullmatch(TITLE, re.sub(r"\s+", "", text)) or value.isdigit()):
             continue
         if re.search(r"[A-Za-z\u4e00-\u9fff]", text):
@@ -1066,7 +1168,17 @@ class AnswerCapture:
         return self.engine.perform("capture.close_existing_products", "采集开始前关闭已打开的药品浮层，恢复原回答；点击抽屉关闭按钮，不使用可能退出小程序的系统返回", self.package,
                                    restored, defaults=(), hints=(r"^(?:关闭|close)$",), risk="toggle")
 
-    def _settled(self, initial=None, *, deadline=None):
+    def _stability_bounds(self, observation=None, *, navigation=False):
+        if navigation and self.package == "com.larus.nova":
+            ref = observation if observation is not None else self._last
+            if ref is not None:
+                from .platforms import doubao
+                avatar_bottom = doubao.onboarding_bottom_physical(ref)
+                if avatar_bottom is not None and self.viewport[1] < avatar_bottom < self.viewport[3] - (self.viewport[3] - self.viewport[1]) * .25:
+                    return (self.viewport[0], avatar_bottom + 4, self.viewport[2], self.viewport[3])
+        return self.viewport
+
+    def _settled(self, initial=None, *, deadline=None, navigation=False):
         started = self._clock()
         probe_fn = getattr(self.device, "probe_image", None)
         fast_probe = callable(probe_fn)
@@ -1079,6 +1191,7 @@ class AnswerCapture:
         expires = deadline if deadline is not None else started + self.settle_seconds
         probes, observations = 1, 0
         extended = deadline is not None
+        probe_bounds = self._stability_bounds(initial, navigation=navigation)
         while True:
             if self._clock() >= expires:
                 # A long animation or a late image can outlast one window. Extend
@@ -1091,25 +1204,27 @@ class AnswerCapture:
             self._sleep(.15 if fast_probe else .25)
             probe = probe_fn() if fast_probe else self.device.screenshot()
             probes += 1
-            if type(current) is not type(probe) or not stable(current, probe, bounds=self.viewport):
+            if type(current) is not type(probe) or not stable(current, probe, bounds=probe_bounds):
                 current = probe
                 continue
             # Fast probes (or ADB PNGs) confirm quiet pixels; final observation always
             # captures lossless ADB PNG + guarded hierarchy + geometry checks.
             after = self._observe()
             observations += 1
+            check_bounds = self._stability_bounds(after, navigation=navigation)
+            probe_bounds = check_bounds
             if fast_probe:
-                if stable(probe, after.png, bounds=self.viewport):
+                if stable(probe, after.png, bounds=check_bounds):
                     pair_ok = True
                     next_current = probe
                 else:
                     confirm = probe_fn()
                     probes += 1
-                    pair_ok = type(probe) is type(confirm) and stable(probe, confirm, bounds=self.viewport)
+                    pair_ok = type(probe) is type(confirm) and stable(probe, confirm, bounds=check_bounds)
                     next_current = confirm
                 method = "fast_probe_lossless_observe"
             else:
-                pair_ok = stable(probe, after.png, bounds=self.viewport)
+                pair_ok = stable(probe, after.png, bounds=check_bounds)
                 next_current = after.png
                 method = "adb_png_hierarchy_png"
             if pair_ok:
@@ -1150,6 +1265,7 @@ class AnswerCapture:
         quiet_since, unchanged = self._clock(), 0
         content_seen = _answer_content_visible(current, self.viewport, question)
         direct = self.engine.state.get("entry") == "douyin-direct"
+        is_doubao = self.package == "com.larus.nova"
         probe_fn = getattr(self.device, "probe_image", None)
         fast_seek = callable(probe_fn) and not direct
         end_observations = [self._save("tail-initial", current)] if direct else []
@@ -1167,26 +1283,37 @@ class AnswerCapture:
                     before_probe = after_probe
             else:
                 self._swipe("down", .65, unchanged > 0)
-            after = self._settled(deadline=deadline)
+            after = self._settled(deadline=deadline, navigation=is_doubao)
             if network_error_visible(after):
                 after = self._recover_network(after)
-            loading = any(re.search(r"停止生成|正在思考|生成中|正在生成|加载中|加载失败|重新加载", _label(line)) for line in _physical_labels(after))
+            loading = any(re.search(r"停止生成|停止回答|正在思考|思考中|生成中|正在生成|加载中|加载失败|重新加载|联网搜索中", _label(line)) for line in _physical_labels(after))
             loading = loading or any(node.get("class_name", "").endswith("ProgressBar") for node in after.nodes)
+            platform_complete = True
+            if is_doubao:
+                from .platforms import doubao
+                loading = loading or doubao.loading_visible(after)
+                platform_complete = doubao.answer_complete_visible(after)
             content_seen = content_seen or _answer_content_visible(after, self.viewport, question)
-            if not loading and stable(self._region(current), self._region(after)):
+            compare_bounds = self._stability_bounds(after, navigation=is_doubao)
+            if platform_complete and not loading and stable(current.png, after.png, bounds=compare_bounds):
                 unchanged += 1
             else:
                 unchanged, quiet_since = 0, self._clock()
             current = after
             if direct:
                 end_observations.append(self._save("tail-probe", current))
-            if content_seen and unchanged >= 2 and self._clock() - quiet_since >= self.quiet_seconds:
-                self.engine.log("answer_generation_complete", probes=unchanged, quiet_seconds=self._clock() - quiet_since, answer_content_confirmed=True)
+            quiet_target = min(self.quiet_seconds, 2.5) if (is_doubao and platform_complete) else self.quiet_seconds
+            elapsed_quiet = self._clock() - quiet_since
+            if content_seen and platform_complete and unchanged >= 2 and elapsed_quiet >= quiet_target:
+                self.engine.log("answer_generation_complete", probes=unchanged, quiet_seconds=elapsed_quiet, answer_content_confirmed=True)
                 self._latest_tail_evidence = self._save("generation-complete", current)
                 self._direct_tail_ready = self.engine.state.get("entry") == "douyin-direct"
                 self._direct_end_observations = end_observations[-3:]
                 return current
-            self._sleep(.2)
+            if content_seen and platform_complete and not loading and unchanged >= 1 and elapsed_quiet < quiet_target:
+                self._sleep(min(1.5, max(.2, quiet_target - elapsed_quiet)))
+            else:
+                self._sleep(.2)
         raise CaptureError("未确认实际回答正文、仍在生成或未证明真实到底，拒绝提前采集")
 
     def _direct_identity_verified(self, question):
@@ -1219,12 +1346,13 @@ class AnswerCapture:
             fragment = latest_user_bubble(current, self.viewport) if direct else None
             direction = "down" if fragment and fragment["clipped_bottom"] else "up"
             self._swipe(direction, .12 if fragment else .43 if direct else .65, unchanged > 0)
-            after = self._settled()
+            after = self._settled(navigation=self.package == "com.larus.nova")
             if direct:
                 path = self._save("latest-question-backtrack", after)
                 seam = direct_scroll_seam(current, after, self.viewport, direction)
                 self._direct_backtrack.append({"observation": path, "seam": seam})
-            unchanged = unchanged + 1 if stable(self._region(current), self._region(after)) else 0
+            compare_bounds = self._stability_bounds(after, navigation=self.package == "com.larus.nova")
+            unchanged = unchanged + 1 if stable(current.png, after.png, bounds=compare_bounds) else 0
             current = after
         raise CaptureError("90秒内未定位到本题完整问题气泡")
 
@@ -1289,18 +1417,45 @@ class AnswerCapture:
             current, target = self._top(current, question)
             if target.get("question_visible") is False:
                 return current, target
-        for attempt in range(5):
+        prev_obs = None
+        prev_ratio = None
+        last_fraction = 0.0
+        last_direction = None
+        saw_verified_target = False
+        overshot = False
+        is_doubao = self.package == "com.larus.nova"
+        for attempt in range(8):
             target = direct_question_bubble(current, question, self.viewport) if direct else question_bubble(current, question, self.viewport)
             if not target:
-                if direct:
+                if direct and not (saw_verified_target and last_direction == "down"):
                     raise CaptureError("已核对的本次问题在首帧定位时丢失，不能继续扫描旧同题")
-                self._swipe("up", .12, attempt > 0)
+                overshot = overshot or (saw_verified_target and last_direction == "down")
+                step_back = min(.25, max(.12, last_fraction * .5)) if last_direction == "down" else .12
+                self._swipe("up", step_back, attempt > 0, duration=.38)
+                prev_obs, prev_ratio, last_direction = current, None, "up"
+                last_fraction = step_back
             else:
+                saw_verified_target = True
                 ratio = (target["bounds"][1] - self.viewport[1]) / (self.viewport[3] - self.viewport[1])
                 if ratio <= .20:
                     return current, target
-                self._swipe("down", min(.25, ratio - .10))
-            current = self._settled()
+                if (last_direction == "down" and prev_obs is not None
+                        and stable(prev_obs.png, current.png, bounds=self._stability_bounds(current, navigation=is_doubao))
+                        and ratio <= .65 and _answer_content_visible(current, self.viewport, question)):
+                    self.engine.log("question_top_at_scroll_end", ratio=round(ratio, 3), attempts=attempt)
+                    return current, target
+                needed = max(.06, ratio - .08)
+                if prev_ratio is not None and last_direction == "down" and prev_ratio - ratio >= .02:
+                    gain = min(1.8, max(.6, last_fraction / (prev_ratio - ratio)))
+                    fraction = min(.58, max(.08, needed * gain * (.65 if overshot else .90)))
+                elif overshot:
+                    fraction = min(.32, max(.08, needed * .65))
+                else:
+                    fraction = min(.58, max(.08, needed * .90))
+                self._swipe("down", fraction, duration=.45)
+                prev_obs, prev_ratio, last_direction = current, ratio, "down"
+                last_fraction = fraction
+            current = self._settled(navigation=is_doubao)
         raise CaptureError("无法将完整本题问题定位到正式首帧顶部")
 
     def _citations(self, current, pending=False):
@@ -1316,13 +1471,22 @@ class AnswerCapture:
         if not state["present"] or state["expanded"] and not pending:
             return current, state
         canonical = state["header"]["canonical"]
-        default = {"actions": [{"type": "tap", "target": {"kind": "ocr", "pattern": TITLE_HINT, "region": [0, self.viewport[1] / current.physical_size[1], 1, (self.viewport[1] + (self.viewport[3] - self.viewport[1]) * .58) / current.physical_size[1]], "offset": [.5, .5]}}]}
-        if state.get("method"):
-            default = {"actions": [{"type": "tap", "target": {"kind": "ocr", "pattern": "^" + re.escape(state["header"]["text"]) + "$"}}]}
+        if state.get("method") == "doubao_reference_nodes":
+            defaults = (
+                {"actions": [{"type": "tap", "target": {"kind": "node", "attr": "resource_id", "value": "com.larus.nova:id/ll_reference_title"}}]},
+                {"actions": [{"type": "tap", "target": {"kind": "node", "attr": "resource_id", "value": "com.larus.nova:id/tv_reference_title"}}]},
+            )
+            hints = (r"参考\s*\d+\s*篇资料",)
+        else:
+            default = {"actions": [{"type": "tap", "target": {"kind": "ocr", "pattern": TITLE_HINT, "region": [0, self.viewport[1] / current.physical_size[1], 1, (self.viewport[1] + (self.viewport[3] - self.viewport[1]) * .58) / current.physical_size[1]], "offset": [.5, .5]}}]}
+            if state.get("method"):
+                default = {"actions": [{"type": "tap", "target": {"kind": "ocr", "pattern": "^" + re.escape(state["header"]["text"]) + "$"}}]}
+            defaults = (default,)
+            hints = (TITLE_HINT,)
         self.engine.log("citation_expansion_requested", risk="toggle")
         result = self.engine.perform("citation.expand", "保留当前回答展开后的真实引用资料；可逐步导航或重新识别，完成条件是同一引用标题及独立资料行", self.package,
                                      lambda observation: observation.package == self.package and citation_state(observation, self.viewport, canonical)["expanded"],
-                                     defaults=(default,), hints=(TITLE_HINT,), risk="toggle")
+                                     defaults=defaults, hints=hints, risk="toggle")
         current = self._settled(result)
         verified = citation_state(current, self.viewport, canonical)
         if not verified["expanded"]:
@@ -1559,6 +1723,7 @@ class AnswerCapture:
 
     def _drawer_ready(self, current):
         deadline = self._clock() + 20
+        blank_deadline = None
         while self._clock() < deadline:
             state = self._drawer_state(current, request=True)
             if not state or not state["expanded"] or tuple(state["viewport"]) != tuple(self.viewport):
@@ -1569,10 +1734,21 @@ class AnswerCapture:
                 self.engine.log("product_images_ready", regions=len(boxes))
                 return current, boxes
             self.engine.log("product_images_wait", regions=0)
-            # No detected photo is a layout failure; waiting cannot teach a new container.
+            # No detected photo is a layout failure unless the drawer body itself is
+            # transiently blank while paginating/rendering; wait briefly for blank loads.
             if not _product_image_boxes(current, self.viewport, canvas_cards=True):
-                boxes = self._ready_images(current, request=True)
-                return current, boxes
+                has_viewport_text = any(
+                    self.viewport[1] <= line["bounds"][1] < line["bounds"][3] <= self.viewport[3]
+                    for line in _ocr(current)
+                )
+                if has_viewport_text:
+                    boxes = self._ready_images(current, request=True)
+                    return current, boxes
+                if blank_deadline is None:
+                    blank_deadline = min(deadline, self._clock() + 8.0)
+                if self._clock() >= blank_deadline:
+                    boxes = self._ready_images(current, request=True)
+                    return current, boxes
             self._sleep(.5)
             current = self._settled()
         self.engine._request("products.images_wait", "等待当前药品图片加载；保留原位置，不点击购买、不滚动，不改变图片就绪条件", current, (),
@@ -1707,6 +1883,11 @@ class AnswerCapture:
                                           hints=(PRODUCT_ENTRY, PRODUCT_TITLE), risk="toggle", before_action=lambda: opening.__setitem__(0, True))
             current = self._settled(current)
             opened = self._drawer_state(current)
+            load_deadline = self._clock() + 8.0
+            while opened and not opened["first_item"] and self._clock() < load_deadline:
+                self._sleep(.5)
+                current = self._settled(deadline=load_deadline)
+                opened = self._drawer_state(current)
             if not opened or not opened["first_item"]:
                 raise CaptureError("药品抽屉已打开但不能确认初始首项，禁止滚动或反滑恢复")
             checkpoint.update(phase="expand", first_item=opened["first_item"])
@@ -1717,8 +1898,13 @@ class AnswerCapture:
                 state = self._drawer_state(item) if item.package == self.package else None
                 return bool(state and state["expanded"] and state["first_item"] == checkpoint["first_item"])
             current = self.engine.perform("products.expand", "仅从药品标题或拖拽柄向上展开到全屏；不能拖动药品内容，必须保留打开时的首项", self.package,
-                                          expanded, defaults=({"actions": [{"type": "swipe", "direction": "down", "distance_fraction": .65,
-                                                                            "target": {"kind": "ocr", "pattern": PRODUCT_TITLE}}]},),
+                                          expanded,
+                                          defaults=(
+                                              {"actions": [{"type": "swipe", "direction": "down", "distance_fraction": .65,
+                                                            "target": {"kind": "ocr", "pattern": PRODUCT_TITLE, "region": [.25, .20, .75, .75]}}]},
+                                              {"actions": [{"type": "swipe", "direction": "down", "distance_fraction": .65,
+                                                            "target": {"kind": "ocr", "pattern": PRODUCT_TITLE}}]},
+                                          ),
                                           hints=(PRODUCT_TITLE,))
             current = self._settled(current)
             state = self._drawer_state(current)
