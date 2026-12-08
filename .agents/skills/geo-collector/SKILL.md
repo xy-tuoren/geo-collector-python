@@ -46,10 +46,17 @@ description: 安装、升级并使用 geo-collect CLI 从安卓手机采集小�
 ## 结束、日志查询与报告
 
 - **整批结束验收**：返回退出码 `0` 后单轮合并执行 `geo-collect verify <批次目录> && geo-collect stats <批次目录>`，汇报各入口 `captured` 与 `entry_not_found` 数量、交付目录（`交付图片/{入口}/{三位题号}/`）、CLI `agent_requests`、当前对话 Agent 接管轮数、用户协助次数与规则复用情况。本地产物不提交版本库。
-- **秒级输出执行日志或一键导出排障包（用 `geo-collect log`，严禁读原始 `events.jsonl`）**：当用户要求查看执行日志、每题耗时、异常回放或**打包日志发给开发者调试**时，直接单轮离线执行：
+- **常用口语指令（用户说大白话时直接单轮执行，不要追问参数或手读原始大文件）**：
+  - **“导出排障包 / 打包日志 / 导出日志 / 发给开发排查”** → 直接离线只读执行 `geo-collect log <当前批次目录> --export`（若对话中无指定目录则省略目录自动匹配最新批次），**不暂停、不影响后台正在跑的批次**，完成后直接回报导出的 `.zip` 路径与大小。
+  - **“看下进度 / 跑到哪了”** → 直接离线执行 `geo-collect status <当前批次或fleet目录>`，汇报进度、单题中位耗时与剩余 ETA。
+  - **“看下报错 / 哪里卡住了 / 看下第 N 题”** → 直接离线执行 `geo-collect log <当前批次目录> --issues`（单题加 `--entry <入口> --index <题号>`），严禁读取原始 `events.jsonl`。
+  - **“继续跑 / 接着跑”** → `geo-collect resume <原批次目录> --screen`；**“补跑失败题”** → `geo-collect retry-failed <批次或fleet目录> --screen`。
+  - **“升级 / 更新到最新版”** → `geo-collect upgrade`（国内慢时加 `--mirror tuna`），同步更新 CLI 与本 Skill。
+  - **“千问切思考研究 / 切千问Go / 切回快速”** → 对应 `--qianwen-mode deep|go|fast`。
+- **日志与排障命令速查**（均离线只读，不干扰后台批次）：
   ```bash
   geo-collect log                                    # 省略目录自动读取 captures/ 下最新批次浓缩日志
   geo-collect log <批次或fleet目录> --issues          # 仅看异常、自愈请求与规则晋升时间线
   geo-collect log <批次目录> --entry xiaohe --index 4 # 查看单道题逐步里程碑时间线
-  geo-collect log --export                           # 一键打包轻量排障 ZIP（仅含日志、规则与异常关键帧，默认存至 captures/debug-<批次名>.zip，支持 -o 指定路径或 --no-images 纯文本）
+  geo-collect log <批次目录> --export                 # 一键打包轻量排障 ZIP（含日志、规则与异常截图，存至同级目录 debug-<批次名>.zip；支持 -o 指定路径或 --no-images）
   ```

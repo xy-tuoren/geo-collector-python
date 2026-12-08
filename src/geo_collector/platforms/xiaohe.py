@@ -316,3 +316,60 @@ def capture_viewport_adjust(observation, base):
 def completion_check(observation, viewport_physical, base_loading: bool) -> tuple[bool, bool, bool]:
     explicit = (not base_loading) and answer_complete_toolbar_visible(observation, viewport_physical)
     return base_loading, True, explicit
+
+
+def question_bubble_from_nodes(observation, expected, viewport, content_top, mask, bubble_ocr_fn):
+    """Match Xiaohe's right-aligned teal question bubble via exact XML text + verified teal pixels.
+
+    Protects against RapidOCR simplified/traditional confusions (e.g. 减 -> 減)
+    and dashed entity underlines while still requiring an unclipped teal bubble.
+    """
+    pw, ph = observation.physical_size
+    left, top, right, bottom = map(int, viewport)
+    area = mask[top:bottom, left:right]
+    width, height = right - left, bottom - top
+    bubbles = []
+    if width > 0 and height > 0:
+        rows = (area.sum(axis=1) >= width * .12) & area[:, int(width * .88):].any(axis=1)
+        edges = np.diff(np.r_[False, rows, False].astype(np.int8))
+        for start, end in zip(np.flatnonzero(edges == 1), np.flatnonzero(edges == -1)):
+            if start <= 1 or end >= height - 1 or end - start < ph * .014:
+                continue
+            _, xx = np.nonzero(area[start:end])
+            if not len(xx) or area[start:end, xx.min():xx.max() + 1].mean() < .58:
+                continue
+            box = (int(xx.min()) + left, int(start + top), int(xx.max()) + left + 1, int(end + top))
+            if box[1] > content_top:
+                bubbles.append(box)
+    if not bubbles:
+        return None
+    node_candidates = [
+        node for node in observation.nodes
+        if node.get("package") in ("", PACKAGE)
+        and not node.get("focused")
+        and not node.get("class_name", "").endswith("EditText")
+        and exact(node.get("text") or node.get("description") or "") == expected
+    ]
+    for node in sorted(node_candidates, key=lambda n: n["bounds"][1], reverse=True):
+        box = map_bounds(node["bounds"], observation.logical_size, observation.physical_size)
+        clamped = (max(left, int(box[0])), int(box[1]), min(right, int(box[2])), int(box[3]))
+        if not (clamped[0] < clamped[2] and content_top < clamped[1] < clamped[3] < bottom):
+            continue
+        if box[2] < pw * .78 or clamped[3] - clamped[1] < ph * .012 or clamped[3] - clamped[1] > height * .55:
+            continue
+        patch_teal = mask[clamped[1]:clamped[3], clamped[0]:clamped[2]]
+        if not patch_teal.size or float(patch_teal.mean()) < .40:
+            continue
+        enclosing = next(
+            (b for b in reversed(bubbles)
+             if b[0] - 8 <= clamped[0] and clamped[2] <= b[2] + 8
+             and b[1] - 8 <= clamped[1] and clamped[3] <= b[3] + 8),
+            None,
+        )
+        if enclosing is not None:
+            return {
+                "bounds": enclosing,
+                "text_bounds": clamped,
+                "method": "xiaohe_question_node_and_teal_bubble",
+            }
+    return None

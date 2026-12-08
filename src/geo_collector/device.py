@@ -191,6 +191,13 @@ _POST_STATE_CMD = (
 )
 
 
+def _input_method_shown(output: str) -> bool | None:
+    match = re.search(r"\b(?:mInputShown|mIsInputViewShown)=(true|false)\b", output or "", re.IGNORECASE)
+    if match:
+        return match.group(1).lower() == "true"
+    return None
+
+
 def _parse_wm_size(output: str) -> tuple[int, int] | None:
     for pattern in (
         r"Override size:\s*(\d+)x(\d+)",
@@ -589,6 +596,29 @@ class Device:
             raise DeviceError("不支持此导航按键。")
         self._guard(expected_package)
         self._device.press(key)
+
+    def keyboard_visible(self) -> bool:
+        self._open()
+        try:
+            output = self._shell("dumpsys", "input_method")
+        except Exception:
+            return False
+        return _input_method_shown(output) is True
+
+    def hide_keyboard(self, expected_package: str) -> bool:
+        """Dismiss an open soft keyboard safely without leaving the expected app."""
+        self._guard(expected_package)
+        if not self.keyboard_visible():
+            return False
+        self._device.press("back")
+        deadline = time.monotonic() + 1.0
+        while time.monotonic() < deadline:
+            if not self.keyboard_visible():
+                break
+            time.sleep(0.15)
+        if self.foreground()[0] != expected_package:
+            raise DeviceError("收起软键盘后前台应用发生变化，已停止操作。")
+        return True
 
     def swipe(self, start, end, duration=0.4, *, expected_package):
         if isinstance(duration, bool) or not isinstance(duration, (int, float)) or not math.isfinite(duration) or not 0.05 <= duration <= 5:

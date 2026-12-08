@@ -127,6 +127,23 @@ class AnswerCapture:
         from .platforms import platform_hook
         return platform_hook(self._platform(), name)
 
+    def _dismiss_keyboard(self) -> bool:
+        if self.engine.state.get("products_resume") or self.engine.state.get("inflight"):
+            return False
+        vis_fn = getattr(self.device, "keyboard_visible", None)
+        hide_fn = getattr(self.device, "hide_keyboard", None)
+        if not callable(vis_fn) or not callable(hide_fn):
+            return False
+        try:
+            if not vis_fn():
+                return False
+        except Exception:
+            return False
+        self.engine.log("soft_keyboard_detected")
+        dismissed = bool(hide_fn(self.package))
+        self.engine.log("soft_keyboard_dismissed", dismissed=dismissed)
+        return dismissed
+
     def _observe(self, ocr=False):
         observation = self.device.observe(ocr=ocr)
         if hasattr(self.engine, "decorate"):
@@ -154,6 +171,12 @@ class AnswerCapture:
             if getattr(self, "_allow_citation_sheet", False) and getattr(platform, "HAS_CITATION_SHEET", False):
                 if _citation_sheet_state(observation, require_ocr=False) is not None:
                     return observation
+            if not getattr(self, "_retrying_keyboard", False) and self._dismiss_keyboard():
+                self._retrying_keyboard = True
+                try:
+                    return self._observe(ocr=ocr)
+                finally:
+                    self._retrying_keyboard = False
             raise CaptureError(message or "当前页面不属于已确认的目标平台回答页，不能继续滚动")
         if guide_visible(observation):
             observation = self._dismiss_guide(observation)
@@ -302,7 +325,7 @@ class AnswerCapture:
         extended = deadline is not None
         probe_bounds = self._stability_bounds(initial, navigation=navigation)
         while True:
-            if self._clock() >= expires:
+            if probes >= 2 and self._clock() >= expires:
                 # A long animation or a late image can outlast one window. Extend
                 # once with the same stability rules before giving up.
                 if extended:
@@ -354,8 +377,10 @@ class AnswerCapture:
     def _swipe_in(self, bounds, direction, fraction=.43, alternate=False, *, duration=.32):
         left, top, right, bottom = bounds
         height = bottom - top
-        x = left + (right - left) * (.68 if alternate else .84)
-        distance = height * min(.70, max(.07, fraction))
+        # Stay in the right margin away from centered links/cards/long-press text,
+        # while staying safely inside Android's edge back-gesture zone (<= 0.90).
+        x = left + (right - left) * (.90 if alternate else .86)
+        distance = height * min(.70, max(.05, fraction))
         start_y = top + height * .82 if direction == "down" else top + height * .16
         end_y = start_y - distance if direction == "down" else start_y + distance
         lw, lh = self.geometry[0]
@@ -374,6 +399,7 @@ class AnswerCapture:
         return min(.56, max(.43, min(s["shift"] for s in recent) / height + .08))
 
     def _complete(self, current, question):
+        from .device import DeviceError
         deadline = self._clock() + self.generation_timeout_seconds
         quiet_since, unchanged = self._clock(), 0
         content_seen = _answer_content_visible(current, self.viewport, question)
@@ -383,23 +409,67 @@ class AnswerCapture:
         completion_fn = self._hook("completion_check")
         probe_fn = getattr(self.device, "probe_image", None)
         fast_seek = callable(probe_fn) and not direct
+        fast_seek_done = False
         explicit_complete = False
         end_observations = [self._save("tail-initial", current)] if direct else []
         while self._clock() < deadline:
-            if fast_seek and unchanged == 0 and not explicit_complete:
-                before_probe = probe_fn()
-                for hop in range(4):
-                    if self._clock() >= deadline:
-                        break
-                    self._swipe("down", .68, hop % 2 == 1)
-                    self._sleep(.18)
-                    after_probe = probe_fn()
-                    if type(before_probe) is type(after_probe) and stable(before_probe, after_probe, bounds=self.viewport):
-                        break
-                    before_probe = after_probe
-            else:
+            did_fast_seek = False
+            if (fast_seek and not fast_seek_done and unchanged == 0 and not explicit_complete
+                    and (deadline - self._clock()) > max(20.0, self.settle_seconds * 2)):
+                fast_seek_done = True
+                seek_started = self._clock()
+                hops, stop_reason, before_probe = 0, None, None
+                try:
+                    t0 = self._clock()
+                    cand = probe_fn()
+                    if self._clock() - t0 > 2.5:
+                        fast_seek = False
+                        stop_reason = "slow_probe"
+                    else:
+                        before_probe = cand
+                except DeviceError:
+                    raise
+                except Exception:
+                    fast_seek = False
+                    stop_reason = "probe_error"
+                if before_probe is not None:
+                    for hop in range(4):
+                        if self._clock() >= deadline - max(18.0, self.settle_seconds * 1.5):
+                            stop_reason = "deadline_guard"
+                            break
+                        self._swipe("down", .68, hop % 2 == 1)
+                        did_fast_seek = True
+                        hops += 1
+                        self._sleep(.18)
+                        try:
+                            t0 = self._clock()
+                            after_probe = probe_fn()
+                            probe_dt = self._clock() - t0
+                        except DeviceError:
+                            raise
+                        except Exception:
+                            fast_seek = False
+                            stop_reason = "probe_error"
+                            break
+                        if probe_dt > 2.5:
+                            fast_seek = False
+                            stop_reason = "slow_probe"
+                            break
+                        if type(before_probe) is type(after_probe) and stable(before_probe, after_probe, bounds=self.viewport):
+                            stop_reason = "stable"
+                            break
+                        before_probe = after_probe
+                    else:
+                        stop_reason = "max_hops"
+                if hops > 0 or stop_reason is not None:
+                    self.engine.log("complete_fast_seek", hops=hops, stop_reason=stop_reason,
+                                    seconds=round(self._clock() - seek_started, 3))
+            if not did_fast_seek:
                 self._swipe("down", .65, unchanged > 0)
-            after = self._settled(deadline=deadline, navigation=use_nav)
+            settle_deadline = deadline
+            if (explicit_complete or unchanged >= 1) and deadline - self._clock() < self.settle_seconds:
+                settle_deadline = self._clock() + self.settle_seconds
+            after = self._settled(deadline=settle_deadline, navigation=use_nav)
             if network_error_visible(after):
                 after = self._recover_network(after)
             loading = any(re.search(r"停止生成|停止回答|正在思考|思考中|生成中|正在生成|加载中|加载失败|重新加载|联网搜索中", _label(line)) for line in _physical_labels(after))
@@ -623,16 +693,17 @@ class AnswerCapture:
         last_fraction = 0.0
         last_direction = None
         saw_verified_target = False
-        overshot = False
+        overshoot_count = 0
         use_nav = bool(getattr(self._platform(), "USE_NAVIGATION_SETTLE", False))
         for attempt in range(8):
             target = direct_question_bubble(current, question, self.viewport) if direct else question_bubble(current, question, self.viewport)
             if not target:
                 if direct and not (saw_verified_target and last_direction == "down"):
                     raise CaptureError("已核对的本次问题在首帧定位时丢失，不能继续扫描旧同题")
-                overshot = overshot or (saw_verified_target and last_direction == "down")
-                step_back = min(.25, max(.12, last_fraction * .5)) if last_direction == "down" else .12
-                self._swipe("up", step_back, attempt > 0, duration=.38)
+                if saw_verified_target and last_direction == "down":
+                    overshoot_count += 1
+                step_back = min(.22, max(.06, last_fraction * .48)) if last_direction == "down" else .10
+                self._swipe("up", step_back, attempt > 0, duration=.52 if overshoot_count else .38)
                 prev_obs, prev_ratio, last_direction = current, None, "up"
                 last_fraction = step_back
             else:
@@ -645,15 +716,21 @@ class AnswerCapture:
                         and ratio <= .65 and _answer_content_visible(current, self.viewport, question)):
                     self.engine.log("question_top_at_scroll_end", ratio=round(ratio, 3), attempts=attempt)
                     return current, target
-                needed = max(.06, ratio - .08)
+                if (overshoot_count >= 2 and ratio <= .35
+                        and _answer_content_visible(current, self.viewport, question)):
+                    self.engine.log("question_top_accepted_after_overshoot",
+                                    ratio=round(ratio, 3), overshoots=overshoot_count, attempts=attempt)
+                    return current, target
+                needed = max(.05, ratio - .08)
                 if prev_ratio is not None and last_direction == "down" and prev_ratio - ratio >= .02:
-                    gain = min(1.8, max(.6, last_fraction / (prev_ratio - ratio)))
-                    fraction = min(.58, max(.08, needed * gain * (.65 if overshot else .90)))
-                elif overshot:
-                    fraction = min(.32, max(.08, needed * .65))
+                    gain = min(1.8, max(.5, last_fraction / (prev_ratio - ratio)))
+                    damp = .55 ** overshoot_count if overshoot_count else .90
+                    fraction = min(.58, max(.05, needed * gain * damp))
+                elif overshoot_count:
+                    fraction = min(.32, max(.05, needed * (.55 ** overshoot_count)))
                 else:
-                    fraction = min(.58, max(.08, needed * .90))
-                self._swipe("down", fraction, duration=.45)
+                    fraction = min(.58, max(.07, needed * .90))
+                self._swipe("down", fraction, duration=.60 if overshoot_count else .45)
                 prev_obs, prev_ratio, last_direction = current, ratio, "down"
                 last_fraction = fraction
             current = self._settled(navigation=use_nav)
@@ -1662,6 +1739,8 @@ class AnswerCapture:
                 self.viewport = tuple(prepared["viewport_physical"])
                 self._last = current
             else:
+                if not existing:
+                    self._dismiss_keyboard()
                 if has_sheet and not existing:
                     self._allow_citation_sheet = True
                 try:
