@@ -12,6 +12,7 @@ from .capture_state import (
     CITATION_DETAIL_CUES,
     CITATION_DETAIL_ERROR,
     CITATION_DETAIL_LOADING,
+    DRAWER_TITLE,
     GUIDE_HINT,
     ITEM,
     MONOGRAPH_ROW_PATTERN,
@@ -42,6 +43,7 @@ from .capture_state import (
     _parse_zh_number,
     _physical_labels,
     _probe_has_user_bubble,
+    _product_header_arrows,
     _product_image_boxes,
     _product_images_ready,
     _reference_count,
@@ -1288,6 +1290,22 @@ class AnswerCapture:
         if checkpoint["phase"] == "open":
             if self._drawer_state(current) is None:
                 current = self._restore_products_entry(current, body, checkpoint)
+            if self._drawer_state(current) is None and self.engine.state.get("entry") == "xiaohe":
+                # Follow-up question widgets below 参考药品 can push the header/arrow above viewport top.
+                ph = current.physical_size[1]
+                clipped = [
+                    line for line in _physical_labels(current)
+                    if re.fullmatch(PRODUCT_TITLE, _label(line))
+                    and line["bounds"][1] <= self.viewport[1] + ph * .015
+                ]
+                unclipped = [
+                    line for line in _physical_labels(current)
+                    if re.fullmatch(PRODUCT_TITLE, _label(line))
+                    and self.viewport[1] + ph * .015 < line["bounds"][1] < self.viewport[3]
+                ]
+                if clipped and not unclipped and not self.engine.state.get("inflight"):
+                    self._swipe("up", .28, duration=.45)
+                    current = self._settled()
             self.engine.log("products_entry_found", terminal_sequence=True)
             target = {"kind": "ocr", "pattern": PRODUCT_ENTRY}
             title = {"kind": "ocr", "pattern": PRODUCT_TITLE}
@@ -1300,10 +1318,33 @@ class AnswerCapture:
                 heading = heading or bool(role_nodes(item, "products_header"))
                 return item.package == self.package and self._drawer_state(item, request=heading and (opening[0] or pending_layout)) is not None
 
+            def open_defaults(obs):
+                recipes = [{"actions": [{"type": "tap", "target": target}]}]
+                lw, lh = obs.logical_size
+                for line in _physical_labels(obs):
+                    if not re.fullmatch(PRODUCT_TITLE, _label(line)):
+                        continue
+                    arrows = _product_header_arrows(obs, line["bounds"])
+                    if len(arrows) == 1:
+                        ab = arrows[0]["bounds"]
+                        recipes.append({"actions": [{"type": "tap", "target": {
+                            "kind": "node",
+                            "attr": "class_name",
+                            "value": arrows[0]["class_name"],
+                            "region": [
+                                round(max(0.0, ab[0] / lw - .015), 3),
+                                round(max(0.0, ab[1] / lh - .015), 3),
+                                round(min(1.0, ab[2] / lw + .015), 3),
+                                round(min(1.0, ab[3] / lh + .015), 3),
+                            ],
+                        }}]})
+                        break
+                recipes.append({"actions": [{"type": "tap", "target": title}]})
+                return tuple(recipes)
+
             current = self.engine.perform("products.open", "打开回答尾部的完整参考药品列表，不点击药品购买或详情", self.package,
                                           opened_check,
-                                          defaults=({"actions": [{"type": "tap", "target": target}]},
-                                                    {"actions": [{"type": "tap", "target": title}]}),
+                                          defaults=open_defaults,
                                           hints=(PRODUCT_ENTRY, PRODUCT_TITLE), risk="toggle", before_action=lambda: opening.__setitem__(0, True))
             current = self._settled(current)
             opened = self._drawer_state(current)
@@ -1325,11 +1366,11 @@ class AnswerCapture:
                                           expanded,
                                           defaults=(
                                               {"actions": [{"type": "swipe", "direction": "down", "distance_fraction": .65,
-                                                            "target": {"kind": "ocr", "pattern": PRODUCT_TITLE, "region": [.25, .20, .75, .75]}}]},
+                                                            "target": {"kind": "ocr", "pattern": DRAWER_TITLE, "region": [.25, .20, .75, .75]}}]},
                                               {"actions": [{"type": "swipe", "direction": "down", "distance_fraction": .65,
-                                                            "target": {"kind": "ocr", "pattern": PRODUCT_TITLE}}]},
+                                                            "target": {"kind": "ocr", "pattern": DRAWER_TITLE}}]},
                                           ),
-                                          hints=(PRODUCT_TITLE,))
+                                          hints=(DRAWER_TITLE,))
             current = self._settled(current)
             state = self._drawer_state(current)
             if not expanded(current):

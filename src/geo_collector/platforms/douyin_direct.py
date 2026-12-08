@@ -728,31 +728,39 @@ def _up_arrow(observation, panel):
     left, top, right, bottom = map_bounds(logical, observation.logical_size, observation.physical_size)
     rgb = np.asarray(_image(observation.png), dtype=np.float32)
     gray = rgb[..., 0] * .2126 + rgb[..., 1] * .7152 + rgb[..., 2] * .0722
-    center_x = (left + right) / 2
+    base_x = (left + right) / 2
+    span_x = right - left
     best = None
-    for ratio in (.075, .09, .105, .12):
-        size = max(12, round(pw * ratio))
-        for center_y in range(round(top + (bottom - top) * .48), round(bottom - size / 2) + 1, max(2, round(size * .06))):
-            def sample(x, y, radius=.045):
-                cx, cy = center_x + x * size, center_y - y * size
-                r = max(1, round(size * radius))
-                area = gray[max(top, round(cy - r)):min(bottom, round(cy + r) + 1),
-                            max(left, round(cx - r)):min(right, round(cx + r) + 1)]
-                return float((area < 120).mean()) if area.size else 0
-            ring = [sample(np.cos(a * np.pi / 6) * .42, np.sin(a * np.pi / 6) * .42, .025) for a in range(12)]
-            shaft = sum(sample(0, y) for y in (-.2, -.08, .03)) / 3
-            head = sum(sample(x, y) for x, y in ((-.13, .08), (-.07, .14), (0, .2), (.07, .14), (.13, .08))) / 5
-            sides = 1 - (sample(-.28, -.02, .07) + sample(.28, -.02, .07)) / 2
-            clear_top = 1 - (sample(-.2, -.28, .06) + sample(.2, -.28, .06)) / 2
-            score = None
-            if shaft >= .18 and head >= .12 and sides >= .82 and clear_top >= .82 and max(ring) <= .12:
-                score = shaft * .42 + head * .42 + sides * .1 + clear_top * .06
-            if 1 - shaft >= .52 and 1 - head >= .38 and 1 - sides >= .58 and 1 - clear_top >= .58 and min(ring) >= .88:
-                score = (1 - shaft) * .42 + (1 - head) * .42 + (1 - sides) * .1 + (1 - clear_top) * .06
-            if score is not None and score >= .26 and (best is None or score > best[0]):
-                box = (max(left, round(center_x - size / 2)), max(top, round(center_y - size / 2)),
-                       min(right, round(center_x + size / 2)), min(bottom, round(center_y + size / 2)))
-                best = (score, box)
+    for x_shift in (0.0, -0.05, 0.05, -0.10):
+        center_x = base_x + span_x * x_shift
+        for ratio in (.055, .065, .075, .09, .105, .12):
+            size = max(12, round(pw * ratio))
+            if center_x - size / 2 < left or center_x + size / 2 > right:
+                continue
+            for center_y in range(round(top + (bottom - top) * .48), round(bottom - size / 2) + 1, max(2, round(size * .06))):
+                def sample(x, y, radius=.045):
+                    cx, cy = center_x + x * size, center_y - y * size
+                    r = max(1, round(size * radius))
+                    area = gray[max(top, round(cy - r)):min(bottom, round(cy + r) + 1),
+                                max(left, round(cx - r)):min(right, round(cx + r) + 1)]
+                    return float((area < 120).mean()) if area.size else 0
+                ring = [sample(np.cos(a * np.pi / 6) * .42, np.sin(a * np.pi / 6) * .42, .025) for a in range(12)]
+                shaft = sum(sample(0, y) for y in (-.2, -.08, .03)) / 3
+                head = sum(sample(x, y) for x, y in ((-.13, .08), (-.07, .14), (0, .2), (.07, .14), (.13, .08))) / 5
+                sides = 1 - (sample(-.28, -.02, .07) + sample(.28, -.02, .07)) / 2
+                clear_top = 1 - (sample(-.2, -.28, .06) + sample(.2, -.28, .06)) / 2
+                shaft_sides = 1 - (sample(-.14, -.02, .04) + sample(.14, -.02, .04)) / 2
+                score = None
+                if shaft >= .18 and head >= .12 and sides >= .82 and clear_top >= .82 and shaft_sides >= .65 and max(ring) <= .12:
+                    score = shaft * .42 + head * .42 + sides * .1 + clear_top * .06
+                if 1 - shaft >= .52 and 1 - head >= .38 and 1 - sides >= .58 and 1 - clear_top >= .58 and min(ring) >= .88:
+                    score = (1 - shaft) * .42 + (1 - head) * .42 + (1 - sides) * .1 + (1 - clear_top) * .06
+                if score is not None and score >= .26 and (best is None or score > best[0]):
+                    box = (max(left, round(center_x - size / 2)), max(top, round(center_y - size / 2)),
+                           min(right, round(center_x + size / 2)), min(bottom, round(center_y + size / 2)))
+                    best = (score, box)
+        if best is not None and best[0] >= .78:
+            break
     return map_bounds(best[1], observation.physical_size, observation.logical_size) if best else None
 
 

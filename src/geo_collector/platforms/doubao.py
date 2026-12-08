@@ -184,6 +184,14 @@ def _welcome_kind(observation) -> str | None:
                     and re.match(r"^嗨[，,]\s*我是豆包[，,]", text)
                     and re.search(r"今天有什么可以帮你的吗[？?]$", text)):
                 return "onboarding_greeting"
+    title = _by_id(observation, "title")
+    if title is not None and str(title.get("text") or "").strip() == "新对话":
+        inside_text = any(
+            _contains(msg_list["bounds"], n["bounds"]) and str(n.get("text") or n.get("description") or "").strip()
+            for n in nodes(observation)
+        )
+        if not inside_text:
+            return "blank_new_chat"
     return None
 
 

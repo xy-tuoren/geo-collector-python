@@ -175,8 +175,13 @@ def _build_worker_command(
         if questions_file is not None:
             cmd.extend(["--questions-file", str(questions_file)])
             cmd.extend(["--question-index", ",".join(str(i) for i in shard["question_indices"])])
+            if getattr(args, "category", None):
+                cmd.extend(["--category", str(args.category)])
         else:
             cmd.extend(["--question", shard["questions"][0]["text"]])
+            cat = shard["questions"][0].get("category") or getattr(args, "category", None)
+            if cat:
+                cmd.extend(["--category", str(cat)])
         cmd.append("--entry")
         cmd.extend(shard["entries"])
         if getattr(args, "qianwen_mode", None) and "qianwen" in shard["entries"]:
@@ -341,6 +346,16 @@ def _aggregate_status(device_rows: list[dict]) -> tuple[str, bool]:
     return "incomplete", False
 
 
+def _maybe_extract_fleet(fleet_dir: Path, device_rows: list[dict]) -> None:
+    if not any(int(r.get("captured", 0)) > 0 for r in device_rows):
+        return
+    try:
+        from .extract import extract_run
+        extract_run(fleet_dir)
+    except Exception:
+        pass
+
+
 def run_fleet(args, *, spawn=None) -> dict:
     """Shard questions across multiple ADB devices and execute parallel `run` workers."""
     from .cli import questions as parse_questions
@@ -423,6 +438,7 @@ def run_fleet(args, *, spawn=None) -> dict:
     status, complete = _aggregate_status(device_rows)
     state.update(status=status, complete=complete, updated_at=time.time(), devices=device_rows)
     write_json(fleet_dir / FLEET_FILE, state)
+    _maybe_extract_fleet(fleet_dir, device_rows)
     return {
         "status": status,
         "complete": complete,
@@ -538,6 +554,7 @@ def resume_fleet(args, fleet_directory: Path, *, spawn=None) -> dict:
     status, complete = _aggregate_status(merged_rows)
     state.update(status=status, complete=complete, updated_at=time.time(), devices=merged_rows)
     write_json(fleet_dir / FLEET_FILE, state)
+    _maybe_extract_fleet(fleet_dir, merged_rows)
     return {
         "status": status,
         "complete": complete,
@@ -631,6 +648,7 @@ def retry_failed_fleet(args, fleet_directory: Path, *, spawn=None) -> dict:
     status, complete = _aggregate_status(merged_rows)
     state.update(status=status, complete=complete, updated_at=time.time(), devices=merged_rows)
     write_json(fleet_dir / FLEET_FILE, state)
+    _maybe_extract_fleet(fleet_dir, merged_rows)
     return {
         "status": status,
         "complete": complete,

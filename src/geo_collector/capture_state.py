@@ -29,6 +29,7 @@ CITATION_DETAIL_LOADING = re.compile(r"加载中|正在加载")
 CITATION_DETAIL_ERROR = re.compile(r"加载失败|网络异常|网络错误|重新加载|页面无法访问|内容加载失败")
 CITATION_DETAIL_CUES = re.compile(r"医学文献|临床文献|临床指南|专家共识|医学资料|发布期刊|发布时间|内容摘要|查看资料原文|文献详情|期刊|摘要|上传")
 PRODUCT_TITLE = r"^(?:参考|推荐)药品(?:\s*[（(]?[0-9]+(?:种|个|款)[)）]?)?$"
+DRAWER_TITLE = r"^(?:参考|推荐|全部)药品(?:\s*[（(]?[0-9]+(?:种|个|款)[)）]?)?$"
 PRODUCT_ENTRY = r"^(?:查看(?:全部|所有)(?:参考|推荐)?药品|全部药品|更多药品)\s*(?:[>›〉》»→⟩]\s*)?$"
 GUIDE_HINT = r"^在这里查看[「『“\"]?历史对话[」』”\"]?$"
 _BASE_COMPOSER_PLACEHOLDERS = ("输入问题", "输入消息", "发送消息", "发消息", "按住说话")
@@ -701,6 +702,32 @@ def citation_state(observation, viewport, expected=None):
     return {"present": True, "expanded": bool(expanded), "header": header}
 
 
+def _product_header_arrows(observation, heading_box):
+    """Find right-side expand arrows aligned with a 参考药品/推荐药品 heading (ImageView or Compose View)."""
+    lw, lh = observation.logical_size
+    ph = observation.physical_size[1]
+    hy = (heading_box[1] + heading_box[3]) / 2
+    hh = max(heading_box[3] - heading_box[1], 1)
+    arrows = []
+    for node in observation.nodes:
+        if node.get("package") not in ("", observation.package):
+            continue
+        cls = node.get("class_name", "")
+        nb = node["bounds"]
+        if nb[0] <= lw * .70:
+            continue
+        is_img = cls.endswith("ImageView")
+        is_compose_arrow = (
+            cls.endswith(".View") and bool(node.get("clickable")) and not _label(node)
+            and nb[2] - nb[0] <= lw * .18 and nb[3] - nb[1] <= lh * .10
+        )
+        if not (is_img or is_compose_arrow):
+            continue
+        if abs((nb[1] + nb[3]) / 2 * ph / lh - hy) < hh * 1.5:
+            arrows.append(node)
+    return arrows
+
+
 def product_state(observation, viewport, pending=False, image_evidence=False, text_only_evidence=False):
     entries = [(line["text"], line["bounds"]) for line in _ocr(observation)]
     entries += [(_label(node), map_bounds(node["bounds"], observation.logical_size, observation.physical_size))
@@ -717,13 +744,13 @@ def product_state(observation, viewport, pending=False, image_evidence=False, te
     if pending and not headings:
         headings = [("参考药品", (viewport[0], viewport[1], viewport[2], viewport[1]))]
     for text, box in headings:
-        purchases = [candidate for other, candidate in visible if "去购买" in other and box[3] <= candidate[1] < box[3] + observation.physical_size[1] * .40]
-        arrows = [node for node in observation.nodes if node.get("class_name", "").endswith("ImageView")
-                  and node["bounds"][0] > observation.logical_size[0] * .70
-                  and abs((node["bounds"][1] + node["bounds"][3]) / 2 * observation.physical_size[1] / observation.logical_size[1] - (box[1] + box[3]) / 2) < (box[3] - box[1]) * 1.5]
+        purchases = [candidate for other, candidate in visible
+                     if ("去购买" in other or other.strip() == "购买")
+                     and box[3] <= candidate[1] < box[3] + observation.physical_size[1] * .40]
+        arrows = _product_header_arrows(observation, box)
         if arrows:
             return {"present": True, "mode": "drawer", "complete": False, "reason": "product_list_arrow"}
-        image_boxes = _product_image_boxes(observation, (viewport[0], box[1], viewport[2], viewport[3]))
+        image_boxes = _product_image_boxes(observation, (viewport[0], box[3], viewport[2], viewport[3]))
         images_ready = all(np.asarray(_image(observation.png).crop(candidate), dtype=np.float32).std(axis=(0, 1)).max() >= 12 for candidate in image_boxes)
         aligned = {normalized(other) for other, candidate in visible if box[3] < candidate[1] < box[3] + observation.physical_size[1] * .25
                    and abs(candidate[0] - box[0]) <= observation.physical_size[0] * .04
@@ -742,11 +769,11 @@ def product_state(observation, viewport, pending=False, image_evidence=False, te
             return {"present": True, "mode": "inline", "complete": False, "first_item_confirmed": False, "images_ready": images_ready,
                     "image_regions_checked": len(image_boxes), "text_only": text_only, "pending": True}
         last = max(candidate[3] for candidate in card_anchors)
-        if not purchases and image_boxes:
+        if image_boxes:
             last = max(last, max((candidate[3] for candidate in image_boxes
                                   if candidate[1] >= box[3] and candidate[3] <= viewport[3] and candidate[1] < last), default=last))
         item_seen = any(
-            other.strip() not in ("参考药品", "推荐药品", "去购买")
+            other.strip() not in ("参考药品", "推荐药品", "去购买", "购买")
             and not re.fullmatch(r"处方药|非处方药|OTC|医保[甲乙丙]类", other.strip(), re.I)
             and not re.match(r"^(?:参考价|[¥￥]|[0-9]+(?:\.[0-9]+)?\s*(?:mg|ml|g|片|粒|袋|支|盒)(?:\W|$))", other.strip(), re.I)
             and len(normalized(other)) >= 2 and box[3] < candidate[1] < last
@@ -774,7 +801,7 @@ def drawer_state(observation):
     lw, lh = observation.logical_size
     w, h = observation.physical_size
     labels = _physical_labels(observation)
-    headings = [line for line in labels if re.fullmatch(PRODUCT_TITLE, _label(line))]
+    headings = [line for line in labels if re.fullmatch(DRAWER_TITLE, _label(line))]
     headings += [{**row, "text": "参考药品"} for row in role_labels(observation, "products_header")]
     candidates = []
     for header in headings:
@@ -806,11 +833,16 @@ def drawer_state(observation):
     names = [line for line in labels if viewport[0] <= line["bounds"][0] < line["bounds"][2] <= viewport[2]
              and viewport[1] < line["bounds"][1] < viewport[1] + h * .16
              and len(normalized(_label(line))) >= 2
-             and not re.fullmatch(r"参考药品|推荐药品|处方药|非处方药|OTC|医保[甲乙丙]类|去购买|购买|关闭|返回|拖动柄", _label(line), re.I)
+             and not re.fullmatch(r"参考药品|推荐药品|全部药品|处方药|非处方药|OTC|医保[甲乙丙]类|去购买|购买|关闭|返回|拖动柄", _label(line), re.I)
              and not re.match(r"^(?:参考价|[¥￥]|[0-9]+(?:\.[0-9]+)?\s*(?:mg|ml|g|片|粒|袋|支|盒)(?:\W|$))", _label(line), re.I)]
     names.sort(key=lambda line: (line["bounds"][1], line["bounds"][0]))
+    fixed_modal_sheet = (
+        "miniapp" in (observation.activity or "").lower()
+        and normalized(_label(header)) == "全部药品"
+        and viewport[3] - viewport[1] >= h * .40
+    )
     return {"header": header, "viewport": viewport, "panel_top": panel_top,
-            "expanded": panel_top < h * .20 and viewport[3] - viewport[1] >= h * .60,
+            "expanded": (panel_top < h * .20 and viewport[3] - viewport[1] >= h * .60) or fixed_modal_sheet,
             "first_item": normalized(_label(names[0])) if names else None,
             "first_item_bounds": names[0]["bounds"] if names else None}
 
@@ -826,13 +858,32 @@ def _product_image_boxes(observation, viewport, *, canvas_cards=False):
         bw, bh = box[2] - box[0], box[3] - box[1]
         if not (0 <= box[0] < box[2] <= w and 0 <= box[1] < box[3] <= h and w * .075 <= bw <= w * (.5 if node.get("layout_hint") else .40) and .6 <= bw / max(bh, 1) <= 1.7):
             continue
-        image_class = node.get("class_name", "").endswith("ImageView")
-        if not image_class and not node.get("class_name", "").endswith(".View"):
+        cls = node.get("class_name", "")
+        image_class = cls.endswith("ImageView")
+        view_group_leaf = (
+            cls == "android.view.ViewGroup"
+            and .85 <= bw / max(bh, 1) <= 1.2
+            and not any(
+                child is not node and child.get("package") in ("", observation.package)
+                and box[0] <= child["bounds"][0] < child["bounds"][2] <= box[2]
+                and box[1] <= child["bounds"][1] < child["bounds"][3] <= box[3]
+                and tuple(child["bounds"]) != tuple(box)
+                for child in observation.nodes
+            )
+        )
+        if not image_class and not cls.endswith(".View") and not view_group_leaf:
             continue
         if any(_label(child) and box[0] <= child["bounds"][0] < child["bounds"][2] <= box[2]
                and box[1] <= child["bounds"][1] < child["bounds"][3] <= box[3] for child in observation.nodes):
             continue
         physical = map_bounds(box, observation.logical_size, observation.physical_size)
+        if view_group_leaf and any(
+            re.fullmatch(r"去?购买|药物指南|查看说明书", _label(line))
+            and physical[0] <= (line["bounds"][0] + line["bounds"][2]) / 2 <= physical[2]
+            and physical[1] <= (line["bounds"][1] + line["bounds"][3]) / 2 <= physical[3]
+            for line in _ocr(observation)
+        ):
+            continue
         if (viewport[0] <= physical[0] < physical[2] <= viewport[2]
                 and viewport[1] <= physical[1] < physical[3] <= viewport[3]):
             candidates.add(tuple(physical))

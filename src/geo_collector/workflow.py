@@ -459,4 +459,18 @@ def run_questions(device, store, run_dir, state, wait=0, teach=(), *, continue_o
     state["status"] = "complete" if all(task.get("status") == "complete" for task in tasks) else "incomplete"
     state["finished_at"] = time.time()
     engine.save()
+    if any(task.get("status") == "complete" for task in tasks):
+        try:
+            from .extract import extract_run
+            summary = extract_run(run_dir)
+            engine.log(
+                "structured_extracted",
+                tasks=summary["tasks"],
+                with_product_card=summary["with_product_card"],
+                total_product_cards=summary["total_product_cards"],
+                jsonl=summary["jsonl"],
+                csv=summary["csv"],
+            )
+        except Exception as exc:
+            engine.log("structured_extract_skipped", error=str(exc))
     return state

@@ -248,6 +248,8 @@ geo-collect recover /绝对路径/batch_日期时间 \
 交付图片/{入口}/{原始题号}/回答_参考药品_001.png
 交付图片/{入口}/{原始题号}/回答_参考药品_横向_001.png
 交付图片/{douyin|toutiao}/{原始题号}/搜索结果.png
+结构化数据/extracted.jsonl
+结构化数据/extracted.csv
 调试产物/{入口}/{原始题号}/answer.json
 调试产物/{入口}/{原始题号}/capture-*/
 调试产物/{douyin|toutiao}/{原始题号}/entry-source/

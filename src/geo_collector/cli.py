@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import argparse
 from contextlib import nullcontext
+import csv
 import hashlib
 import json
 import re
@@ -49,6 +50,7 @@ def parser():
                 command.add_argument("--columns", type=int, help="多机 --screen 平铺每行窗口数（默认最多 4 列）")
                 command.add_argument("--questions-file", type=Path)
                 command.add_argument("--question", help="单题，与questions-file二选一")
+                command.add_argument("--category", help="可选：题目类别（用于按 类别+端口+问题 生成唯一键；CSV/TSV 也可直接带「类别」列）")
                 command.add_argument("--question-index", default="", help="从1开始，逗号分隔，如1,5,12")
                 command.add_argument("--entry", nargs="+", choices=list(PLATFORMS), default=["xiaohe", "douyin"])
                 command.add_argument("--qianwen-mode", default="fast",
@@ -161,6 +163,13 @@ def parser():
     log_cmd.add_argument("--no-images", action="store_true", help="配合 --export 仅导出纯文本日志与 XML/JSON（不含 PNG 截图，体积更小）")
     stats = commands.add_parser("stats", help="按阶段统计实际耗时，区分稳定检测、整屏采集和恢复")
     stats.add_argument("run_directory", type=Path)
+    extract_cmd = commands.add_parser(
+        "extract",
+        help="离线从批次（或多机 fleet）已有 XML 与采集期 OCR 直出结构化正文、引用与药品卡（JSONL + CSV，零 API 成本）",
+    )
+    extract_cmd.add_argument("run_directory", type=Path, nargs="?", default=None, help="批次或 fleet 目录；省略时自动查找 captures/ 下最新批次")
+    extract_cmd.add_argument("-o", "--output", dest="extract_output", type=Path, help="结构化文件输出目录（默认写入 <批次目录>/结构化数据）")
+    extract_cmd.add_argument("--ocr-fallback", action="store_true", help="对历史缺少保存 OCR 的自绘帧启用本地 CPU RapidOCR 补扫（仍不调用外部 API）")
     commands.add_parser("goals", help="输出内置采集目标、不可降低的验收条件和Agent接管协议")
     commands.add_parser("entries", help="列出采集入口及实际进入方式；不连接手机")
     commands.add_parser("agent-guide", help="读取随包分发的 Agent 采集和异常接管说明；不连接手机")
@@ -207,15 +216,69 @@ def parser():
     return root
 
 
+_QUESTION_HEADERS = {"question", "query", "text", "问题", "题目", "原题", "提问"}
+_CATEGORY_HEADERS = {"category", "type", "class", "类别", "分类", "品类", "科室", "场景"}
+
+
+def _parse_question_file(path: Path, default_category: str = "") -> dict[int, dict[str, str]]:
+    suffix = path.suffix.lower()
+    raw = path.read_text(encoding="utf-8-sig")
+    if suffix in {".csv", ".tsv"}:
+        delimiter = "\t" if suffix == ".tsv" else ","
+        rows = [row for row in csv.reader(raw.splitlines(), delimiter=delimiter) if any(cell.strip() for cell in row)]
+        if not rows:
+            return {}
+        first = [cell.strip().casefold() for cell in rows[0]]
+        q_col = next((i for i, h in enumerate(first) if h in _QUESTION_HEADERS), None)
+        c_col = next((i for i, h in enumerate(first) if h in _CATEGORY_HEADERS), None)
+        has_header = q_col is not None or c_col is not None
+        data_rows = rows[1:] if has_header else rows
+        available: dict[int, dict[str, str]] = {}
+        for idx, row in enumerate(data_rows, 1):
+            if has_header:
+                if q_col is None:
+                    q_candidates = [i for i in range(len(row)) if i != c_col]
+                    q_text = row[q_candidates[0]].strip() if q_candidates else ""
+                else:
+                    q_text = row[q_col].strip() if q_col < len(row) else ""
+                cat = row[c_col].strip() if (c_col is not None and c_col < len(row)) else default_category
+            elif len(row) >= 2 and row[1].strip():
+                cat, q_text = row[0].strip(), row[1].strip()
+            else:
+                cat, q_text = default_category, row[0].strip()
+            if q_text:
+                item = {"text": q_text}
+                if cat:
+                    item["category"] = cat
+                available[idx] = item
+        return available
+    available = {}
+    for i, text in enumerate(raw.splitlines(), 1):
+        stripped = text.strip()
+        if stripped:
+            item = {"text": stripped}
+            if default_category:
+                item["category"] = default_category
+            available[i] = item
+    return available
+
+
 def questions(args):
     if bool(args.questions_file) == bool(args.question):
         raise ValueError("--questions-file 与 --question 必须二选一")
-    lines = args.questions_file.read_text(encoding="utf-8-sig").splitlines() if args.questions_file else [args.question]
-    available = {i: text.strip() for i, text in enumerate(lines, 1) if text.strip()}
+    default_category = (getattr(args, "category", None) or "").strip()
+    if args.questions_file:
+        available = _parse_question_file(args.questions_file, default_category=default_category)
+    else:
+        text = args.question.strip()
+        item = {"text": text}
+        if default_category:
+            item["category"] = default_category
+        available = {1: item} if text else {}
     selected = list(available) if not args.question_index else list(dict.fromkeys(int(i) for i in args.question_index.split(",")))
     if not selected or any(i not in available for i in selected):
         raise ValueError("题号不存在或题目文件为空")
-    return [{"index": i, "text": available[i]} for i in selected]
+    return [{"index": i, **available[i]} for i in selected]
 
 
 def new_run(args):
@@ -733,6 +796,11 @@ def execute(args):
         if is_fleet_directory(args.run_directory):
             return verify_fleet(args.run_directory)
         return verify_run(args.run_directory)
+    if args.command == "extract":
+        from .extract import extract_run
+        from .log_summary import resolve_log_target
+        target = resolve_log_target(args.run_directory)
+        return extract_run(target, output_dir=args.extract_output, ocr_fallback=bool(args.ocr_fallback))
     if args.command == "screen":
         from .screen import run_screen_command
         return run_screen_command(
