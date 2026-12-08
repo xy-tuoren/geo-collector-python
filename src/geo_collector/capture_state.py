@@ -1,0 +1,1015 @@
+"""Stateless capture scene detectors, viewport resolvers, and platform hook dispatch."""
+from __future__ import annotations
+
+from difflib import SequenceMatcher
+import re
+import unicodedata
+
+import numpy as np
+
+from .carousels import product_carousels
+from .device import map_bounds, validate_geometry
+from .goals import role_labels, role_nodes
+from .images import CaptureError, _image, crop, match_overlap, stable
+from .rules import normalized
+
+
+NUMBER = r"[0-9零〇一二三四五六七八九十百两]+"
+ITEM = NUMBER + r"(?:篇|份|条|部|本|项)(?:药品说明书?|说明书|医学文献|临床文献|文献|医学资料|临床指南|指南|专家共识)"
+TITLE = r"^参考" + ITEM + r"(?:(?:以及|和|及|与|、|\+|&)" + ITEM + r")*$"
+TITLE_HINT = r"^参考[0-9零〇一二三四五六七八九十百两]+(?:篇|份|条|部|本|项).*(?:文献|资料|指南|共识|说明书?|说明)[\s\^∧︿⌃˄∨⌄vVへ~～]*$"
+SOURCE = re.compile(r"^(?:药监局|医学文献|药品说明书?|临床指南|指南|专家共识|期刊)$")
+NON_MONOGRAPH_HEADER_ITEM = re.compile(
+    r"(" + NUMBER + r")(?:篇|份|条|部|本|项)(?!药品说明书?|说明书)(?:医学文献|临床文献|文献|医学资料|临床指南|指南|专家共识)"
+)
+NUMBERED_CITATION_ROW = re.compile(r"^\s*(\d{1,2})\s*[.、．]\s*(.+)$")
+MONOGRAPH_ROW_PATTERN = re.compile(r"(?:_|__|\s)?药品说明书?(?:\s|$)|药监局$")
+MONOGRAPH_TAG_PATTERN = re.compile(r"^(?:药监局|药品说明书?)$")
+CITATION_DETAIL_LOADING = re.compile(r"加载中|正在加载")
+CITATION_DETAIL_ERROR = re.compile(r"加载失败|网络异常|网络错误|重新加载|页面无法访问|内容加载失败")
+CITATION_DETAIL_CUES = re.compile(r"医学文献|临床文献|临床指南|专家共识|医学资料|发布期刊|发布时间|内容摘要|查看资料原文|文献详情|期刊|摘要|上传")
+PRODUCT_TITLE = r"^(?:参考|推荐)药品(?:\s*[（(]?[0-9]+(?:种|个|款)[)）]?)?$"
+PRODUCT_ENTRY = r"^(?:查看(?:全部|所有)(?:参考|推荐)?药品|全部药品|更多药品)\s*(?:[>›〉》»→⟩]\s*)?$"
+GUIDE_HINT = r"^在这里查看[「『“\"]?历史对话[」』”\"]?$"
+_BASE_COMPOSER_PLACEHOLDERS = ("输入问题", "输入消息", "发送消息", "发消息", "按住说话")
+
+
+def _platform_for(package: str):
+    from .platforms import platform_for_package
+    return platform_for_package(package)
+
+
+def _platform_hook(platform, name: str):
+    from .platforms import platform_hook
+    return platform_hook(platform, name)
+
+
+def _default_question_bubble_mask(r, g, b):
+    return (
+        (r <= 100) & (g >= 150) & (g <= 240) & (b >= 85) & (b <= 235)
+        & (g - r >= 70) & (b - r >= 45) & (np.abs(g - b) <= 105)
+    )
+
+
+def _bubble_mask_for(package: str, r, g, b):
+    platform = _platform_for(package)
+    mask_fn = _platform_hook(platform, "question_bubble_mask")
+    return mask_fn(r, g, b) if mask_fn is not None else _default_question_bubble_mask(r, g, b)
+
+
+def guide_visible(observation):
+    platform = _platform_for(observation.package)
+    if platform is not None and not getattr(platform, "SUPPORTS_GUIDE_OVERLAY", True):
+        return False
+    return any(normalized(_label(item)) == "在这里查看历史对话" for item in [*observation.nodes, *_ocr(observation)])
+
+
+def _composer_bounds(observation):
+    w, h = observation.logical_size
+    platform = _platform_for(observation.package)
+    extra = getattr(platform, "COMPOSER_PLACEHOLDER_PATTERNS", ()) if platform is not None else ()
+    placeholder_re = re.compile(r"^(?:" + "|".join((*_BASE_COMPOSER_PLACEHOLDERS, *extra)) + r")")
+    nodes = [n for n in observation.nodes if n.get("package") in ("", observation.package)]
+    editors = [n["bounds"] for n in nodes
+               if (n.get("class_name", "").endswith("EditText") or placeholder_re.match(_label(n)))
+               and 0 <= n["bounds"][0] < n["bounds"][2] <= w and h * .6 <= n["bounds"][1] < n["bounds"][3] <= h
+               and n["bounds"][2] - n["bounds"][0] >= w * .4]
+    containers = [n["bounds"] for n in nodes
+                  if h * .6 <= n["bounds"][1] < n["bounds"][3] <= h
+                  and n["bounds"][2] - n["bounds"][0] >= w * .4
+                  and n["bounds"][3] - n["bounds"][1] <= h * .2]
+    for line in _ocr(observation):
+        if not placeholder_re.match(_label(line)):
+            continue
+        box = map_bounds(line["bounds"], observation.physical_size, observation.logical_size)
+        center = ((box[0] + box[2]) / 2, (box[1] + box[3]) / 2)
+        editors.extend(parent for parent in containers
+                       if parent[0] <= center[0] <= parent[2] and parent[1] <= center[1] <= parent[3])
+    return list(dict.fromkeys(map(tuple, editors)))
+
+
+def answer_page_ready(observation):
+    """A sidebar's scroll container is not the answer's visible composer."""
+    return bool(_composer_bounds(observation))
+
+
+def _label(item):
+    return str(item.get("text") or item.get("description") or "").strip()
+
+
+def _exact_question(text):
+    return re.sub(r"\s+", "", unicodedata.normalize("NFKC", str(text)))
+
+
+def _ocr(observation):
+    return [line for line in observation.texts if line.get("confidence", 0) >= .78]
+
+
+def _bubble_ocr(observation, box):
+    """Lines inside a verified coloured bubble; include wrapped tails lowered by dashed entity underlines."""
+    lines = [
+        line for line in observation.texts
+        if line.get("confidence", 0) >= .65
+        and box[0] <= line["bounds"][0] < line["bounds"][2] <= box[2]
+        and box[1] <= line["bounds"][1] < line["bounds"][3] <= box[3]
+    ]
+    if not any(line.get("confidence", 0) >= .78 for line in lines):
+        return []
+    lines.sort(key=lambda line: (line["bounds"][1], line["bounds"][0]))
+    return lines
+
+
+def answer_viewport(observation):
+    """Physical viewport from actual input/scroll bounds and fixed headers."""
+    if guide_visible(observation):
+        raise CaptureError("历史对话引导浮层遮挡底层层级，需先关闭引导再识别回答视口")
+    lw, lh = observation.logical_size
+    validate_geometry(observation.logical_size, observation.physical_size)
+    platform = _platform_for(observation.package)
+    custom_viewport = _platform_hook(platform, "answer_viewport")
+    if custom_viewport is not None:
+        return custom_viewport(observation, _composer_bounds(observation))
+    nodes = [node for node in observation.nodes if node.get("package") in ("", observation.package)]
+    scrolls = [node["bounds"] for node in nodes if node.get("scrollable")
+               and node["bounds"][2] - node["bounds"][0] >= lw * .65
+               and node["bounds"][3] - node["bounds"][1] >= lh * .35]
+    scroll = max(scrolls, key=lambda box: (box[2] - box[0]) * (box[3] - box[1]), default=None)
+    inputs = _composer_bounds(observation)
+    if not scroll and not inputs:
+        raise CaptureError("无法从滚动区域或输入栏确定回答视口，拒绝猜测底部裁剪")
+    top = lh * .08
+    if scroll and scroll[1] < lh * .2:
+        top = max(top, scroll[1])
+    for node in nodes:
+        if node["bounds"][3] < lh * .20 and re.fullmatch(r"小荷AI医生|关闭|close", _label(node), re.I):
+            top = max(top, node["bounds"][3] + lh * .006)
+    for line in _ocr(observation):
+        if line["bounds"][3] < observation.physical_size[1] * .25 and "AI回答仅供参考" in _label(line):
+            top = max(top, line["bounds"][3] * lh / observation.physical_size[1] + lh * .006)
+    if (observation.package == "com.ss.android.article.news" and scroll
+            and any(node.get("resource_id", "").endswith(":id/title") and _label(node) == "小荷AI医生"
+                    and node["bounds"][3] < lh * .12 for node in nodes)
+            and any(node.get("class_name", "").endswith("EditText") and node["bounds"][1] > lh * .70 for node in nodes)):
+        has_branded_title = any(
+            (node.get("resource_id") == observation.package + ":id/title" or "BrowserActivity" in observation.activity)
+            and _label(node) == "小荷AI医生" and node["bounds"][3] <= lh * .12
+            for node in nodes
+        )
+        webs = [node["bounds"] for node in nodes if node.get("class_name") == "android.webkit.WebView"
+                and (_label(node) == "小荷AI医生" or (_label(node) == "" and has_branded_title))
+                and node["bounds"][2] - node["bounds"][0] >= lw * .90
+                and node["bounds"][3] - node["bounds"][1] >= lh * .50]
+        # The legacy Toutiao notice belongs directly below its WebView header;
+        # matching prose farther inside the answer is not a crop boundary.
+        for label in _physical_labels(observation) if webs else ():
+            box = map_bounds(label["bounds"], observation.physical_size, observation.logical_size)
+            if (re.match(r"^AI生成非医疗诊断", _label(label)) and box[3] < lh * .20
+                    and box[3] - box[1] <= lh * .05
+                    and any(web[0] <= box[0] < box[2] <= web[2] and 0 <= box[1] - web[1] <= lh * .04 for web in webs)):
+                top = max(top, box[3] + lh * .006)
+    bottom = min([lh * .96, *([scroll[3]] if scroll else []), *(box[1] - lh * .012 for box in inputs)])
+    # Mini-app shortcut strips sit above the composer but outside the answer.
+    # Require several known controls in one real, compact full-width container;
+    # a mention of a control in answer prose cannot become a crop boundary.
+    controls = [map_bounds(line["bounds"], observation.physical_size, observation.logical_size)
+                for line in _ocr(observation)
+                if re.fullmatch(r"报告解读|立即下载|拍报告|拍患处|拍药盒|就医", _label(line))]
+    controls += [node["bounds"] for node in nodes if re.fullmatch(r"报告解读|立即下载|拍报告|拍患处|拍药盒|就医", _label(node))]
+    if inputs:
+        input_top = min(box[1] for box in inputs)
+        strips = []
+        for node in nodes:
+            box = node["bounds"]
+            if (box[2] - box[0] < lw * .85 or not lh * .65 <= box[1] < box[3] <= input_top
+                    or box[3] - box[1] > lh * .12 or input_top - box[3] > lh * .065):
+                continue
+            contained = {tuple(control) for control in controls
+                         if box[0] <= control[0] < control[2] <= box[2]
+                         and box[1] <= control[1] < control[3] <= box[3]}
+            if len(contained) >= 2:
+                strips.append(box)
+        if strips:
+            bottom = min(bottom, min(box[1] for box in strips))
+    content_boxes = [node["bounds"] for node in nodes
+                     if node["bounds"][2] - node["bounds"][0] >= lw * .90
+                     and lh * .07 <= node["bounds"][1] < lh * .20
+                     and node["bounds"][3] - node["bounds"][1] >= lh * .35
+                     and abs(node["bounds"][3] - bottom) <= lh * .008]
+    if content_boxes:
+        top = max(top, min(box[1] for box in content_boxes))
+    patient_labels = [node["bounds"] for node in nodes if re.fullmatch(r"(?:不选|选择|切换)咨询人", _label(node))]
+    patient_labels += [map_bounds(line["bounds"], observation.physical_size, observation.logical_size)
+                       for line in _ocr(observation) if re.fullmatch(r"(?:不选|选择|切换)咨询人", _label(line))]
+    for node in nodes:
+        row = node["bounds"]
+        if (row[2] - row[0] < lw * .90 or not lh * .04 <= row[1] < row[3] <= lh * .22
+                or row[3] - row[1] > lh * .10):
+            continue
+        if any(row[0] <= label[0] < label[2] <= row[2] and row[1] <= label[1] < label[3] <= row[3] for label in patient_labels):
+            # Short answers expose the same body container with scrollable=false.
+            # Its adjacency to the fixed patient row is the boundary evidence.
+            adjacent = [box for box in content_boxes if 0 <= box[1] - row[3] <= lh * .02]
+            if adjacent:
+                top = max(top, max(box[1] for box in adjacent))
+    left, right = (max(0, scroll[0]), min(lw, scroll[2])) if scroll else (0, lw)
+    if not 0 <= top < bottom <= lh or bottom - top < lh * .35:
+        raise CaptureError("回答视口异常，已在滚动前停止")
+    return map_bounds((left, top, right, bottom), observation.logical_size, observation.physical_size)
+
+
+def session_boundary(observation, viewport):
+    """Read the empty-session marker; it may turn into a time after sending."""
+    if observation.package != "com.ss.android.ugc.aweme" or "miniapp" not in observation.activity.lower():
+        return None
+    width = observation.physical_size[0]
+    markers = [line["bounds"] for line in _physical_labels(observation)
+               if _exact_question(_label(line)) == "已开始新会话"
+               and viewport[1] <= line["bounds"][1] < line["bounds"][3] <= viewport[3]
+               and line["bounds"][2] - line["bounds"][0] < width * .5
+               and abs((line["bounds"][0] + line["bounds"][2]) / 2 - width / 2) < width * .15]
+    return max(markers, key=lambda box: box[3], default=None)
+
+
+def question_bubble(observation, question, viewport):
+    """Exact OCR inside a complete right-side coloured bubble, including wraps."""
+    expected = _exact_question(question)
+    if not expected:
+        raise CaptureError("问题不能为空")
+    boundary = session_boundary(observation, viewport)
+    content_top = boundary[3] if boundary else viewport[1]
+    platform = _platform_for(observation.package)
+    latest_first = (
+        bool(getattr(platform, "LATEST_BUBBLE_FIRST", False))
+        or (observation.package == "com.ss.android.ugc.aweme" and "miniapp" in observation.activity.lower())
+    )
+    learned = sorted(role_nodes(observation, "question"), key=lambda node: node["bounds"][1], reverse=latest_first)
+    for node in learned:
+        box = map_bounds(node["bounds"], observation.logical_size, observation.physical_size)
+        if not viewport[0] <= box[0] < box[2] <= viewport[2] or not content_top < box[1] < box[3] < viewport[3]:
+            continue
+        if box[3] - box[1] > (viewport[3] - viewport[1]) * .55:
+            continue
+        # Even a learned role cannot turn a composer or an entire answer into a question.
+        if any(n.get("class_name", "").endswith("EditText") and n["bounds"][0] < node["bounds"][2]
+               and n["bounds"][2] > node["bounds"][0] and n["bounds"][1] < node["bounds"][3]
+               and n["bounds"][3] > node["bounds"][1] for n in observation.nodes):
+            continue
+        lines = _bubble_ocr(observation, box)
+        text = "".join(_label(line) for line in lines)
+        if _exact_question(text) == expected:
+            return {"bounds": tuple(map(int, box)), "text_bounds": tuple(map(int, box)), "method": "learned_question_role_and_exact_ocr"}
+    rgb = np.asarray(_image(observation.png), dtype=np.int16)
+    r, g, b = rgb[:, :, 0], rgb[:, :, 1], rgb[:, :, 2]
+    mask = _bubble_mask_for(observation.package, r, g, b)
+    node_matcher = _platform_hook(platform, "question_bubble_from_nodes")
+    if node_matcher is not None:
+        matched = node_matcher(observation, expected, viewport, content_top, mask, _bubble_ocr)
+        if matched is not None:
+            return matched
+    left, top, right, bottom = map(int, viewport)
+    area = mask[top:bottom, left:right]
+    width, height = right - left, bottom - top
+    rows = (area.sum(axis=1) >= width * .12) & area[:, int(width * .88):].any(axis=1)
+    edges = np.diff(np.r_[False, rows, False].astype(np.int8))
+    candidates = list(zip(np.flatnonzero(edges == 1), np.flatnonzero(edges == -1)))
+    for start, end in reversed(candidates) if latest_first else candidates:
+        if start <= 1 or end >= height - 1 or end - start < observation.physical_size[1] * .014:
+            continue
+        yy, xx = np.nonzero(area[start:end])
+        box = (int(xx.min()) + left, int(start + top), int(xx.max()) + left + 1, int(end + top))
+        if box[1] <= content_top:
+            continue
+        if area[start:end, xx.min():xx.max() + 1].mean() < .58:
+            continue
+        lines = _bubble_ocr(observation, box)
+        if _exact_question("".join(_label(line) for line in lines)) == expected:
+            return {"bounds": box, "text_bounds": (min(line["bounds"][0] for line in lines), min(line["bounds"][1] for line in lines), max(line["bounds"][2] for line in lines), max(line["bounds"][3] for line in lines)), "method": "exact_ocr_and_coloured_bubble"}
+    return None
+
+
+def _probe_has_user_bubble(probe, package, viewport):
+    """Fast pixel-only early-stop check for a right-aligned user bubble (including clipped edges)."""
+    arr = probe if isinstance(probe, np.ndarray) else np.asarray(_image(probe), dtype=np.uint8)
+    if arr.ndim != 3 or arr.shape[2] < 3:
+        return False
+    ph, pw = arr.shape[:2]
+    left = max(0, min(pw, int(viewport[0])))
+    top = max(0, min(ph, int(viewport[1])))
+    right = max(0, min(pw, int(viewport[2])))
+    bottom = max(0, min(ph, int(viewport[3])))
+    width, height = right - left, bottom - top
+    if width < 20 or height < 20:
+        return False
+    patch = arr[top:bottom, left:right].astype(np.int16, copy=False)
+    r, g, b = patch[:, :, 0], patch[:, :, 1], patch[:, :, 2]
+    area = _bubble_mask_for(package, r, g, b)
+    rows = (area.sum(axis=1) >= width * .12) & area[:, int(width * .88):].any(axis=1)
+    if not rows.any():
+        return False
+    edges = np.diff(np.r_[False, rows, False].astype(np.int8))
+    min_band = max(6, int(ph * .006))
+    for start, end in zip(np.flatnonzero(edges == 1), np.flatnonzero(edges == -1)):
+        if end - start < min_band:
+            continue
+        _, xx = np.nonzero(area[start:end])
+        if len(xx) and area[start:end, xx.min():xx.max() + 1].mean() >= .50:
+            return True
+    return False
+
+
+def latest_user_bubble(observation, viewport):
+    """Return the nearest visible user bubble, including a clipped/unread one.
+
+    Unlike question_bubble this never skips a different question to find the
+    requested text in older history.  Direct MiniApp recovery uses it while
+    walking backwards from the independently verified latest answer end.
+    """
+    rgb = np.asarray(_image(observation.png), dtype=np.int16)
+    r, g, b = rgb[:, :, 0], rgb[:, :, 1], rgb[:, :, 2]
+    mask = _bubble_mask_for(observation.package, r, g, b)
+    left, top, right, bottom = map(int, viewport)
+    area = mask[top:bottom, left:right]
+    width, height = right - left, bottom - top
+    rows = (area.sum(axis=1) >= width * .12) & area[:, int(width * .88):].any(axis=1)
+    edges = np.diff(np.r_[False, rows, False].astype(np.int8))
+    for start, end in reversed(list(zip(np.flatnonzero(edges == 1), np.flatnonzero(edges == -1)))):
+        yy, xx = np.nonzero(area[start:end])
+        if not len(xx) or area[start:end, xx.min():xx.max() + 1].mean() < .58:
+            continue
+        # Keep edge fragments: otherwise an unread latest question could be
+        # skipped and an older identical question accepted in its place.
+        clipped = start <= 1 or end >= height - 1
+        if not clipped and end - start < observation.physical_size[1] * .014:
+            continue
+        box = (int(xx.min()) + left, int(start + top), int(xx.max()) + left + 1, int(end + top))
+        lines = _bubble_ocr(observation, box)
+        text_box = (min(line["bounds"][0] for line in lines), min(line["bounds"][1] for line in lines),
+                    max(line["bounds"][2] for line in lines), max(line["bounds"][3] for line in lines)) if lines else box
+        return {"bounds": box, "text_bounds": text_box, "text": "".join(_label(line) for line in lines),
+                "complete": not clipped, "clipped_top": bool(start <= 1), "clipped_bottom": bool(end >= height - 1),
+                "method": "latest_user_bubble_after_verified_tail"}
+    return None
+
+
+def direct_question_bubble(observation, question, viewport):
+    candidate = latest_user_bubble(observation, viewport)
+    boundary = session_boundary(observation, viewport)
+    if boundary and (not candidate or candidate["bounds"][1] <= boundary[3]):
+        raise CaptureError("最新新会话分界之后没有本题气泡，不能继续进入旧会话")
+    if not candidate or not candidate["complete"]:
+        return None
+    if _exact_question(candidate["text"]) != _exact_question(question):
+        raise CaptureError("从最新回答末尾遇到的第一条用户问题不匹配或无法完整识别，不能跳过它查找旧同题")
+    return candidate
+
+
+def direct_scroll_seam(before, after, viewport, direction):
+    """Verify read-scroll continuity on both sides of the floating center CTA.
+
+    No image is altered for delivery. Independent left/right original pixels
+    must agree on displacement and retain an overlap; the full screenshot is
+    still used to detect the nearest question on every observation.
+    """
+    if stable(before.png, after.png, bounds=viewport):
+        return {"verified": True, "unchanged": True, "shift": 0, "direction": direction}
+    left, top, right, bottom = viewport
+    width, height = right - left, bottom - top
+    regions = [(left, top, left + round(width * .40), bottom),
+               (left + round(width * .62), top, right, bottom)]
+    pairs = (after, before) if direction == "up" else (before, after)
+    seams = [match_overlap(crop(pairs[0].png, region), crop(pairs[1].png, region)) for region in regions]
+    if (abs(seams[0]["shift"] - seams[1]["shift"]) > 2
+            or min(seam["overlap"] for seam in seams) < height * .30
+            or not 0 < max(seam["shift"] for seam in seams) <= height * .70):
+        raise CaptureError("最新问题回溯的两侧位移或重叠不一致，不能继续查找旧同题")
+    return {"verified": True, "unchanged": False, "direction": direction,
+            "shift": max(seam["shift"] for seam in seams), "regions": [list(region) for region in regions], "seams": seams}
+
+
+def _direct_scroll_button(observation, base):
+    """Recognize the MiniApp's unlabelled, non-clickable white down button."""
+    if observation.package != "com.ss.android.ugc.aweme" or "miniapp" not in observation.activity.lower():
+        return None
+    from .platforms.douyin_direct import chat_state
+    if not chat_state(observation):
+        return None
+    lw, lh = observation.logical_size
+    groups = {}
+    for node in observation.nodes:
+        if node.get("package") == observation.package and not _label(node) and not node.get("resource_id"):
+            groups.setdefault(tuple(node["bounds"]), set()).add(node.get("class_name"))
+    candidates = []
+    for box, classes in groups.items():
+        if not {"android.widget.ScrollView", "android.widget.HorizontalScrollView", "android.widget.LinearLayout"}.issubset(classes):
+            continue
+        width, height = box[2] - box[0], box[3] - box[1]
+        if not (lw * .075 <= width <= lw * .16 and .9 <= width / max(height, 1) <= 1.1
+                and lw * .45 <= (box[0] + box[2]) / 2 <= lw * .55 and lh * .65 <= box[1] < box[3] <= lh * .92):
+            continue
+        physical = map_bounds(box, observation.logical_size, observation.physical_size)
+        if not base[1] < physical[1] < physical[3] <= base[3] or base[3] - physical[3] > observation.physical_size[1] * .12:
+            continue
+        icons = [b for b, c in groups.items() if "android.widget.ImageView" in c
+                 and box[0] < b[0] < b[2] < box[2] and box[1] < b[1] < b[3] < box[3]
+                 and .30 <= (b[2] - b[0]) / width <= .60 and .30 <= (b[3] - b[1]) / height <= .60
+                 and abs(sum(b[::2]) - sum(box[::2])) <= width * .12
+                 and abs(sum(b[1::2]) - sum(box[1::2])) <= height * .12]
+        if len(icons) != 1:
+            continue
+        pixels = np.asarray(_image(crop(observation.png, physical)))
+        yy, xx = np.indices(pixels.shape[:2])
+        radius = np.sqrt(((xx + .5) / pixels.shape[1] - .5) ** 2 + ((yy + .5) / pixels.shape[0] - .5) ** 2)
+        ring = (radius > .31) & (radius < .44)
+        if np.mean(np.min(pixels, axis=2)[ring] > 245) < .96 or np.mean(pixels[radius > .6]) >= 250:
+            continue
+        icon = np.asarray(_image(crop(observation.png, map_bounds(icons[0], observation.logical_size, observation.physical_size))))
+        y, x = np.where(np.max(icon, axis=2) < 140)
+        ih, iw = icon.shape[:2]
+        if (not .06 <= len(x) / (ih * iw) <= .30 or not len(x)
+                or not .55 <= (x.max() - x.min()) / iw <= .95
+                or not .25 <= (y.max() - y.min()) / ih <= .65
+                or abs((x.min() + x.max()) / 2 - iw / 2) > iw * .10):
+            continue
+        design = np.column_stack([np.ones(len(x)), np.abs(x - (x.min() + x.max()) / 2)])
+        fit = np.linalg.lstsq(design, y, rcond=None)[0]
+        if (not -1.5 <= fit[1] <= -.5 or not ih * .55 <= fit[0] <= ih * .90
+                or np.sqrt(np.mean((design @ fit - y) ** 2)) > ih * .08):
+            continue
+        candidates.append(physical)
+    return candidates[0] if len(candidates) == 1 else None
+
+
+def capture_viewport(observation, base):
+    """Exclude verified floating scroll buttons while retaining original pixels."""
+    top, bottom = base[1], base[3]
+    blockers = []
+    platform = _platform_for(observation.package)
+    adjust_fn = _platform_hook(platform, "capture_viewport_adjust")
+    if adjust_fn is not None:
+        adj_top, adj_bottom, adj_blockers = adjust_fn(observation, base)
+        top = max(top, adj_top)
+        bottom = min(bottom, adj_bottom)
+        blockers.extend(adj_blockers)
+    direct = _direct_scroll_button(observation, base)
+    if direct:
+        blockers.append(direct)
+        # The MiniApp has a large soft shadow outside its accessibility box.
+        bottom = min(bottom, direct[1] - (direct[2] - direct[0]) * .5)
+    bounds = (base[0], int(top), base[2], int(bottom))
+    if bounds[3] - bounds[1] < observation.physical_size[1] * .30:
+        raise CaptureError("浮动控件使正式正文视口过小，无法可靠采集")
+    return bounds, {"occlusion_checked": True, "viewport_physical": list(bounds), "excluded_controls": [list(box) for box in blockers]}
+
+
+def _parse_zh_number(raw):
+    if raw.isdigit():
+        return int(raw)
+    digits = {char: index for index, char in enumerate("零一二三四五六七八九")}
+    digits.update({"〇": 0, "两": 2})
+    value, pending = 0, 0
+    for char in raw:
+        if char in digits:
+            pending = digits[char]
+        elif char in "十百":
+            value += (pending or 1) * (10 if char == "十" else 100)
+            pending = 0
+    return value + pending
+
+
+def _reference_count(text):
+    compact = re.sub(r"\s+", "", unicodedata.normalize("NFKC", text or ""))
+    return sum(_parse_zh_number(raw) for raw in re.findall(r"(" + NUMBER + r")(?:篇|份|条|部|本|项)", compact))
+
+
+def _literature_count(text):
+    compact = re.sub(r"\s+", "", unicodedata.normalize("NFKC", text or ""))
+    if _reference_count(compact) == 0:
+        return None
+    return sum(_parse_zh_number(raw) for raw in NON_MONOGRAPH_HEADER_ITEM.findall(compact))
+
+
+def _is_monograph_row(line, all_lines, width):
+    match = NUMBERED_CITATION_ROW.match(_label(line))
+    title = match.group(2).strip() if match else _label(line)
+    if MONOGRAPH_ROW_PATTERN.search(title):
+        return True
+    box = line["bounds"]
+    row_h = max(box[3] - box[1], 1)
+    row_cy = (box[1] + box[3]) / 2
+    for other in all_lines:
+        if other is line:
+            continue
+        obox = other["bounds"]
+        if obox[0] < box[2] - width * .03:
+            continue
+        other_h = max(obox[3] - obox[1], 1)
+        other_cy = (obox[1] + obox[3]) / 2
+        if abs(other_cy - row_cy) <= max(row_h, other_h) * .85 and MONOGRAPH_TAG_PATTERN.fullmatch(_label(other).strip()):
+            return True
+    return False
+
+
+def citation_detail_rows(observation, viewport, header=None, *, min_index=1, max_total=None):
+    """Parse sequential expanded citation rows and separate literature from drug monographs."""
+    lines = sorted(_ocr(observation), key=lambda item: (item["bounds"][1], item["bounds"][0]))
+    width, height = observation.physical_size
+    try:
+        safe_viewport, _ = capture_viewport(observation, viewport)
+        safe_bottom = safe_viewport[3]
+    except CaptureError:
+        safe_bottom = viewport[3]
+    if header is not None and header["bounds"][3] >= viewport[1]:
+        search_top = header["bounds"][3] - height * .008
+        anchor_x = header["bounds"][0]
+        start_num = 1
+    else:
+        search_top = viewport[1]
+        anchor_x = None
+        start_num = min_index
+    rows, prev_num, prev_bottom = [], None, None
+    for line in lines:
+        box = line["bounds"]
+        if box[1] < search_top or box[3] > viewport[3]:
+            continue
+        if anchor_x is not None and abs(box[0] - anchor_x) > width * .06:
+            continue
+        match = NUMBERED_CITATION_ROW.match(_label(line))
+        if not match:
+            continue
+        num, title = int(match.group(1)), match.group(2).strip()
+        if max_total and num > max_total:
+            break
+        if prev_num is None:
+            if header is not None and header["bounds"][3] >= viewport[1]:
+                if num != 1:
+                    continue
+            elif not (start_num <= num <= start_num + 2):
+                continue
+            anchor_x = box[0] if anchor_x is None else anchor_x
+        else:
+            if num != prev_num + 1 or box[1] - prev_bottom > height * .075:
+                break
+        monograph = _is_monograph_row(line, lines, width)
+        safe = box[1] >= viewport[1] + height * .005 and box[3] <= safe_bottom
+        rows.append({
+            "index": num,
+            "text": _label(line),
+            "title": title,
+            "bounds": tuple(box),
+            "is_monograph": monograph,
+            "safe": safe,
+        })
+        prev_num, prev_bottom = num, box[3]
+    return {
+        "rows": rows,
+        "literature": [row for row in rows if not row["is_monograph"]],
+        "monographs": [row for row in rows if row["is_monograph"]],
+        "max_index": rows[-1]["index"] if rows else 0,
+    }
+
+
+def _citation_detail_loading(observation):
+    if any(node.get("package") in ("", observation.package) and node.get("class_name", "").endswith("ProgressBar")
+           for node in observation.nodes):
+        return True
+    return any(CITATION_DETAIL_LOADING.search(_label(line)) for line in _physical_labels(observation))
+
+
+def _citation_detail_error(observation):
+    if network_error_visible(observation):
+        return True
+    return any(CITATION_DETAIL_ERROR.search(_label(line)) for line in _physical_labels(observation))
+
+
+def _citation_detail_valid(observation, list_title, expected_package):
+    if observation.package != expected_package or answer_page_ready(observation):
+        return False
+    if _citation_detail_loading(observation) or _citation_detail_error(observation):
+        return False
+    w, h = observation.physical_size
+    body_crop = _image(observation.png).crop((0, int(h * .12), w, int(h * .88)))
+    if np.asarray(body_crop, dtype=np.float32).std(axis=(0, 1)).max() < 8.0:
+        return False
+    labels = [_label(line) for line in _physical_labels(observation) if line["bounds"][1] >= h * .06]
+    joined = " ".join(labels)
+    corpus = normalized(joined)
+    if not (CITATION_DETAIL_CUES.search(joined) or len(corpus) >= 40):
+        return False
+    needle = normalized(re.sub(r"[…\.]+$", "", list_title or ""))
+    if len(needle) >= 4:
+        probe = needle[:min(len(needle), 16)]
+        prefix = probe[:min(len(probe), 6)]
+        if prefix not in corpus:
+            windows = any(probe[i:i + 4] in corpus for i in range(max(0, len(probe) - 3)))
+            char_overlap = sum(1 for ch in probe if ch in corpus) / len(probe)
+            if not (windows and char_overlap >= .6):
+                return False
+    return True
+
+
+def _extract_citation_detail_title(observation, list_title):
+    h = observation.physical_size[1]
+    needle = normalized(re.sub(r"[…\.]+$", "", list_title or ""))
+    probe = needle[:min(len(needle), 6)]
+    candidates = [_label(line) for line in _physical_labels(observation)
+                  if h * .10 <= line["bounds"][1] <= h * .28 and 6 <= len(normalized(_label(line))) <= 80]
+    if probe:
+        matched = [text for text in candidates if probe in normalized(text)]
+        if matched:
+            return max(matched, key=lambda text: len(normalized(text)))
+    return list_title
+
+
+def _collapsed_reference_preview(observation, header, lines):
+    """Two real reference previews do not prove a larger panel is expanded."""
+    if _reference_count(header.get("canonical", header["text"])) <= 2:
+        return False
+    box = header["bounds"]
+    height, width = observation.physical_size[1], observation.physical_size[0]
+    rows = [line for line in lines if re.match(r"^[12][.、．]", _label(line))
+            and box[3] <= line["bounds"][1] <= box[3] + height * .08]
+    first = next((line for line in rows if re.match(r"^1[.、．]", _label(line))), None)
+    second = next((line for line in rows if re.match(r"^2[.、．]", _label(line))), None)
+    if not first or not second:
+        return False
+    following = sorted((line for line in lines if second["bounds"][3] < line["bounds"][1] <= second["bounds"][3] + height * .08
+                        and abs(line["bounds"][0] - box[0]) <= width * .04), key=lambda line: line["bounds"][1])
+    # An explicit upward indicator is stronger than the preview heuristic.
+    upward = re.search(r"[\^∧︿⌃˄へ]\s*$", header["text"])
+    return bool(not upward and following and not re.match(r"^3[.、．]", _label(following[0])))
+
+
+def _citation_sheet_state(observation, *, require_ocr: bool = True):
+    platform = _platform_for(observation.package)
+    if platform is None or not getattr(platform, "HAS_CITATION_SHEET", False):
+        return None
+    fn = _platform_hook(platform, "reference_sheet_state")
+    if fn is None:
+        return None
+    return fn(observation, require_ocr=require_ocr)
+
+
+def citation_state(observation, viewport, expected=None):
+    lines = _ocr(observation)
+    learned = role_labels(observation, "citations_header")
+    if learned:
+        header = learned[0]
+        canonical = _exact_question(header["text"])
+        box = header["bounds"]
+        rows = [row for row in role_labels(observation, "citations_rows") if box[3] <= row["bounds"][1] < row["bounds"][3] <= viewport[3]
+                and len(normalized(row["text"])) >= 6]
+        # Learning a title does not require learning its changing article names.
+        # Retain independently observed, adjacent numbered bibliography rows.
+        rows.extend(line for line in lines if re.match(r"^\s*[12][.、．]", _label(line))
+                    and box[3] <= line["bounds"][1] <= box[3] + observation.physical_size[1] * .075
+                    and line["bounds"][3] <= viewport[3] and len(normalized(_label(line))) >= 6)
+        bibliography = any(re.search(r"说明书|指南|共识|研究|分析|文献|规范|doi|pubmed|(?:19|20)\d{2}", row["text"], re.I) for row in rows)
+        source = any(SOURCE.fullmatch(_label(line)) and any(abs(line["bounds"][1] - row["bounds"][1]) <= observation.physical_size[1] * .025 for row in rows) for line in lines)
+        return {"present": True, "expanded": bool(rows) and (bibliography or source) and (expected is None or expected == canonical)
+                and not _collapsed_reference_preview(observation, {**header, "canonical": canonical}, lines),
+                "header": {**header, "canonical": canonical}, "method": "learned_roles_with_visible_reference_text"}
+    platform = _platform_for(observation.package)
+    custom_citation = _platform_hook(platform, "citation_state")
+    if custom_citation is not None:
+        return custom_citation(observation, viewport, expected)
+    headers = []
+    for line in lines:
+        box = line["bounds"]
+        if not viewport[1] <= box[1] <= viewport[1] + (viewport[3] - viewport[1]) * .58:
+            continue
+        text = re.sub(r"\s+", "", unicodedata.normalize("NFKC", _label(line)))
+        plain = re.sub(r"[\^∧︿⌃˄∨⌄vVへ~～]+$", "", text)
+        if re.fullmatch(TITLE, plain):
+            headers.append({**line, "canonical": plain})
+        elif text.startswith(("参考", "根据")) and re.search(NUMBER, text) and re.search(r"文献|资料|指南|共识|说明", text):
+            raise CaptureError("发现未知引用资料标题，不能按无引用交付")
+    if len(headers) > 1:
+        raise CaptureError("视口包含多个引用标题，无法确认本题引用范围")
+    if not headers:
+        return {"present": False, "expanded": False, "header": None}
+    header = headers[0]
+    box = header["bounds"]
+    rows = [line for line in lines if re.match(r"^\s*[12][.、．]", _label(line))
+            and box[3] <= line["bounds"][1] <= box[3] + observation.physical_size[1] * .075]
+    immediate = [line for line in rows if line["bounds"][1] <= box[3] + observation.physical_size[1] * .035]
+    bibliography = any(re.search(r"说明书|指南|共识|研究|分析|文献|规范|(?:19|20)\d{2}|[…]{1,3}|\.{2,}$", _label(line)) for line in immediate)
+    source = any(SOURCE.fullmatch(_label(label)) and abs(label["bounds"][1] - row["bounds"][1]) <= max(row["bounds"][3] - row["bounds"][1], label["bounds"][3] - label["bounds"][1])
+                 for row in immediate for label in lines)
+    sequential = {re.match(r"^\s*([12])", _label(line)).group(1) for line in rows} == {"1", "2"}
+    expanded = ((bibliography or source or sequential) and (expected is None or header["canonical"] == expected)
+                and not _collapsed_reference_preview(observation, header, lines))
+    return {"present": True, "expanded": bool(expanded), "header": header}
+
+
+def product_state(observation, viewport, pending=False, image_evidence=False, text_only_evidence=False):
+    entries = [(line["text"], line["bounds"]) for line in _ocr(observation)]
+    entries += [(_label(node), map_bounds(node["bounds"], observation.logical_size, observation.physical_size))
+                for node in observation.nodes if node.get("package") in ("", observation.package)
+                and _label(node) and 0 <= node["bounds"][0] < node["bounds"][2] <= observation.logical_size[0]
+                and 0 <= node["bounds"][1] < node["bounds"][3] <= observation.logical_size[1]]
+    entries += [(row["text"], row["bounds"]) for row in role_labels(observation, "products_entry")
+                if re.fullmatch(PRODUCT_ENTRY, row["text"].strip())]
+    entries += [("参考药品", row["bounds"]) for row in role_labels(observation, "products_header")]
+    visible = [(text, box) for text, box in entries if viewport[1] <= (box[1] + box[3]) / 2 <= viewport[3]]
+    if any(re.fullmatch(PRODUCT_ENTRY, text.strip()) for text, _ in visible):
+        return {"present": True, "mode": "drawer", "complete": False, "reason": "expandable_product_list"}
+    headings = [(text, box) for text, box in visible if re.fullmatch(PRODUCT_TITLE, text.strip())]
+    if pending and not headings:
+        headings = [("参考药品", (viewport[0], viewport[1], viewport[2], viewport[1]))]
+    for text, box in headings:
+        purchases = [candidate for other, candidate in visible if "去购买" in other and box[3] <= candidate[1] < box[3] + observation.physical_size[1] * .40]
+        arrows = [node for node in observation.nodes if node.get("class_name", "").endswith("ImageView")
+                  and node["bounds"][0] > observation.logical_size[0] * .70
+                  and abs((node["bounds"][1] + node["bounds"][3]) / 2 * observation.physical_size[1] / observation.logical_size[1] - (box[1] + box[3]) / 2) < (box[3] - box[1]) * 1.5]
+        if arrows:
+            return {"present": True, "mode": "drawer", "complete": False, "reason": "product_list_arrow"}
+        image_boxes = _product_image_boxes(observation, (viewport[0], box[1], viewport[2], viewport[3]))
+        images_ready = all(np.asarray(_image(observation.png).crop(candidate), dtype=np.float32).std(axis=(0, 1)).max() >= 12 for candidate in image_boxes)
+        aligned = {normalized(other) for other, candidate in visible if box[3] < candidate[1] < box[3] + observation.physical_size[1] * .25
+                   and abs(candidate[0] - box[0]) <= observation.physical_size[0] * .04
+                   and other.strip() not in ("去购买", "参考药品", "推荐药品") and len(normalized(other)) >= 2}
+        full_width_name = any(normalized(_label(node)) in aligned and node["bounds"][2] - node["bounds"][0] >= observation.logical_size[0] * .65
+                              for node in observation.nodes if _label(node) and node.get("package") in ("", observation.package))
+        text_only = not image_boxes and (text_only_evidence or len(aligned) >= 2 and full_width_name)
+        card_anchors = purchases or [
+            candidate for other, candidate in visible
+            if box[3] <= candidate[1] < box[3] + observation.physical_size[1] * .40
+            and candidate[3] <= viewport[3]
+            and (re.search(r"参考价\s*\d|[¥￥]\s*\d", other.strip())
+                 or re.fullmatch(r"处方药|非处方药|OTC|医保[甲乙丙]类", other.strip(), re.I))
+        ]
+        if not card_anchors:
+            return {"present": True, "mode": "inline", "complete": False, "first_item_confirmed": False, "images_ready": images_ready,
+                    "image_regions_checked": len(image_boxes), "text_only": text_only, "pending": True}
+        last = max(candidate[3] for candidate in card_anchors)
+        if not purchases and image_boxes:
+            last = max(last, max((candidate[3] for candidate in image_boxes
+                                  if candidate[1] >= box[3] and candidate[3] <= viewport[3] and candidate[1] < last), default=last))
+        item_seen = any(
+            other.strip() not in ("参考药品", "推荐药品", "去购买")
+            and not re.fullmatch(r"处方药|非处方药|OTC|医保[甲乙丙]类", other.strip(), re.I)
+            and not re.match(r"^(?:参考价|[¥￥]|[0-9]+(?:\.[0-9]+)?\s*(?:mg|ml|g|片|粒|袋|支|盒)(?:\W|$))", other.strip(), re.I)
+            and len(normalized(other)) >= 2 and box[3] < candidate[1] < last
+            for other, candidate in visible
+        )
+        image_boxes = [candidate for candidate in image_boxes if candidate[3] <= last]
+        ready = images_ready and (bool(image_boxes) or image_evidence or text_only)
+        return {"present": True, "mode": "inline", "complete": item_seen and ready, "first_item_confirmed": item_seen, "images_ready": ready,
+                "image_regions_checked": len(image_boxes), "text_only": text_only, "image_requirement": "none" if text_only else "loaded_images",
+                "text_only_evidence": "full_width_name_and_description" if text_only else None, "pending": False}
+    return {"present": False, "mode": "none", "complete": True, "first_item_confirmed": True, "end_confirmed": True, "images_ready": True, "seams_verified": True}
+
+
+def _physical_labels(observation):
+    labels = list(_ocr(observation))
+    labels += [{"text": _label(node), "bounds": map_bounds(node["bounds"], observation.logical_size, observation.physical_size)}
+               for node in observation.nodes if node.get("package") in ("", observation.package) and _label(node)
+               and 0 <= node["bounds"][0] < node["bounds"][2] <= observation.logical_size[0]
+               and 0 <= node["bounds"][1] < node["bounds"][3] <= observation.logical_size[1]]
+    return labels
+
+
+def drawer_state(observation):
+    """Identify an overlay by its title and separate list below that title."""
+    lw, lh = observation.logical_size
+    w, h = observation.physical_size
+    labels = _physical_labels(observation)
+    headings = [line for line in labels if re.fullmatch(PRODUCT_TITLE, _label(line))]
+    headings += [{**row, "text": "参考药品"} for row in role_labels(observation, "products_header")]
+    candidates = []
+    for header in headings:
+        hb = header["bounds"]
+        for node in observation.nodes:
+            is_list = node.get("scrollable") or node.get("class_name", "").endswith("RecyclerView")
+            if node.get("package") not in ("", observation.package) or not is_list:
+                continue
+            nb = node["bounds"]
+            if not (0 <= nb[0] < nb[2] <= lw and 0 <= nb[1] < nb[3] <= lh):
+                continue
+            box = map_bounds(nb, observation.logical_size, observation.physical_size)
+            if (box[2] - box[0] >= w * .75 and box[3] >= h * .85 and box[3] - box[1] >= h * .22
+                    and hb[3] - h * .025 <= box[1] <= hb[3] + h * .10 and hb[1] < h * .70):
+                candidates.append((header, box))
+    if not candidates:
+        return None
+    header, viewport = min(candidates, key=lambda pair: pair[1][1])
+    hb = header["bounds"]
+    panels = [map_bounds(node["bounds"], observation.logical_size, observation.physical_size)
+              for node in observation.nodes if node.get("package") in ("", observation.package)
+              and 0 <= node["bounds"][0] < node["bounds"][2] <= lw
+              and 0 <= node["bounds"][1] < node["bounds"][3] <= lh]
+    panels = [box for box in panels if box[0] <= min(hb[0], viewport[0]) and box[2] >= max(hb[2], viewport[2])
+              and 0 <= hb[1] - box[1] <= h * .10 and box[3] >= viewport[3]]
+    panel = min(panels, key=lambda box: (box[2] - box[0]) * (box[3] - box[1]), default=None)
+    panel_top = panel[1] if panel else hb[1]
+    # A complete top card needs its name below the actual list boundary.
+    names = [line for line in labels if viewport[0] <= line["bounds"][0] < line["bounds"][2] <= viewport[2]
+             and viewport[1] < line["bounds"][1] < viewport[1] + h * .16
+             and len(normalized(_label(line))) >= 2
+             and not re.fullmatch(r"参考药品|推荐药品|处方药|非处方药|OTC|医保[甲乙丙]类|去购买|购买|关闭|返回|拖动柄", _label(line), re.I)
+             and not re.match(r"^(?:参考价|[¥￥]|[0-9]+(?:\.[0-9]+)?\s*(?:mg|ml|g|片|粒|袋|支|盒)(?:\W|$))", _label(line), re.I)]
+    names.sort(key=lambda line: (line["bounds"][1], line["bounds"][0]))
+    return {"header": header, "viewport": viewport, "panel_top": panel_top,
+            "expanded": panel_top < h * .20 and viewport[3] - viewport[1] >= h * .60,
+            "first_item": normalized(_label(names[0])) if names else None,
+            "first_item_bounds": names[0]["bounds"] if names else None}
+
+
+def _product_image_boxes(observation, viewport, *, canvas_cards=False):
+    """ImageView or unlabelled square Compose leaf regions, in physical pixels."""
+    w, h = observation.logical_size
+    candidates = set()
+    for node in observation.nodes:
+        if node.get("package") not in ("", observation.package) or _label(node):
+            continue
+        box = node["bounds"]
+        bw, bh = box[2] - box[0], box[3] - box[1]
+        if not (0 <= box[0] < box[2] <= w and 0 <= box[1] < box[3] <= h and w * .075 <= bw <= w * (.5 if node.get("layout_hint") else .40) and .6 <= bw / max(bh, 1) <= 1.7):
+            continue
+        image_class = node.get("class_name", "").endswith("ImageView")
+        if not image_class and not node.get("class_name", "").endswith(".View"):
+            continue
+        if any(_label(child) and box[0] <= child["bounds"][0] < child["bounds"][2] <= box[2]
+               and box[1] <= child["bounds"][1] < child["bounds"][3] <= box[3] for child in observation.nodes):
+            continue
+        physical = map_bounds(box, observation.logical_size, observation.physical_size)
+        if (viewport[0] <= physical[0] < physical[2] <= viewport[2]
+                and viewport[1] <= physical[1] < physical[3] <= viewport[3]):
+            candidates.add(tuple(physical))
+    if canvas_cards:
+        # Some pages draw medicine photos directly inside card containers.
+        labels = _ocr(observation)
+        pw, ph = observation.physical_size
+        lists = [map_bounds(node["bounds"], observation.logical_size, observation.physical_size)
+                 for node in observation.nodes if node.get("package") in ("", observation.package)
+                 and node.get("class_name", "").endswith("RecyclerView")
+                 and 0 <= node["bounds"][0] < node["bounds"][2] <= w
+                 and 0 <= node["bounds"][1] < node["bounds"][3] <= h]
+        # Restrict the clipping check to horizontal descendants of this drawer,
+        # including a one-card row that Android marks as non-scrollable.
+        horizontal_rows = product_carousels(observation, viewport, include_static=True) if lists else []
+        card_boxes = []
+        for node in observation.nodes:
+            if node.get("package") not in ("", observation.package) or node.get("class_name") != "android.widget.FrameLayout":
+                continue
+            nb = node["bounds"]
+            if not (0 <= nb[0] < nb[2] <= w and 0 <= nb[1] < nb[3] <= h):
+                continue
+            box = map_bounds(nb, observation.logical_size, observation.physical_size)
+            bw, bh = box[2] - box[0], box[3] - box[1]
+            if (bw >= pw * .75 and ph * .08 <= bh <= ph * .25
+                    and viewport[0] <= box[0] < box[2] <= viewport[2] and viewport[1] <= box[1] < box[3] <= viewport[3]
+                    and any(area[0] <= box[0] and box[2] <= area[2] and area[1] <= box[1] < box[3] <= area[3] for area in lists)):
+                # A clipped carousel row can be as short as a compact list item.
+                # Its centre is not a photo. Use the actual card/photo evidence below.
+                if ((box[1] == viewport[1] or box[3] == viewport[3])
+                        and any(box[0] <= l < r <= box[2] and box[1] <= t < b <= box[3] and r - l >= bw * .8
+                                for l, t, r, b in horizontal_rows)):
+                    continue
+                card_boxes.append(box)
+        interior_heights = [box[3] - box[1] for box in card_boxes
+                            if box[1] > viewport[1] + ph * .005 and box[3] < viewport[3] - ph * .005]
+        edge_min = min(ph * .12, min(interior_heights) * .92) if interior_heights else ph * .12
+        for box in card_boxes:
+            bw, bh = box[2] - box[0], box[3] - box[1]
+            if bh < edge_min and (box[1] <= viewport[1] + ph * .005 or box[3] >= viewport[3] - ph * .005):
+                continue
+            side = min(round(bh * .5), round(pw * .18))
+            left = box[0] + round(bw * .03)
+            top = box[1] + (bh - side) // 2
+            candidates.add((left, top, left + side, top + side))
+        # Douyin cards use the repeated name and CTA to bound a larger photo.
+        homoglyphs = str.maketrans("奧膠腸顆劑藥黴浴", "奥胶肠颗剂药霉溶")
+
+        def _fold(value):
+            return normalized(value).translate(homoglyphs)
+
+        for node in observation.nodes:
+            if node.get("package") not in ("", observation.package) or _label(node) or node.get("class_name") != "android.view.ViewGroup":
+                continue
+            nb = node["bounds"]
+            if not (0 <= nb[0] < nb[2] <= w and 0 <= nb[1] < nb[3] <= h):
+                continue
+            box = map_bounds(nb, observation.logical_size, observation.physical_size)
+            bw, bh = box[2] - box[0], box[3] - box[1]
+            if not (pw * .15 <= bw <= pw * .5 and .35 <= bw / max(bh, 1) <= .85
+                    and viewport[0] <= box[0] < box[2] <= viewport[2] and viewport[1] <= box[1] < box[3] <= viewport[3]):
+                continue
+            names = [line for line in labels if 0 <= box[1] - line["bounds"][3] <= ph * .06
+                     and len(normalized(_label(line))) >= 2]
+            inside = sorted([line for line in observation.texts if line.get("confidence", 0) >= .50
+                             and box[0] <= line["bounds"][0] < line["bounds"][2] <= box[2]
+                             and box[1] + bh * .35 <= line["bounds"][1] < line["bounds"][3] <= box[1] + bh * .85],
+                            key=lambda line: (line["bounds"][1], line["bounds"][0]))
+            buttons = [line for line in labels if re.fullmatch(r"查看说明书|药物指南", _label(line))
+                       and box[0] <= line["bounds"][0] < line["bounds"][2] <= box[2]
+                       and box[1] + bh * .65 <= line["bounds"][1] < line["bounds"][3] <= box[3]]
+            matched_card = False
+            for name in names:
+                repeats, expected = [], _fold(_label(name))
+                for index, line in enumerate(inside):
+                    if line.get("confidence", 0) < .78:
+                        continue
+                    combined, previous = "", None
+                    for part in inside[index:]:
+                        if previous and (part["bounds"][1] - previous["bounds"][3] > ph * .016
+                                         or abs(part["bounds"][0] - line["bounds"][0]) > pw * .025):
+                            break
+                        combined += _fold(_label(part))
+                        exact_or_ellipsis = (
+                            combined == expected
+                            or (_label(part).rstrip().endswith(("...", "…")) and expected.startswith(combined))
+                        )
+                        fuzzy_cjk = (
+                            len(expected) >= 4
+                            and abs(len(combined) - len(expected)) <= 1
+                            and SequenceMatcher(None, combined, expected).ratio() >= .78
+                        )
+                        if exact_or_ellipsis or fuzzy_cjk:
+                            repeats.append(line)
+                            break
+                        if not expected.startswith(combined) and len(combined) >= len(expected) + 1:
+                            break
+                        previous = part
+                for repeated in repeats:
+                    valid_buttons = [btn for btn in buttons if repeated["bounds"][3] < btn["bounds"][1]]
+                    photo_bottom = repeated["bounds"][1] - bw * .02
+                    if valid_buttons and .6 <= bw / max(photo_bottom - box[1], 1) <= 1.7:
+                        candidates.add((box[0], box[1], box[2], int(photo_bottom)))
+                        matched_card = True
+            if not matched_card and buttons and box[1] - viewport[1] <= ph * .05:
+                # Top card whose section heading scrolled above the drawer header:
+                # use the left-aligned card title between the square photo and CTA.
+                btn_top = min(btn["bounds"][1] for btn in buttons)
+                titles = [
+                    line for line in inside
+                    if line.get("confidence", 0) >= .78
+                    and box[1] + bh * .42 <= line["bounds"][1] <= btn_top - bh * .12
+                    and line["bounds"][0] - box[0] <= bw * .15
+                    and len(normalized(_label(line))) >= 2
+                ]
+                if titles:
+                    photo_bottom = titles[0]["bounds"][1] - bw * .02
+                    if .6 <= bw / max(photo_bottom - box[1], 1) <= 1.7:
+                        candidates.add((box[0], box[1], box[2], int(photo_bottom)))
+    return sorted(candidates, key=lambda box: (box[1], box[0]))
+
+
+def product_image_evidence(observation, viewport):
+    boxes = _product_image_boxes(observation, viewport, canvas_cards=True)
+    loading = any(re.search(r"加载中|加载失败|重新加载|点击重试", _label(line)) and viewport[1] <= line["bounds"][1] < viewport[3]
+                  for line in _physical_labels(observation))
+    image = _image(observation.png)
+    missing = []
+    for box in boxes:
+        pixels = np.asarray(image.crop(box), dtype=np.float32)
+        h, w = pixels.shape[:2]
+        interior = pixels[round(h * .10):round(h * .90), round(w * .10):round(w * .90)]
+        if not interior.size or interior.std(axis=(0, 1)).max() < 12:
+            missing.append(box)
+    return {"ready": bool(boxes) and not loading and not missing, "regions": boxes,
+            "loading_indicator": loading, "unready_regions": missing}
+
+
+def _product_images_ready(observation, viewport):
+    evidence = product_image_evidence(observation, viewport)
+    return evidence["ready"], evidence["regions"]
+
+
+def _answer_content_visible(observation, viewport, question):
+    expected = normalized(question)
+    question_box = question_bubble(observation, question, viewport) if expected else None
+    content_top = question_box["bounds"][3] if question_box else viewport[1]
+    for line in _physical_labels(observation):
+        text, box = _label(line), line["bounds"]
+        value = normalized(text)
+        if not content_top <= box[1] < box[3] <= viewport[3] or len(value) < 6 or value in expected:
+            continue
+        if (re.match(r"^(?:小荷AI医生|AI回答仅供参考|AI生成|本回答由AI生成|豆包|嗨[，,]我是豆包|有什么我能帮你的吗|为你推荐|停止生成|停止回答|正在思考|思考中|生成中|正在生成|加载中|联网搜索中|你还可以问|猜你想问|搜索\s*\d+\s*个关键词)", text, re.I)
+                or re.fullmatch(r"(?:发送消息|发消息或按住说话[…\.]*|按住说话|输入问题|输入消息|开启新会话|新会话|报告解读|立即下载|拍患处|拍报告|免费咨询|参考药品|推荐药品|对话|AI\s*创作|拍题答疑|出行用豆包)", text)
+                or re.fullmatch(TITLE, re.sub(r"\s+", "", text)) or value.isdigit()):
+            continue
+        if re.search(r"[A-Za-z\u4e00-\u9fff]", text):
+            return True
+    return False
+
+
+def network_error_visible(observation):
+    labels = [_label(line) for line in _physical_labels(observation)]
+    return any(re.fullmatch(r"网络不稳定[，,]?请重试", text) for text in labels) and "重试" in labels
+
+
+def _visible_products_entry(observation, viewport):
+    """Return only a genuine visible all/more-medicines label, never a role alias."""
+    candidates = [line for line in _physical_labels(observation)
+                  if re.fullmatch(PRODUCT_ENTRY, _label(line))
+                  and viewport[0] <= line["bounds"][0] < line["bounds"][2] <= viewport[2]
+                  and viewport[1] < line["bounds"][1] < line["bounds"][3] < viewport[3]]
+    unique = []
+    for line in candidates:
+        box = line["bounds"]
+        if not any(abs(box[0] - other["bounds"][0]) < observation.physical_size[0] * .04
+                   and abs(box[1] - other["bounds"][1]) < observation.physical_size[1] * .02
+                   for other in unique):
+            unique.append(line)
+    return unique[0] if len(unique) == 1 else None

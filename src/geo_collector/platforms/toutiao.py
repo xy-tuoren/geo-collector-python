@@ -6,7 +6,7 @@ import time
 import uuid
 from pathlib import Path
 
-from ..capture import answer_page_ready, answer_viewport, drawer_state
+from ..capture_state import answer_page_ready, answer_viewport, drawer_state
 from ..device import DeviceError, LaunchForegroundError, map_bounds
 from ..goals import role_nodes
 from ..images import CaptureError

@@ -81,7 +81,11 @@ def _input_and_send(engine, task):
     if editor is None:
         raise DeviceError("未确认唯一聚焦输入框，已停止输入。")
     if str(editor.get("text", "")) != question:
-        engine.device.input_text(question, expected_package=package, clear=True)
+        prefer_a11y = bool(getattr(platform, "PREFER_ACCESSIBILITY_INPUT", False))
+        if prefer_a11y:
+            engine.device.input_text(question, expected_package=package, clear=True, prefer_accessibility=True)
+        else:
+            engine.device.input_text(question, expected_package=package, clear=True)
         observation = engine.observe()
         editor = _readback_editor(observation, entry, platform)
         if editor is None or str(editor.get("text", "")) != question:

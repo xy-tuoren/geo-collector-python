@@ -6,7 +6,7 @@ import time
 
 import numpy as np
 
-from ..capture import drawer_state, guide_visible
+from ..capture_state import drawer_state, guide_visible
 from ..device import Device, map_bounds
 from ..images import CaptureError, _image, stable
 from .common import edit, exact, exact_question_visible, label_taps, nodes, tap
@@ -16,6 +16,8 @@ ID = "xiaohe"
 PACKAGE = "com.aurora.xiaohe.aidoctor"
 REENTER_SUPPORTED = False
 ENTRY_STEP = None
+SESSION_STEP_KIND = "new_session"
+LATEST_BUBBLE_FIRST = True
 INPUT_HINTS = ("输入问题|搜索",)
 SEND_HINTS = ("发送",)
 ANSWER_PAGE_ERROR = "小荷当前不是可验证的回答页面，不能继续滚动"
@@ -285,3 +287,32 @@ def answer_complete_toolbar_visible(observation, viewport_physical) -> bool:
                for label in required[1:]):
             return True
     return False
+
+
+def capture_viewport_adjust(observation, base):
+    """Exclude Xiaohe's centered floating circular scroll-to-bottom button."""
+    if observation.package != PACKAGE:
+        return base[1], base[3], []
+    lw, lh = observation.logical_size
+    blockers = []
+    for node in observation.nodes:
+        label = str(node.get("text") or node.get("description") or "").strip()
+        if (node.get("package") != PACKAGE or not node.get("clickable")
+                or label or node.get("resource_id")
+                or node.get("class_name") not in ("android.view.View", "android.widget.ImageView")):
+            continue
+        box = node["bounds"]
+        width, height = box[2] - box[0], box[3] - box[1]
+        if not (lw * .075 <= width <= lw * .16 and .80 <= width / max(height, 1) <= 1.20
+                and lw * .40 <= (box[0] + box[2]) / 2 <= lw * .60 and lh * .65 <= box[1] < box[3] <= lh * .92):
+            continue
+        physical = map_bounds(box, observation.logical_size, observation.physical_size)
+        if base[1] < physical[1] < physical[3] <= base[3] + observation.physical_size[1] * .025 and base[3] - physical[3] <= observation.physical_size[1] * .12:
+            blockers.append(physical)
+    bottom = min([base[3], *(box[1] - observation.physical_size[1] * .004 for box in blockers)])
+    return base[1], bottom, blockers
+
+
+def completion_check(observation, viewport_physical, base_loading: bool) -> tuple[bool, bool, bool]:
+    explicit = (not base_loading) and answer_complete_toolbar_visible(observation, viewport_physical)
+    return base_loading, True, explicit

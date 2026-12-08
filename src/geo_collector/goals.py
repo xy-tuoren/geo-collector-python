@@ -34,6 +34,9 @@ CAPTURE_OBJECTIVES = {
     "xiaohe.new_session": ("进入没有旧回答的小荷新会话首页", ["小荷前台应用", "唯一空输入框且正文视口无历史问答残留"]),
     "doubao.text_mode": ("将豆包从语音模式切换为文本输入模式", ["豆包前台应用", "底部出现唯一文本输入框"]),
     "doubao.new_session": ("进入没有旧回答的豆包新对话首页", ["豆包前台应用", "唯一空文本输入框且消息视口无历史问答残留"]),
+    "qianwen.new_session": ("进入没有旧回答的千问新对话首页", ["千问前台应用", "顶部导航与底部输入栏可见且无历史问答残留"]),
+    "qianwen.mode_switch": ("切换千问顶部模式（快速 / 千问Go!）", ["千问前台应用", "目标模式标签处于选中状态"]),
+    "qianwen.deep_thinking": ("切换千问底部思考研究开关", ["千问前台应用", "思考研究胶囊高亮状态与目标一致"]),
     "douyin.open_search": ("打开抖音搜索输入页", ["抖音前台应用", "唯一可回读搜索输入框"]),
     "douyin.open_xiaohe": ("打开首屏小荷AI医生卡片入口", ["同卡片包含小荷AI医生品牌与入口按钮", "进入后确认小程序回答页"]),
     "toutiao.open_search": ("打开头条搜索输入页", ["头条前台应用", "顶部可输入搜索框"]),
@@ -69,7 +72,17 @@ def repair_context(state, step, reason):
     objective_id = state.get("capture_objective", "capture.delivery") if step == "capture.review" else step
     if step.startswith("products."):
         objective_id = "capture.products"
-    title, required = CAPTURE_OBJECTIVES.get(objective_id, (objective_id, []))
+    pair = CAPTURE_OBJECTIVES.get(objective_id)
+    if pair is None:
+        from .platforms import PLATFORMS
+        for platform in PLATFORMS.values():
+            fn = getattr(platform, "goal_for_step", None)
+            if callable(fn):
+                resolved = fn(objective_id)
+                if resolved is not None:
+                    pair = resolved
+                    break
+    title, required = pair if pair is not None else (objective_id, [])
     readonly = step in {"capture.review", "products.images_wait", BEFORE_SEND} or step.endswith(".results_ready") or step.startswith("layout.")
     resolutions = ["resume"]
     if step != "products.images_wait" and not step.endswith(".results_ready"):
@@ -84,7 +97,8 @@ def repair_context(state, step, reason):
         if not state.get("products_resume"):
             if state.get("entry") == "douyin-direct" and state.get("body_resume") and task and task.get("direct_submission"):
                 resolutions.append("recover.recapture-body")
-            if state.get("entry") in {"douyin", "toutiao"}:
+            from .platforms import PLATFORMS
+            if getattr(PLATFORMS.get(state.get("entry")), "REENTER_SUPPORTED", False):
                 resolutions.append("recover.reenter-answer")
             if state.get("mode") != "current":
                 resolutions.append("recover.restart-app")

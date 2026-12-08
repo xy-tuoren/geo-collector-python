@@ -51,6 +51,8 @@ def parser():
                 command.add_argument("--question", help="单题，与questions-file二选一")
                 command.add_argument("--question-index", default="", help="从1开始，逗号分隔，如1,5,12")
                 command.add_argument("--entry", nargs="+", choices=list(PLATFORMS), default=["xiaohe", "douyin"])
+                command.add_argument("--qianwen-mode", default="fast",
+                                     help="千问模式：fast（快速，默认）/ deep（思考研究）/ go（千问Go!），也支持直接传中文名")
                 command.add_argument("--capture-current-answer", action="store_true", help="只采当前回答，不输入/发送/新会话；需指定一题和一个入口")
                 command.add_argument("--learn", action="store_true", help="仅用于强制跳过内置定位、从零示教全新界面；日常及新机首次采集切勿添加")
                 command.add_argument("--output", type=Path, default=Path("captures"))
@@ -245,14 +247,18 @@ def new_run(args):
     if args.learn:
         teach.extend("page.perception." + entry for entry in args.entry)
         if not args.capture_current_answer:
+            from .platforms import PLATFORMS
             teach.extend(
-                entry + ".new_session" if entry in {"xiaohe", "doubao"} else entry + ".open_search"
+                f"{entry}.{getattr(PLATFORMS[entry], 'SESSION_STEP_KIND', 'open_search')}"
                 for entry in args.entry
             )
+    from .platforms import qianwen as _qianwen
+    qianwen_mode = _qianwen.normalize_mode(getattr(args, "qianwen_mode", "fast"))
     state = {"artifact_layout_version": 1, "goal_contract_version": CONTRACT["version"], "business_flow_version": 4,
              "status": "running", "created_at": time.time(),
              "mode": "current" if args.capture_current_answer else "batch", "serial": args.serial,
              "continue_on_error": bool(getattr(args, "continue_on_error", False)),
+             **({"qianwen_mode": qianwen_mode} if "qianwen" in args.entry else {}),
              "entries": list(dict.fromkeys(args.entry)), "questions": items, "cursor": 0,
              "rule_root": str(rule_root), "agent_requests": 0, "teach": teach,
              "tasks": [{"entry": entry, **item, "status": "pending", "phase": "start"}

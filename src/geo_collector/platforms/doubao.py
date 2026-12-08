@@ -1,9 +1,11 @@
 """Native Doubao (com.larus.nova) navigation, session verification and completion checks."""
 from __future__ import annotations
 
+import math
 import re
 
 from ..device import map_bounds
+from ..images import CaptureError
 from .common import edit, exact, label_taps, nodes, tap
 
 
@@ -11,6 +13,13 @@ ID = "doubao"
 PACKAGE = "com.larus.nova"
 REENTER_SUPPORTED = False
 ENTRY_STEP = None
+SESSION_STEP_KIND = "new_session"
+SUPPORTS_GUIDE_OVERLAY = False
+SUPPORTS_PRODUCTS = False
+NEEDS_BODY_OCR = False
+USE_NAVIGATION_SETTLE = True
+LATEST_BUBBLE_FIRST = True
+HAS_CITATION_SHEET = True
 ALLOW_UNFOCUSED_SEND_READBACK = True
 INPUT_HINTS = ("发消息|输入消息|输入问题|按住说话",)
 SEND_HINTS = ("发送",)
@@ -272,7 +281,7 @@ def reference_rows_visible(observation, viewport_physical) -> list[dict]:
     return rows
 
 
-def reference_sheet_state(observation) -> dict | None:
+def reference_sheet_state(observation, *, require_ocr: bool = True) -> dict | None:
     """Detect Doubao 16.x modal '参考资料' bottom sheet and return its scrollable viewport."""
     if observation.package != PACKAGE:
         return None
@@ -400,7 +409,7 @@ def send_defaults():
 def sent(observation, task) -> bool:
     if observation.package != PACKAGE:
         return False
-    from ..capture import answer_viewport, question_bubble
+    from ..capture_state import answer_viewport, question_bubble
     from ..images import CaptureError
     try:
         return question_bubble(observation, task["text"], answer_viewport(observation)) is not None
@@ -456,3 +465,143 @@ def can_enter_current(observation, task) -> bool:
 
 def enter_answer(engine, task, evidence_dir=None):
     return None
+
+
+def answer_viewport(observation, composer_bounds):
+    lw, lh = observation.logical_size
+    msg_list = message_list_node(observation)
+    if msg_list is None or not composer_bounds:
+        raise CaptureError("无法从豆包消息列表和输入栏确定回答视口，拒绝猜测裁剪边界")
+    mb = msg_list["bounds"]
+    # Exclude Doubao's transient right-edge RecyclerView scrollbar (~1.5% width)
+    # while keeping full content_view margins (~3% width) untouched.
+    rail = max(4, min(20, math.ceil(lw * .015)))
+    left, top = max(0, mb[0]), mb[1]
+    right = min(lw, mb[2]) - rail
+    bottom = min([lh * .96, mb[3], *(box[1] - lh * .012 for box in composer_bounds)])
+    if not 0 <= left < right <= lw or not 0 <= top < bottom <= lh or bottom - top < lh * .30:
+        raise CaptureError("豆包回答视口异常，已在滚动前停止")
+    return map_bounds((left, top, right, bottom), observation.logical_size, observation.physical_size)
+
+
+def question_bubble_mask(r, g, b):
+    return (r <= 110) & (g >= 55) & (g <= 190) & (b >= 170) & (b - r >= 80) & (b - g >= 35)
+
+
+def question_bubble_from_nodes(observation, expected, viewport, content_top, mask, bubble_ocr_fn):
+    pw, ph = observation.physical_size
+    node_candidates = [
+        node for node in observation.nodes
+        if node.get("package") in ("", PACKAGE)
+        and not node.get("class_name", "").endswith("EditText")
+        and not str(node.get("resource_id") or "").endswith((":id/input_text", ":id/title"))
+        and exact(node.get("text", "")) == expected
+    ]
+    for node in sorted(node_candidates, key=lambda n: n["bounds"][1], reverse=True):
+        box = map_bounds(node["bounds"], observation.logical_size, observation.physical_size)
+        clamped = (max(viewport[0], box[0]), box[1], min(viewport[2], box[2]), box[3])
+        if not (clamped[0] < clamped[2] and content_top < clamped[1] < clamped[3] < viewport[3]):
+            continue
+        if box[2] < pw * .80 or clamped[3] - clamped[1] < ph * .014 or clamped[3] - clamped[1] > (viewport[3] - viewport[1]) * .55:
+            continue
+        patch_blue = mask[clamped[1]:clamped[3], clamped[0]:clamped[2]]
+        if patch_blue.size and float(patch_blue.mean()) >= .40:
+            return {"bounds": tuple(map(int, clamped)), "text_bounds": tuple(map(int, clamped)),
+                    "method": "doubao_question_node_and_blue_bubble"}
+        lines = bubble_ocr_fn(observation, clamped)
+        if lines and exact("".join(str(line.get("text") or line.get("description") or "").strip() for line in lines)) == expected:
+            return {"bounds": tuple(map(int, clamped)), "text_bounds": tuple(map(int, clamped)),
+                    "method": "doubao_question_node_and_exact_ocr"}
+    return None
+
+
+def capture_viewport_adjust(observation, base):
+    pw, ph = observation.physical_size
+    top, bottom = base[1], base[3]
+    blockers = []
+    floating = floating_scroll_button_physical(observation)
+    if floating and base[1] < floating[1] < floating[3] <= base[3] + ph * .05:
+        blockers.append(floating)
+        bottom = min(bottom, floating[1] - math.ceil(pw * .01))
+    sticky_ref = sticky_reference_wrapper_physical(observation)
+    if sticky_ref and abs(sticky_ref[1] - base[1]) <= max(8, math.ceil(ph * .015)) and sticky_ref[3] < bottom - ph * .25:
+        blockers.append(sticky_ref)
+        top = max(top, sticky_ref[3] + math.ceil(pw * .005))
+    return top, bottom, blockers
+
+
+def stability_bounds(observation, viewport, navigation: bool):
+    if navigation and observation is not None:
+        avatar_bottom = onboarding_bottom_physical(observation)
+        if avatar_bottom is not None and viewport[1] < avatar_bottom < viewport[3] - (viewport[3] - viewport[1]) * .25:
+            return (viewport[0], avatar_bottom + 4, viewport[2], viewport[3])
+    return viewport
+
+
+def completion_check(observation, viewport_physical, base_loading: bool) -> tuple[bool, bool, bool]:
+    loading = base_loading or loading_visible(observation)
+    complete = answer_complete_visible(observation)
+    return loading, complete, complete
+
+
+def citation_state(observation, viewport, expected=None):
+    sheet = reference_sheet_state(observation)
+    if sheet is not None:
+        header_text = sheet["header_text"] or (expected or "参考资料")
+        canonical = exact(sheet["header_text"]) if sheet["header_text"] else (expected or "参考资料")
+        expanded = (
+            bool(sheet["rows"])
+            and any(row["index"] == 1 for row in sheet["rows"])
+            and (expected is None or sheet["header_text"] is None or expected == canonical)
+        )
+        return {
+            "present": True,
+            "expanded": bool(expanded),
+            "mode": "sheet",
+            "header": {"text": header_text, "bounds": sheet["header_bounds"] or sheet["viewport"], "canonical": canonical},
+            "sheet": sheet,
+            "method": "doubao_reference_sheet",
+        }
+    title_node = reference_title_node(observation)
+    if title_node is None:
+        return {"present": False, "expanded": False, "header": None}
+    box = map_bounds(title_node["bounds"], observation.logical_size, observation.physical_size)
+    if not viewport[1] <= box[1] <= viewport[1] + (viewport[3] - viewport[1]) * .65:
+        return {"present": False, "expanded": False, "header": None}
+    header_text = str(title_node.get("text") or "").strip()
+    canonical = exact(header_text)
+    rows = reference_rows_visible(observation, viewport)
+    expanded = (
+        bool(rows)
+        and any(row["index"] == 1 for row in rows)
+        and (expected is None or expected == canonical)
+    )
+    return {
+        "present": True,
+        "expanded": bool(expanded),
+        "mode": "inline",
+        "header": {"text": header_text, "bounds": tuple(box), "canonical": canonical},
+        "method": "doubao_reference_nodes",
+    }
+
+
+def citation_expand_spec(state):
+    if state.get("method") != "doubao_reference_nodes":
+        return None
+    defaults = (
+        {"actions": [{"type": "tap", "target": {"kind": "node", "attr": "resource_id", "value": f"{PACKAGE}:id/ll_reference_title"}}]},
+        {"actions": [{"type": "tap", "target": {"kind": "node", "attr": "resource_id", "value": f"{PACKAGE}:id/tv_reference_title"}}]},
+    )
+    return defaults, (r"参考\s*\d+\s*篇资料",)
+
+
+def citation_sheet_close_spec():
+    defaults = (
+        {"actions": [{"type": "tap", "target": {"kind": "node", "attr": "resource_id", "value": f"{PACKAGE}:id/bottom_sheet_close"}}]},
+    )
+    return (
+        defaults,
+        "关闭豆包参考资料底栏并恢复当前回答正文页；点击底栏关闭按钮，不新建会话、不切换题目",
+        (r"^(?:关闭|close)$",),
+        "toggle",
+    )

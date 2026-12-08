@@ -123,11 +123,14 @@ def parse_nodes(xml: str) -> list[dict]:
         bounds = tuple(map(int, match.groups()))
         if bounds[2] <= bounds[0] or bounds[3] <= bounds[1]:
             continue
-        nodes.append({"text": attributes.get("text", ""), "description": attributes.get("content-desc", ""),
-                      "resource_id": attributes.get("resource-id", ""), "class_name": attributes.get("class", ""),
-                      "bounds": bounds, "clickable": attributes.get("clickable") == "true",
-                      "scrollable": attributes.get("scrollable") == "true", "package": attributes.get("package", ""),
-                      "focused": attributes.get("focused") == "true", "enabled": attributes.get("enabled", "true") == "true"})
+        node = {"text": attributes.get("text", ""), "description": attributes.get("content-desc", ""),
+                "resource_id": attributes.get("resource-id", ""), "class_name": attributes.get("class", ""),
+                "bounds": bounds, "clickable": attributes.get("clickable") == "true",
+                "scrollable": attributes.get("scrollable") == "true", "package": attributes.get("package", ""),
+                "focused": attributes.get("focused") == "true", "enabled": attributes.get("enabled", "true") == "true"}
+        if attributes.get("selected") == "true":
+            node["selected"] = True
+        nodes.append(node)
     return nodes
 
 
@@ -549,10 +552,18 @@ class Device:
         size = self._guard(expected_package)
         self._device.click(*self._action_point(point, size))
 
-    def input_text(self, text, expected_package, clear=True):
+    def input_text(self, text, expected_package, clear=True, *, prefer_accessibility=False):
         if not isinstance(text, str) or not text or not isinstance(clear, bool):
             raise DeviceError("输入文本不能为空，clear必须是布尔值。")
         self._guard(expected_package)
+        if prefer_accessibility:
+            try:
+                target = self._device(className="android.widget.EditText", focused=True)
+                if getattr(target, "exists", False):
+                    target.set_text(text)
+                    return
+            except Exception:
+                pass
         original_ime = self._device.current_ime()
         primary_error = None
         try:

@@ -179,6 +179,8 @@ def _build_worker_command(
             cmd.extend(["--question", shard["questions"][0]["text"]])
         cmd.append("--entry")
         cmd.extend(shard["entries"])
+        if getattr(args, "qianwen_mode", None) and "qianwen" in shard["entries"]:
+            cmd.extend(["--qianwen-mode", str(args.qianwen_mode)])
         if device_output is None:
             raise ValueError("worker run 缺少输出目录")
         cmd.extend(["--output", str(device_output)])

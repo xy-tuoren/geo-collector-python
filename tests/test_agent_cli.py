@@ -49,7 +49,7 @@ def test_entries_query_never_initializes_a_device(monkeypatch):
     from geo_collector import device
     monkeypatch.setattr(device, "Device", lambda **kwargs: pytest.fail("entries is offline"))
     result = cli.execute(cli.parser().parse_args(["entries"]))
-    assert {item["id"] for item in result["entries"]} == {"xiaohe", "doubao", "douyin", "toutiao", "douyin-direct"}
+    assert {item["id"] for item in result["entries"]} == {"xiaohe", "doubao", "qianwen", "douyin", "toutiao", "douyin-direct"}
     assert sum(item["default_selected"] for item in result["entries"]) == 2
 
 
