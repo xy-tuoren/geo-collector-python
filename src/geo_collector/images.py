@@ -93,6 +93,29 @@ def stable(a: bytes | np.ndarray, b: bytes | np.ndarray, threshold: float = 2.0,
                for strip in np.array_split(difference, 8, axis=0) if strip.size)
 
 
+def stable_with_jitter(a: bytes, b: bytes, max_jitter: int = 3, threshold: float = 0.8) -> bool:
+    """Return True if two same-size PNG crops match within +/-max_jitter vertical WebView subpixel bounce."""
+    if stable(a, b):
+        return True
+    if max_jitter <= 0:
+        return False
+    first, second = _image(a), _image(b)
+    if first.size != second.size or first.height <= max_jitter * 4:
+        return False
+    arr_a = np.asarray(first, dtype=np.int16)
+    arr_b = np.asarray(second, dtype=np.int16)
+    for dy in range(-max_jitter, max_jitter + 1):
+        if dy == 0:
+            continue
+        slice_a = arr_a[dy:] if dy > 0 else arr_a[:dy]
+        slice_b = arr_b[:-dy] if dy > 0 else arr_b[-dy:]
+        diff = np.abs(slice_a - slice_b).mean(axis=2)
+        if all(float(strip.mean()) <= threshold and float((strip > 18).mean()) <= 0.004
+               for strip in np.array_split(diff, 8, axis=0) if strip.size):
+            return True
+    return False
+
+
 def _overlap_errors(previous: np.ndarray, current: np.ndarray, overlaps: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
     """Score every suffix/prefix alignment with an FFT and prefix sums."""
     rows, width = previous.shape

@@ -35,8 +35,10 @@ GUIDE_HINT = r"^在这里查看[「『“\"]?历史对话[」』”\"]?$"
 _BASE_COMPOSER_PLACEHOLDERS = ("输入问题", "输入消息", "发送消息", "发消息", "按住说话")
 
 
-def _platform_for(package: str):
-    from .platforms import platform_for_package
+def _platform_for(package: str, observation=None):
+    from .platforms import platform_for_observation, platform_for_package
+    if observation is not None:
+        return platform_for_observation(observation)
     return platform_for_package(package)
 
 
@@ -52,14 +54,18 @@ def _default_question_bubble_mask(r, g, b):
     )
 
 
-def _bubble_mask_for(package: str, r, g, b):
-    platform = _platform_for(package)
+def _bubble_mask_for(package: str, r, g, b, observation=None):
+    platform = _platform_for(package, observation)
+    if observation is None:
+        pkg_mask_fn = _platform_hook(platform, "package_question_bubble_mask")
+        if pkg_mask_fn is not None:
+            return pkg_mask_fn(r, g, b)
     mask_fn = _platform_hook(platform, "question_bubble_mask")
     return mask_fn(r, g, b) if mask_fn is not None else _default_question_bubble_mask(r, g, b)
 
 
 def guide_visible(observation):
-    platform = _platform_for(observation.package)
+    platform = _platform_for(observation.package, observation)
     if platform is not None and not getattr(platform, "SUPPORTS_GUIDE_OVERLAY", True):
         return False
     return any(normalized(_label(item)) == "在这里查看历史对话" for item in [*observation.nodes, *_ocr(observation)])
@@ -67,7 +73,7 @@ def guide_visible(observation):
 
 def _composer_bounds(observation):
     w, h = observation.logical_size
-    platform = _platform_for(observation.package)
+    platform = _platform_for(observation.package, observation)
     extra = getattr(platform, "COMPOSER_PLACEHOLDER_PATTERNS", ()) if platform is not None else ()
     placeholder_re = re.compile(r"^(?:" + "|".join((*_BASE_COMPOSER_PLACEHOLDERS, *extra)) + r")")
     nodes = [n for n in observation.nodes if n.get("package") in ("", observation.package)]
@@ -126,7 +132,7 @@ def answer_viewport(observation):
         raise CaptureError("历史对话引导浮层遮挡底层层级，需先关闭引导再识别回答视口")
     lw, lh = observation.logical_size
     validate_geometry(observation.logical_size, observation.physical_size)
-    platform = _platform_for(observation.package)
+    platform = _platform_for(observation.package, observation)
     custom_viewport = _platform_hook(platform, "answer_viewport")
     if custom_viewport is not None:
         return custom_viewport(observation, _composer_bounds(observation))
@@ -238,7 +244,7 @@ def question_bubble(observation, question, viewport):
         raise CaptureError("问题不能为空")
     boundary = session_boundary(observation, viewport)
     content_top = boundary[3] if boundary else viewport[1]
-    platform = _platform_for(observation.package)
+    platform = _platform_for(observation.package, observation)
     latest_first = (
         bool(getattr(platform, "LATEST_BUBBLE_FIRST", False))
         or (observation.package == "com.ss.android.ugc.aweme" and "miniapp" in observation.activity.lower())
@@ -261,7 +267,7 @@ def question_bubble(observation, question, viewport):
             return {"bounds": tuple(map(int, box)), "text_bounds": tuple(map(int, box)), "method": "learned_question_role_and_exact_ocr"}
     rgb = np.asarray(_image(observation.png), dtype=np.int16)
     r, g, b = rgb[:, :, 0], rgb[:, :, 1], rgb[:, :, 2]
-    mask = _bubble_mask_for(observation.package, r, g, b)
+    mask = _bubble_mask_for(observation.package, r, g, b, observation)
     node_matcher = _platform_hook(platform, "question_bubble_from_nodes")
     if node_matcher is not None:
         matched = node_matcher(observation, expected, viewport, content_top, mask, _bubble_ocr)
@@ -327,7 +333,7 @@ def latest_user_bubble(observation, viewport):
     """
     rgb = np.asarray(_image(observation.png), dtype=np.int16)
     r, g, b = rgb[:, :, 0], rgb[:, :, 1], rgb[:, :, 2]
-    mask = _bubble_mask_for(observation.package, r, g, b)
+    mask = _bubble_mask_for(observation.package, r, g, b, observation)
     left, top, right, bottom = map(int, viewport)
     area = mask[top:bottom, left:right]
     width, height = right - left, bottom - top
@@ -444,7 +450,7 @@ def capture_viewport(observation, base):
     """Exclude verified floating scroll buttons while retaining original pixels."""
     top, bottom = base[1], base[3]
     blockers = []
-    platform = _platform_for(observation.package)
+    platform = _platform_for(observation.package, observation)
     adjust_fn = _platform_hook(platform, "capture_viewport_adjust")
     if adjust_fn is not None:
         adj_top, adj_bottom, adj_blockers = adjust_fn(observation, base)
@@ -641,7 +647,7 @@ def _collapsed_reference_preview(observation, header, lines):
 
 
 def _citation_sheet_state(observation, *, require_ocr: bool = True):
-    platform = _platform_for(observation.package)
+    platform = _platform_for(observation.package, observation)
     if platform is None or not getattr(platform, "HAS_CITATION_SHEET", False):
         return None
     fn = _platform_hook(platform, "reference_sheet_state")
@@ -669,7 +675,7 @@ def citation_state(observation, viewport, expected=None):
         return {"present": True, "expanded": bool(rows) and (bibliography or source) and (expected is None or expected == canonical)
                 and not _collapsed_reference_preview(observation, {**header, "canonical": canonical}, lines),
                 "header": {**header, "canonical": canonical}, "method": "learned_roles_with_visible_reference_text"}
-    platform = _platform_for(observation.package)
+    platform = _platform_for(observation.package, observation)
     custom_citation = _platform_hook(platform, "citation_state")
     if custom_citation is not None:
         return custom_citation(observation, viewport, expected)

@@ -1,0 +1,374 @@
+"""Unit tests for Baidu Wenxin (baidu-wenxin) and Baidu Health (baidu-health) platforms."""
+from __future__ import annotations
+
+from io import BytesIO
+from pathlib import Path
+
+import numpy as np
+from PIL import Image
+
+from geo_collector.capture_state import answer_viewport, citation_state, question_bubble
+from geo_collector.cli import parser
+from geo_collector.device import Observation
+from geo_collector.extract import extract_task
+from geo_collector.images import stable, stable_with_jitter
+from geo_collector.platforms import PLATFORMS, baidu_common, baidu_health, baidu_wenxin, platform_for_observation
+from geo_collector.platforms.common import edits
+from geo_collector.rules import locate, validate_recipe
+from geo_collector.storage import write_json
+
+PKG = "com.baidu.searchbox"
+
+
+def _png_bytes(width=1080, height=2400, *, fill=(255, 255, 255), rects=()) -> bytes:
+    img = Image.new("RGB", (width, height), fill)
+    px = img.load()
+    for (l, t, r, b), color in rects:
+        for y in range(max(0, t), min(height, b)):
+            for x in range(max(0, l), min(width, r)):
+                px[x, y] = color
+    buf = BytesIO()
+    img.save(buf, format="PNG")
+    return buf.getvalue()
+
+
+def _node(cls="android.widget.TextView", *, text="", desc="", rid="", bounds=(0, 0, 100, 50), clickable=False, focused=False, package=PKG):
+    return {
+        "package": package,
+        "class_name": cls,
+        "text": text,
+        "description": desc,
+        "resource_id": rid,
+        "bounds": list(bounds),
+        "clickable": clickable,
+        "scrollable": False,
+        "focused": focused,
+        "enabled": True,
+    }
+
+
+def _obs(nodes, *, png=None, texts=(), activity="com.baidu.browser.search.LightSearchActivity"):
+    return Observation(
+        png=png if png is not None else _png_bytes(),
+        xml="<hierarchy/>",
+        package=PKG,
+        activity=activity,
+        logical_size=(1080, 2400),
+        physical_size=(1080, 2400),
+        version="15.87.0.10",
+        nodes=nodes,
+        texts=list(texts),
+    )
+
+
+def _wenxin_base_nodes(edit_text="问我问题或按住说话", *, with_send=False, keyboard_up=False, extra=()):
+    ed_bounds = (51, 1186, 977, 1242) if keyboard_up else (139, 2188, 835, 2247)
+    base = [
+        _node("android.widget.TextView", text="文心助手", bounds=(153, 115, 337, 176)),
+        _node("android.widget.ImageView", desc="newChat", bounds=(887, 119, 940, 172), clickable=True),
+        _node("android.widget.ImageView", desc="close", bounds=(986, 119, 1039, 172), clickable=True),
+        _node("android.webkit.WebView", text="百度文心助手", bounds=(0, 197, 1080, 2012)),
+        _node("android.widget.TextView", text="对话", bounds=(114, 2051, 184, 2101)),
+        _node("android.widget.EditText", text=edit_text, bounds=ed_bounds, clickable=True, focused=keyboard_up),
+    ]
+    if with_send:
+        if keyboard_up:
+            # Include tiny clear 'x' AND actual send arrow below-right to verify send button wins.
+            base.append(_node("android.widget.ImageView", bounds=(977, 1192, 1035, 1230), clickable=True))
+            base.append(_node("android.widget.ImageView", bounds=(951, 1272, 1041, 1362), clickable=True))
+        else:
+            base.append(_node("android.widget.ImageView", bounds=(937, 2173, 1027, 2263), clickable=True))
+    base.extend(extra)
+    return base
+
+
+def _health_base_nodes(edit_text="发消息或按住说话...", *, generating=False, keyboard_up=False, extra=()):
+    if generating:
+        ed_bounds = (137, 2179, 934, 2235)
+    elif keyboard_up:
+        ed_bounds = (51, 1186, 977, 1242)
+    else:
+        ed_bounds = (137, 2179, 833, 2235)
+    base = [
+        _node("android.webkit.WebView", text="文心健康管家", bounds=(0, 0, 1080, 2355)),
+        _node("android.widget.TextView", text="文心健康管家", bounds=(125, 99, 389, 157)),
+        _node("android.widget.TextView", text="内容由AI生成", bounds=(125, 157, 278, 193)),
+        _node("android.widget.ImageView", bounds=(784, 120, 836, 172), clickable=True),
+        _node("android.widget.ImageView", bounds=(886, 120, 938, 172), clickable=True),
+        _node("android.widget.ImageView", desc="close", bounds=(986, 119, 1039, 172), clickable=True),
+        _node("android.widget.TextView", text="问真人医生", bounds=(110, 2040, 293, 2088), clickable=True),
+        _node("android.widget.EditText", text=edit_text, bounds=ed_bounds, clickable=True, focused=keyboard_up),
+    ]
+    if generating:
+        base.append(_node("android.widget.ImageView", bounds=(934, 2159, 1030, 2255), clickable=True))
+    elif keyboard_up:
+        base.append(_node("android.widget.TextView", text="发送", bounds=(876, 1266, 1030, 1358), clickable=True))
+    else:
+        base.append(_node("android.widget.ImageView", bounds=(842, 2171, 914, 2243), clickable=True))
+        base.append(_node("android.widget.ImageView", bounds=(940, 2162, 1030, 2252), clickable=True))
+    base.extend(extra)
+    return base
+
+
+def test_baidu_entries_registered_and_cli_accepts_both(tmp_path):
+    assert "baidu-wenxin" in PLATFORMS
+    assert "baidu-health" in PLATFORMS
+    args = parser().parse_args(["run", "--entry", "baidu-wenxin", "baidu-health", "--question", "嗓子痛吃什么药", "--output", str(tmp_path)])
+    assert args.entry == ["baidu-wenxin", "baidu-health"]
+
+
+def test_platform_for_observation_disambiguates_shared_baidu_package():
+    wenxin_obs = _obs(_wenxin_base_nodes())
+    health_obs = _obs(_health_base_nodes())
+    assert platform_for_observation(wenxin_obs) is baidu_wenxin
+    assert platform_for_observation(health_obs) is baidu_health
+
+
+def test_edits_ignores_ime_overlay_edittext():
+    obs = _obs(
+        _health_base_nodes(keyboard_up=True)
+        + [_node("android.widget.EditText", text="ime", bounds=(612, 1408, 956, 1473), package="com.baidu.input_mi")]
+    )
+    found = edits(obs, "baidu-health")
+    assert len(found) == 1
+    assert found[0]["package"] == PKG
+
+
+def test_wenxin_send_defaults_targets_arrow_button_not_clear_x(tmp_path):
+    obs_kbd = _obs(_wenxin_base_nodes(edit_text="嗓子痛吃什么药", with_send=True, keyboard_up=True))
+    recipes = baidu_wenxin.send_defaults()(obs_kbd)
+    assert recipes
+    validate_recipe(recipes[0])
+    pt = locate(recipes[0]["actions"][0]["target"], obs_kbd, tmp_path)
+    assert 950 <= pt[0] <= 1042 and 1270 <= pt[1] <= 1365
+
+    obs_collapsed = _obs(_wenxin_base_nodes(edit_text="嗓子痛吃什么药", with_send=True, keyboard_up=False))
+    recipes2 = baidu_wenxin.send_defaults()(obs_collapsed)
+    pt2 = locate(recipes2[0]["actions"][0]["target"], obs_collapsed, tmp_path)
+    assert 935 <= pt2[0] <= 1030 and 2170 <= pt2[1] <= 2265
+
+
+def test_wenxin_placeholder_loading_completion_and_bubble():
+    obs_idle_followup = _obs(_wenxin_base_nodes(
+        edit_text="有哪些中成药可以缓解嗓子痛",
+        with_send=False,
+        extra=[
+            _node("android.widget.TextView", text="下午好！想和我聊点什么？", bounds=(112, 296, 1034, 373)),
+            _node("android.widget.TextView", text="图生图", bounds=(1069, 562, 1080, 626)),
+            _node("android.widget.TextView", text="资讯：我国进口增速五年最快", bounds=(33, 1231, 731, 1368)),
+        ],
+    ))
+    assert baidu_wenxin.is_placeholder_text(obs_idle_followup, "有哪些中成药可以缓解嗓子痛")
+    assert baidu_wenxin.clean_session(obs_idle_followup)
+
+    obs_loading = _obs(_wenxin_base_nodes(extra=[_node("android.widget.TextView", text="停止回答", bounds=(420, 560, 660, 640))]))
+    assert baidu_wenxin.loading_visible(obs_loading)
+    assert not baidu_wenxin.answer_complete_visible(obs_loading)
+
+    obs_done = _obs(_wenxin_base_nodes(extra=[
+        _node("android.widget.Button", desc="语音播报", bounds=(44, 683, 192, 752), clickable=True),
+        _node("android.widget.Button", desc="复制", bounds=(211, 675, 299, 760), clickable=True),
+        _node("android.widget.Button", desc="分享", bounds=(321, 675, 409, 760), clickable=True),
+        _node("android.widget.Button", desc="重答", bounds=(948, 675, 1034, 760), clickable=True),
+    ]))
+    assert baidu_wenxin.answer_complete_visible(obs_done)
+    assert not baidu_wenxin.clean_session(obs_done)
+
+    # Question bubble matching via node + lavender-blue bubble pixels
+    png = _png_bytes(rects=[((470, 320, 1020, 440), (237, 243, 255))])
+    obs_q = _obs(_wenxin_base_nodes(extra=[_node("android.widget.TextView", text="嗓子痛吃什么药", bounds=(500, 340, 998, 420))]), png=png)
+    vp = answer_viewport(obs_q)
+    qb = question_bubble(obs_q, "嗓子痛吃什么药", vp)
+    assert qb is not None
+    assert qb["method"] == "baidu_wenxin_question_node_and_bubble"
+
+
+def test_health_loading_completion_newchat_and_citation_sheet(tmp_path):
+    obs_clean = _obs(_health_base_nodes(extra=[_node("android.widget.TextView", text="你可以这样问：", bounds=(30, 756, 1080, 794))]))
+    assert baidu_health.answer_ready(obs_clean)
+    assert not baidu_health.loading_visible(obs_clean)
+    assert baidu_health.clean_session(obs_clean)
+
+    # New-chat icon sits left of close
+    nc_recipes = baidu_health._new_chat_defaults(obs_clean)
+    pt = locate(nc_recipes[0]["actions"][0]["target"], obs_clean, tmp_path)
+    assert 880 <= pt[0] <= 945 and 115 <= pt[1] <= 178
+
+    obs_gen = _obs(_health_base_nodes(generating=True))
+    assert baidu_health.loading_visible(obs_gen)
+
+    obs_done = _obs(_health_base_nodes(extra=[
+        _node("android.widget.Image", text="shareNew", bounds=(302, 1837, 352, 1886)),
+        _node("android.widget.Image", text="more", bounds=(396, 1820, 478, 1903)),
+        _node("android.widget.TextView", text="问真人医生", bounds=(789, 1842, 981, 1883)),
+    ]))
+    assert baidu_health.answer_complete_visible(obs_done)
+
+    # Trigger node for '参考3篇权威文献'
+    obs_ref_trigger = _obs(_health_base_nodes(extra=[
+        _node("android.widget.TextView", text="参考3篇权威文献", bounds=(134, 464, 467, 511)),
+    ]))
+    vp = answer_viewport(obs_ref_trigger)
+    cstate = citation_state(obs_ref_trigger, vp)
+    assert cstate["present"] and not cstate["expanded"] and cstate["mode"] == "sheet_trigger"
+
+    # Modal '参考资料' bottom sheet detection (dimmed top + pure white bottom + OCR)
+    sheet_png = _png_bytes(rects=[((0, 0, 1080, 580), (125, 130, 132)), ((0, 580, 1080, 2400), (255, 255, 255))])
+    obs_sheet = _obs(
+        _health_base_nodes(extra=[_node("android.widget.TextView", text="参考3篇权威文献", bounds=(134, 464, 467, 511))]),
+        png=sheet_png,
+        texts=[
+            {"text": "参考资料", "confidence": 0.99, "bounds": [45, 622, 240, 678]},
+            {"text": "1.", "confidence": 0.98, "bounds": [42, 780, 82, 825]},
+            {"text": "说明书", "confidence": 0.97, "bounds": [98, 780, 200, 825]},
+            {"text": "布洛芬混悬液", "confidence": 0.99, "bounds": [218, 780, 520, 825]},
+        ],
+    )
+    sheet_state = citation_state(obs_sheet, vp, "参考3篇权威文献")
+    assert sheet_state["present"] and sheet_state["expanded"] and sheet_state["mode"] == "sheet"
+    # Close spec must tap X/backdrop and NEVER use back
+    close_defaults_fn, _, _, _ = baidu_health.citation_sheet_close_spec()
+    close_recipes = close_defaults_fn(obs_sheet)
+    assert all(a["type"] != "back" for rec in close_recipes for a in rec["actions"])
+    close_pt = locate(close_recipes[0]["actions"][0]["target"], obs_sheet, tmp_path)
+    assert close_pt[0] > 950 and 600 <= close_pt[1] <= 700
+
+
+def test_extract_baidu_wenxin_and_baidu_health(tmp_path):
+    run_dir = tmp_path / "run"
+
+    # 1) baidu-wenxin: XML body extraction + inline tool citations + follow-up suggestion trimming
+    wx_cap = run_dir / "调试产物" / "baidu-wenxin" / "001" / "capture-wx"
+    wx_step = wx_cap / "001-body-first-frame"
+    wx_step.mkdir(parents=True)
+    write_json(wx_step / "observation.json", {
+        "package": PKG,
+        "logical_size": [1080, 2400],
+        "physical_size": [1080, 2400],
+        "nodes": _wenxin_base_nodes(extra=[
+            _node("android.widget.TextView", text="使用工具", bounds=(44, 210, 228, 260)),
+            _node("android.widget.TextView", text="百度健康", bounds=(288, 210, 473, 260)),
+            _node("android.view.View", text="1.布洛芬混悬液_用法用量-百度健康", bounds=(104, 300, 1034, 360)),
+            _node("android.widget.TextView", text="布洛芬混悬液仅适用于6个月以上儿童，需按体重严格控制剂量。", bounds=(44, 420, 1020, 520)),
+            _node("android.widget.Button", desc="复制", bounds=(211, 675, 299, 760), clickable=True),
+            _node("android.widget.TextView", text="布洛芬混悬液儿童吃多久见效", bounds=(44, 880, 700, 940)),
+        ]),
+        "texts": [],
+    })
+    write_json(run_dir / "调试产物" / "baidu-wenxin" / "001" / "answer.json", {
+        "capture_dir": str(wx_cap),
+        "citations_found": False,
+        "citations_expanded": False,
+        "frame_viewports": [{"viewport_physical": [0, 200, 1060, 2000]}],
+        "seams": [],
+    })
+    wx_rec = extract_task(run_dir, {"entry": "baidu-wenxin", "index": 1, "text": "布洛芬混悬液儿童怎么吃", "status": "complete", "outcome": "captured"})
+    assert wx_rec["answer_source"] == "xml"
+    assert "6个月以上儿童" in wx_rec["answer_text"]
+    assert "儿童吃多久见效" not in wx_rec["answer_text"]
+    assert wx_rec["citations_found"] is True
+    assert wx_rec["citations_count"] == 1
+    assert "布洛芬混悬液_用法用量-百度健康" in wx_rec["citations"][0]["title"]
+
+    # 2) baidu-health: XML body + OCR 参考资料 sheet citation merging
+    hl_cap = run_dir / "调试产物" / "baidu-health" / "001" / "capture-hl"
+    hl_sheet = hl_cap / "001-citation-sheet-first"
+    hl_body = hl_cap / "002-body-first-frame"
+    hl_sheet.mkdir(parents=True)
+    hl_body.mkdir(parents=True)
+    write_json(hl_sheet / "observation.json", {
+        "package": PKG,
+        "logical_size": [1080, 2400],
+        "physical_size": [1080, 2400],
+        "nodes": _health_base_nodes(extra=[_node("android.widget.TextView", text="参考2篇权威文献", bounds=(134, 464, 467, 511))]),
+        "texts": [
+            {"text": "参考资料", "confidence": 0.99, "bounds": [45, 622, 240, 678]},
+            {"text": "1.", "confidence": 0.98, "bounds": [42, 780, 82, 825]},
+            {"text": "说明书", "confidence": 0.97, "bounds": [98, 780, 200, 825]},
+            {"text": "布洛芬混悬液", "confidence": 0.99, "bounds": [218, 780, 520, 825]},
+            {"text": "2. 指南", "confidence": 0.98, "bounds": [36, 931, 189, 983]},
+            {"text": "急性上呼吸道感染基层合理用药指南", "confidence": 0.99, "bounds": [177, 930, 926, 983]},
+        ],
+    })
+    write_json(hl_body / "observation.json", {
+        "package": PKG,
+        "logical_size": [1080, 2400],
+        "physical_size": [1080, 2400],
+        "nodes": _health_base_nodes(extra=[
+            _node("android.widget.TextView", text="参考2篇权威文献", bounds=(134, 464, 467, 511)),
+            _node("android.widget.TextView", text="布洛芬混悬液儿童用量按年龄和体重对照说明书取量，不能凭感觉倒。", bounds=(68, 550, 1012, 720)),
+        ]),
+        "texts": [],
+    })
+    write_json(run_dir / "调试产物" / "baidu-health" / "001" / "answer.json", {
+        "capture_dir": str(hl_cap),
+        "citations_found": True,
+        "citations_expanded": True,
+        "citation_sheet": {
+            "header": "参考2篇权威文献",
+            "method": "baidu_health_reference_sheet",
+            "frame_viewports": [{"viewport_physical": [0, 740, 1068, 2300]}],
+        },
+        "frame_viewports": [{"viewport_physical": [0, 200, 1060, 1960]}],
+        "seams": [],
+    })
+    hl_rec = extract_task(run_dir, {"entry": "baidu-health", "index": 1, "text": "布洛芬混悬液儿童怎么吃", "status": "complete", "outcome": "captured"})
+    assert hl_rec["answer_source"] == "xml"
+    assert "对照说明书取量" in hl_rec["answer_text"]
+    assert hl_rec["citations_count"] == 2
+    assert hl_rec["citations"][0] == {"index": 1, "title": "布洛芬混悬液", "tag": "说明书"}
+    assert hl_rec["citations"][1] == {"index": 2, "title": "急性上呼吸道感染基层合理用药指南", "tag": "指南"}
+
+
+def test_stable_with_jitter_absorbs_1px_webview_bounce_but_rejects_real_scroll():
+    a = _png_bytes(200, 400, rects=[((20, 80, 180, 96), (20, 20, 20)), ((20, 200, 180, 216), (20, 20, 20))])
+    b_1px = _png_bytes(200, 400, rects=[((20, 81, 180, 97), (20, 20, 20)), ((20, 201, 180, 217), (20, 20, 20))])
+    b_scroll = _png_bytes(200, 400, rects=[((20, 50, 180, 66), (20, 20, 20)), ((20, 170, 180, 186), (20, 20, 20))])
+    assert not stable(a, b_1px)
+    assert stable_with_jitter(a, b_1px, max_jitter=3)
+    assert not stable_with_jitter(a, b_scroll, max_jitter=3)
+
+
+def test_extract_baidu_wenxin_inline_shopping_drug_cards(tmp_path):
+    run_dir = tmp_path / "run"
+    cap = run_dir / "调试产物" / "baidu-wenxin" / "010" / "capture-shop"
+    step = cap / "001-body-first-frame"
+    step.mkdir(parents=True)
+    write_json(step / "observation.json", {
+        "package": PKG,
+        "logical_size": [1080, 2400],
+        "physical_size": [1080, 2400],
+        "nodes": _wenxin_base_nodes(extra=[
+            _node("android.widget.TextView", text="你可以查看下方的购药卡片，选择合适规格的药品。", bounds=(44, 653, 1034, 818)),
+            _node("android.widget.TextView", text="[今来芬布得]布洛芬缓释胶囊 0.3g*20粒/盒[长春海外制药]止痛药", bounds=(354, 881, 1001, 931)),
+            _node("android.widget.TextView", text="￥", bounds=(354, 956, 398, 1011)),
+            _node("android.widget.TextView", text="9", bounds=(390, 942, 423, 1013)),
+            _node("android.widget.TextView", text=".9", bounds=(420, 956, 459, 1011)),
+            _node("android.widget.TextView", text="已售2.3万件", bounds=(363, 1022, 550, 1071)),
+            _node("android.widget.TextView", text="非常大药房旗舰店", bounds=(354, 1093, 1001, 1134)),
+            _node("android.widget.TextView", text="[感康]布洛芬缓释胶囊 0.3g*12粒 官方旗舰店", bounds=(354, 1189, 1001, 1239)),
+            _node("android.widget.TextView", text="￥", bounds=(354, 1264, 398, 1319)),
+            _node("android.widget.TextView", text="7", bounds=(390, 1250, 423, 1321)),
+            _node("android.widget.TextView", text=".5", bounds=(420, 1264, 459, 1319)),
+            _node("android.widget.TextView", text="已售334件", bounds=(363, 1330, 528, 1379)),
+            _node("android.widget.TextView", text="广云堂大药房", bounds=(354, 1401, 1001, 1445)),
+        ]),
+        "texts": [],
+    })
+    write_json(run_dir / "调试产物" / "baidu-wenxin" / "010" / "answer.json", {
+        "capture_dir": str(cap),
+        "citations_found": False,
+        "citations_expanded": False,
+        "frame_viewports": [{"viewport_physical": [0, 200, 1060, 2000]}],
+        "seams": [],
+    })
+    rec = extract_task(run_dir, {"entry": "baidu-wenxin", "index": 10, "text": "布洛芬缓释胶囊痛经吃几粒哪里能买到", "status": "complete", "outcome": "captured"})
+    assert rec["has_product_card"] is True
+    assert rec["product_card_mode"] == "inline"
+    assert rec["product_card_count"] == 2
+    assert rec["product_cards"][0]["brand"] == "今来芬布得"
+    assert rec["product_cards"][0]["price"] == "¥9.9"
+    assert rec["product_cards"][0]["summary"] == "非常大药房旗舰店"
+    assert rec["product_cards"][1]["brand"] == "感康"
+    assert rec["product_cards"][1]["price"] == "¥7.5"
+    assert "非常大药房旗舰店" not in rec["answer_text"]

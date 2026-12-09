@@ -59,6 +59,11 @@ def edits(observation, entry):
         exact_id = [node for node in nodes(observation) if node.get("resource_id") == "com.larus.nova:id/input_text"]
         if exact_id:
             return exact_id
+    if entry in {"baidu-wenxin", "baidu-health"}:
+        return [
+            node for node in nodes(observation)
+            if node.get("package") == "com.baidu.searchbox" and node.get("class_name", "").endswith("EditText")
+        ]
     return [node for node in nodes(observation) if node.get("class_name", "").endswith("EditText")]
 
 

@@ -68,7 +68,7 @@ from .capture_verify import verify_capture_images, verify_direct_capture_identit
 from .carousels import ProductCarousels, product_carousels
 from .device import physical_to_logical, validate_geometry
 from .goals import role_nodes
-from .images import CaptureError, _image, compose, crop, image_size, match_overlap, match_product_overlap, stable
+from .images import CaptureError, _image, compose, crop, image_size, match_overlap, match_product_overlap, stable, stable_with_jitter
 from .recovery import load_observation, save_observation
 from .storage import read_json, write_json
 
@@ -122,7 +122,12 @@ class AnswerCapture:
         self._last = None
 
     def _platform(self):
-        from .platforms import platform_for_package
+        from .platforms import PLATFORMS, platform_for_observation, platform_for_package
+        entry = self.engine.state.get("entry") if hasattr(self.engine, "state") else None
+        if entry in PLATFORMS and getattr(PLATFORMS[entry], "PACKAGE", None) == self.package:
+            return PLATFORMS[entry]
+        if self._last is not None and getattr(self._last, "package", None) == self.package:
+            return platform_for_observation(self._last)
         return platform_for_package(self.package)
 
     def _hook(self, name: str):
@@ -376,12 +381,16 @@ class AnswerCapture:
             current = next_current
         raise CaptureError("回答视口持续变化，无法取得稳定无损帧")
 
-    def _swipe_in(self, bounds, direction, fraction=.43, alternate=False, *, duration=.32):
+    def _swipe_in(self, bounds, direction, fraction=.43, alternate=False, *, duration=None):
         left, top, right, bottom = bounds
         height = bottom - top
+        platform = self._platform()
+        if duration is None:
+            duration = float(getattr(platform, "DEFAULT_SWIPE_DURATION", .32))
+        x_primary, x_alt = getattr(platform, "SWIPE_X_FRACTIONS", (.86, .90))
         # Stay in the right margin away from centered links/cards/long-press text,
         # while staying safely inside Android's edge back-gesture zone (<= 0.90).
-        x = left + (right - left) * (.90 if alternate else .86)
+        x = left + (right - left) * (x_alt if alternate else x_primary)
         distance = height * min(.70, max(.05, fraction))
         start_y = top + height * .82 if direction == "down" else top + height * .16
         end_y = start_y - distance if direction == "down" else start_y + distance
@@ -390,7 +399,7 @@ class AnswerCapture:
         self.device.swipe((x * lw / pw, start_y * lh / ph), (x * lw / pw, end_y * lh / ph), duration=duration, expected_package=self.package)
         return distance
 
-    def _swipe(self, direction, fraction=.43, alternate=False, *, duration=.32):
+    def _swipe(self, direction, fraction=.43, alternate=False, *, duration=None):
         return self._swipe_in(self.viewport, direction, fraction, alternate, duration=duration)
 
     def _stride(self, seams):
@@ -1654,7 +1663,11 @@ class AnswerCapture:
             observed_at = self._save("scroll", after)
             current_bounds, _ = capture_viewport(current, self.viewport)
             after_bounds, frame_info = capture_viewport(after, self.viewport)
-            if current_bounds == after_bounds and stable(crop(current.png, current_bounds), crop(after.png, after_bounds)):
+            jitter = int(getattr(self._platform(), "SCROLL_END_JITTER_PX", 0))
+            if current_bounds == after_bounds and (
+                stable_with_jitter(crop(current.png, current_bounds), crop(after.png, after_bounds), max_jitter=jitter)
+                if jitter > 0 else stable(crop(current.png, current_bounds), crop(after.png, after_bounds))
+            ):
                 # A read-only resume comparison is not an end-of-scroll probe.
                 unchanged += int(distance is not None)
                 current = after

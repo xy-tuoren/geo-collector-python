@@ -18,11 +18,12 @@ from .platforms import PLATFORMS
 from .storage import read_json
 
 _ZERO_WIDTH_RE = re.compile(r"[\u200b\u200c\u200d\ufeff]")
+_PUA_ONLY_RE = re.compile(r"^[\ue000-\uf8ff\s]+$")
 _WHITESPACE_RE = re.compile(r"\s+")
 _NORM_DEDUPE_RE = re.compile(r"[\s·・\.…\-—_:：,，。!！?？()（）\[\]【】]+")
 _CLOCK_RE = re.compile(r"^\d{1,2}:\d{2}(?:\s+.*)?$")
-_NUMBERED_CITATION_RE = re.compile(r"^(\d{1,2})\.\s*(.+)$")
-_CITATION_HEADER_RE = re.compile(r"^参考(?:了)?\s*\d+\s*篇.*|^参考(?:资料|来源|文献)(?:\s*[（(]\d+[)）])?$")
+_NUMBERED_CITATION_RE = re.compile(r"^(\d{1,2})\s*[.、．]\s*(.*)$")
+_CITATION_HEADER_RE = re.compile(r"^参考(?:了)?\s*\d+\s*篇.*|^参考(?:资料|来源|文献)(?:\s*[（(]\d+[)）])?$|^搜索全网\s*\d+\s*篇资料$")
 _CITATION_COUNT_RE = re.compile(r"(?:参考(?:了)?\s*(\d+)\s*篇(?:[^0-9]+(\d+)\s*篇)?|参考(?:资料|来源|文献)\s*[（(](\d+)[)）])")
 _PRODUCT_HEADING_RE = re.compile(r"^(?:参考|推荐|全部)药品(?:\s*[（(]?[0-9]+(?:种|个|款)[)）]?)?$")
 _PRODUCT_CTA_RE = re.compile(r"^(?:去?购买|药物指南|查看说明书|查看全部药品|全部药品|更多药品)$")
@@ -34,6 +35,36 @@ _CHROME_EXACT = {
     "AI医生",
     "千问",
     "豆包",
+    "文心助手",
+    "百度文心助手",
+    "文心健康管家",
+    "内容由AI生成",
+    "使用工具",
+    "百度健康",
+    "health_icon",
+    "问真人医生",
+    "拍视频",
+    "答题得现金",
+    "涨知识领福利",
+    "对话",
+    "AI生视频",
+    "双12问文心",
+    "拍题答疑",
+    "问我问题或按住说话",
+    "发消息或按住说话...",
+    "发消息或按住说话",
+    "shareNew",
+    "more",
+    "butlerIcon",
+    "1条新内容",
+    "表格",
+    "tableCopy",
+    "tablePreview",
+    "•",
+    "确定",
+    "下拉加载历史对话",
+    "重答",
+    "听",
     "不选择咨询人",
     "不选择咨询人，随便聊聊",
     "本人",
@@ -81,7 +112,7 @@ _CHROME_PREFIXES = (
     "以上内容由AI生成",
     "在这里查看",
 )
-_CITATION_TAG_RE = re.compile(r"^(?:人卫社|药监局|权威论著|临床指南|指南|科普|期刊|共识|百科|医学文献)$")
+_CITATION_TAG_RE = re.compile(r"^(?:人卫社|药监局|权威论著|临床指南|指南|科普|期刊|共识|百科|医学文献|说明书|药品说明书)$")
 _FOLLOWUP_PROMPT_RE = re.compile(r"^以上来自小荷医典问答")
 
 
@@ -107,6 +138,10 @@ def _norm_dedupe(text: str) -> str:
 def _is_chrome(text: str) -> bool:
     stripped = normalize_question(text)
     if not stripped:
+        return True
+    if _PUA_ONLY_RE.fullmatch(stripped):
+        return True
+    if stripped.startswith(("new_guide_", "SourceCapHeader", "vita_groupIcon")):
         return True
     if stripped in _CHROME_EXACT:
         return True
@@ -228,11 +263,16 @@ def _xml_leaf_text_nodes(
                 continue
         raw.append({"text": txt, "bounds": b, "pbounds": pb, "node": node})
 
-    # Drop container nodes whose bounds strictly wrap a smaller text node with overlapping content.
+    # Drop container nodes whose bounds strictly wrap a smaller text node with overlapping content
+    # (or known layout/WebView wrappers). Disjoint sibling overlays (e.g. collapsed WebView tool drawers
+    # or inline bold View spans) are preserved.
     leaves: list[dict[str, Any]] = []
     for i, item in enumerate(raw):
         b = item["bounds"]
         area = (b[2] - b[0]) * (b[3] - b[1])
+        cls = str(item["node"].get("class_name") or "")
+        item_norm = _norm_dedupe(item["text"])
+        is_container_cls = cls.endswith(("Layout", "ViewGroup", "RecyclerView", "ScrollView", "WebView"))
         is_container = False
         for j, other in enumerate(raw):
             if i == j:
@@ -240,8 +280,10 @@ def _xml_leaf_text_nodes(
             ob = other["bounds"]
             oarea = (ob[2] - ob[0]) * (ob[3] - ob[1])
             if oarea < area and _box_contains(b, ob):
-                is_container = True
-                break
+                other_norm = _norm_dedupe(other["text"])
+                if is_container_cls or (other_norm and item_norm and other_norm in item_norm):
+                    is_container = True
+                    break
         if not is_container:
             leaves.append(item)
     # Deduplicate identical bounds + text (common in WebView accessibility trees).
@@ -414,6 +456,102 @@ def _extract_drawer_cards(
     return cards
 
 
+def _extract_baidu_shop_cards(xml_leaves: list[dict[str, Any]], pw: float, ph: float) -> list[dict[str, Any]]:
+    """Extract Baidu Wenxin inline pharmacy shopping cards (right-of-thumbnail title + ￥price + sales/store)."""
+    right_nodes = [
+        item for item in xml_leaves
+        if item["pbounds"][0] >= pw * 0.25 and item["pbounds"][2] <= pw * 0.98
+    ]
+    # Anchor each card on its currency symbol ('￥' / '¥') that is followed by a positive price number on the same row.
+    price_anchors: list[tuple[float, float, str]] = []
+    for item in right_nodes:
+        txt = item["text"]
+        if txt not in {"￥", "¥"} and not re.fullmatch(r"[￥¥]\s*\d+(?:\.\d+)?", txt):
+            continue
+        pb = item["pbounds"]
+        cy = (pb[1] + pb[3]) / 2
+        if txt in {"￥", "¥"}:
+            parts = sorted(
+                (
+                    (other["pbounds"][0], other["text"])
+                    for other in right_nodes
+                    if other["pbounds"][0] >= pb[2] - pw * 0.02
+                    and other["pbounds"][0] <= pb[2] + pw * 0.16
+                    and abs(((other["pbounds"][1] + other["pbounds"][3]) / 2) - cy) <= ph * 0.018
+                    and re.fullmatch(r"\d+|\.\d+|\d+\.\d+", other["text"])
+                ),
+                key=lambda pair: pair[0],
+            )
+            price_str = ("¥" + "".join(p for _, p in parts)) if parts else ""
+        else:
+            price_str = "¥" + re.sub(r"^[￥¥]\s*", "", txt)
+        if not price_str or re.fullmatch(r"¥0+(?:\.0+)?", price_str):
+            # Skip '免费咨询 ¥0' doctor cards.
+            continue
+        price_anchors.append((pb[1], pb[3], price_str))
+
+    if not price_anchors:
+        return []
+    price_anchors.sort(key=lambda x: x[0])
+    cards: list[dict[str, Any]] = []
+    for idx, (py1, py2, price_str) in enumerate(price_anchors):
+        prev_y = price_anchors[idx - 1][1] if idx > 0 else py1 - ph * 0.08
+        next_y = price_anchors[idx + 1][0] if idx + 1 < len(price_anchors) else py2 + ph * 0.12
+        # Title sits directly above the price row (within ~6% screen height).
+        title_candidates = [
+            item for item in right_nodes
+            if max(prev_y, py1 - ph * 0.065) <= item["pbounds"][1] < py1
+            and len(_norm_dedupe(item["text"])) >= 4
+            and not re.match(r"^(?:已售|满\d|假一赔十|免费咨询|去咨询)", item["text"])
+        ]
+        if not title_candidates:
+            continue
+        title_item = max(title_candidates, key=lambda x: x["pbounds"][1])
+        raw_title = title_item["text"]
+        # Sales / promo tags + store name sit directly below the price row.
+        below = [
+            item for item in right_nodes
+            if py2 - 4 <= item["pbounds"][1] <= min(next_y - ph * 0.025, py2 + ph * 0.10)
+            and item["text"] not in {"展开", "收起"}
+            and not _is_chrome(item["text"])
+        ]
+        # Require at least one e-commerce cue (sales/promo/pharmacy/store) so prose prices never false-trigger.
+        has_ecom_cue = any(
+            re.search(r"已售|大药房|旗舰店|药房|药店|医药|满\d|假一赔十|官旗|正品", item["text"])
+            for item in [*below, title_item]
+        )
+        if not has_ecom_cue:
+            continue
+        tags: list[str] = []
+        store = ""
+        for item in sorted(below, key=lambda x: (x["pbounds"][1], x["pbounds"][0])):
+            t = item["text"]
+            if re.match(r"^(?:已售|假一赔十|满\d|包邮|正品|官方|先用后付)", t):
+                if t not in tags:
+                    tags.append(t)
+            elif not store and len(t) >= 3:
+                store = t
+        brand = ""
+        generic = raw_title
+        bm = re.match(r"^[\[【]([^\]】]{1,20})[\]】]\s*(.+)$", raw_title)
+        if bm:
+            brand = bm.group(1).strip()
+            generic = bm.group(2).strip()
+        spec_m = _SPEC_RE.search(raw_title)
+        spec = spec_m.group(0).strip() if spec_m else ""
+        cards.append({
+            "rank": len(cards) + 1,
+            "brand": brand,
+            "generic_name": generic,
+            "raw_title": raw_title,
+            "spec": spec,
+            "price": price_str,
+            "tags": tags,
+            "summary": store,
+        })
+    return cards
+
+
 def _extract_inline_cards(body_steps: list[dict[str, Any]]) -> tuple[list[dict[str, Any]], float | None]:
     """Extract inline 参考药品/推荐药品 cards (XML horizontal carousel or OCR vertical rows)."""
     cards: list[dict[str, Any]] = []
@@ -469,6 +607,18 @@ def _extract_inline_cards(body_steps: list[dict[str, Any]]) -> tuple[list[dict[s
                         cards.append(parsed)
                 if cards:
                     continue
+
+        # 1b) Check Baidu inline pharmacy shopping cards (e.g. Wenxin 购药卡片).
+        baidu_cards = _extract_baidu_shop_cards(xml_leaves, pw, ph)
+        if baidu_cards:
+            for parsed in baidu_cards:
+                key = _norm_dedupe(parsed["raw_title"])
+                if key in by_key:
+                    _merge_card(by_key[key], parsed)
+                else:
+                    by_key[key] = parsed
+                    cards.append(parsed)
+            continue
 
         # 2) Check OCR vertical inline cards (e.g. Douyin MiniApp 参考药品).
         ocr_lines = obs.get("texts") or []
@@ -564,32 +714,49 @@ def _extract_citations(
         pw, ph = obs.get("physical_size") or obs.get("logical_size") or [1080, 2400]
         is_sheet = "citation-sheet" in step_name
         vp_filter = sheet_vp if is_sheet else None
+        ocr_sheet = is_sheet and isinstance(citation_sheet_meta, dict) and citation_sheet_meta.get("method") in {
+            "baidu_health_reference_sheet",
+            "qianwen_reference_sheet",
+        }
 
         # Collect candidate lines with bounds from OCR + XML.
         entries: list[tuple[list[float], str]] = []
-        if not is_sheet:
-            for item in obs.get("texts") or []:
-                txt = normalize_question(item.get("text") or "")
-                tb = item.get("bounds")
-                if txt and isinstance(tb, list) and len(tb) == 4:
-                    entries.append((tb, txt))
-        for item in _xml_leaf_text_nodes(obs, vp_filter):
-            entries.append((item["pbounds"], item["text"]))
-        if is_sheet and not entries:
+        if ocr_sheet:
             for item in obs.get("texts") or []:
                 txt = normalize_question(item.get("text") or "")
                 tb = item.get("bounds")
                 if txt and isinstance(tb, list) and len(tb) == 4:
                     if vp_filter is None or vp_filter[1] <= (tb[1] + tb[3]) / 2 <= vp_filter[3]:
                         entries.append((tb, txt))
+        else:
+            if not is_sheet:
+                for item in obs.get("texts") or []:
+                    txt = normalize_question(item.get("text") or "")
+                    tb = item.get("bounds")
+                    if txt and isinstance(tb, list) and len(tb) == 4:
+                        entries.append((tb, txt))
+            for item in _xml_leaf_text_nodes(obs, vp_filter):
+                entries.append((item["pbounds"], item["text"]))
+            if is_sheet and not entries:
+                for item in obs.get("texts") or []:
+                    txt = normalize_question(item.get("text") or "")
+                    tb = item.get("bounds")
+                    if txt and isinstance(tb, list) and len(tb) == 4:
+                        if vp_filter is None or vp_filter[1] <= (tb[1] + tb[3]) / 2 <= vp_filter[3]:
+                            entries.append((tb, txt))
 
         header_lines = [(b, t) for b, t in entries if _CITATION_HEADER_RE.match(t)]
+        wenxin_tool_headers = [(b, t) for b, t in entries if t in {"使用工具", "百度健康"} or re.match(r"^搜索全网\d+篇资料$", t)]
         if header_lines:
             saw_citation_header = True
             for _, t in header_lines:
                 parsed_n = _parse_expected(t)
                 if parsed_n and (expected_total is None or parsed_n > expected_total):
                     expected_total = parsed_n
+        elif wenxin_tool_headers:
+            # Baidu Wenxin embeds numbered tool sources (e.g. '1.布洛芬混悬液_用法用量-百度健康') directly under '使用工具 百度健康'.
+            header_lines = wenxin_tool_headers
+            saw_citation_header = True
 
         # Also inspect full XML header outside sheet_vp for sheet total count.
         if is_sheet and expected_total is None:
@@ -614,7 +781,7 @@ def _extract_citations(
 
         tags_by_y = [
             (b, t) for b, t in entries
-            if b[0] >= pw * 0.72 and _CITATION_TAG_RE.fullmatch(t)
+            if (b[0] >= pw * 0.72 or (ocr_sheet and b[0] <= pw * 0.35)) and _CITATION_TAG_RE.fullmatch(t)
         ]
         max_prev = max(by_idx) if by_idx else 0
         for b, txt in entries:
@@ -625,8 +792,30 @@ def _extract_citations(
                 continue
             num = int(m.group(1))
             title = m.group(2).strip()
+            cy = (b[1] + b[3]) / 2
+            # On OCR sheets where index ('1.'), badge ('说明书' or '2. 指南'), and title sit in separate boxes on the same row,
+            # join all right-hand non-tag fragments sharing this row's vertical band.
+            tag = ""
+            if ocr_sheet and (len(title) < 2 or _CITATION_TAG_RE.fullmatch(title)):
+                if _CITATION_TAG_RE.fullmatch(title):
+                    tag = title
+                row_parts = sorted(
+                    (
+                        (rb[0], rtxt) for rb, rtxt in entries
+                        if rb[0] > b[2] - 24 and rb[0] > b[0] + 10
+                        and abs(((rb[1] + rb[3]) / 2) - cy) <= ph * 0.022
+                        and not _CITATION_TAG_RE.fullmatch(rtxt)
+                    ),
+                    key=lambda pair: pair[0],
+                )
+                title = " ".join(part for _, part in row_parts).strip()
             if not title or len(title) < 2:
                 continue
+            # Strip leading inline badge token (e.g. '说明书 布洛芬混悬液' -> tag='说明书', title='布洛芬混悬液').
+            badge_m = re.match(r"^(说明书|药品说明书|指南|临床指南|文献|医学文献|共识|百科|科普)\s+(.+)$", title)
+            if badge_m:
+                tag = tag or badge_m.group(1)
+                title = badge_m.group(2).strip()
             if continuation_only:
                 if num <= max_prev:
                     continue
@@ -634,13 +823,12 @@ def _extract_citations(
                     continue
                 if num > max_prev + 6:
                     continue
-            cy = (b[1] + b[3]) / 2
-            tag = ""
-            for tb, ttxt in tags_by_y:
-                tcy = (tb[1] + tb[3]) / 2
-                if abs(tcy - cy) <= ph * 0.025:
-                    tag = ttxt
-                    break
+            if not tag:
+                for tb, ttxt in tags_by_y:
+                    tcy = (tb[1] + tb[3]) / 2
+                    if abs(tcy - cy) <= ph * 0.025:
+                        tag = ttxt
+                        break
             existing = by_idx.get(num)
             if existing is None:
                 by_idx[num] = {"index": num, "title": title, "tag": tag}
@@ -672,11 +860,17 @@ def _extract_body_text(
     frame_viewports: list[dict[str, Any]],
     seams: list[dict[str, Any]],
     citations: list[dict[str, Any]] | None = None,
+    inline_cards: list[dict[str, Any]] | None = None,
 ) -> tuple[str, str]:
     """Extract clean deduplicated answer body text. Returns (text, source)."""
     norm_q = _norm_dedupe(question)
     cite_norms = {_norm_dedupe(f"{c['index']}.{c['title']}") for c in (citations or [])}
     cite_norms.update(_norm_dedupe(c["title"]) for c in (citations or []))
+    card_norms: set[str] = set()
+    for card in (inline_cards or []):
+        for field in (card.get("raw_title"), card.get("summary"), card.get("price"), *(card.get("tags") or [])):
+            if field:
+                card_norms.add(_norm_dedupe(str(field)))
     if not body_steps:
         return "", "none"
 
@@ -707,14 +901,31 @@ def _extract_body_text(
             if _PRODUCT_HEADING_RE.fullmatch(item["text"]):
                 product_cutoff_y = item["pbounds"][1]
                 break
+        # Cut off Baidu Wenxin follow-up suggestion pills below the completion toolbar.
+        toolbar_cutoff_y: float | None = None
+        if entry == "baidu-wenxin":
+            lw_obs, lh_obs = obs.get("logical_size") or [1080, 2400]
+            pw_obs, ph_obs = obs.get("physical_size") or [lw_obs, lh_obs]
+            for node in obs.get("nodes") or []:
+                desc = str(node.get("description") or "").strip()
+                if desc in {"语音播报", "复制", "重答"} and node.get("clickable"):
+                    nb = node.get("bounds")
+                    if isinstance(nb, list) and len(nb) == 4:
+                        py1 = nb[1] * ph_obs / max(lh_obs, 1)
+                        if vp is None or vp[1] <= py1 <= vp[3] + 20:
+                            toolbar_cutoff_y = min(toolbar_cutoff_y, py1) if toolbar_cutoff_y is not None else py1
         for item in leaves:
             if product_cutoff_y is not None and item["pbounds"][1] >= product_cutoff_y:
+                continue
+            if toolbar_cutoff_y is not None and item["pbounds"][1] >= toolbar_cutoff_y:
                 continue
             txt = item["text"]
             if _is_chrome(txt) or _CITATION_HEADER_RE.match(txt):
                 continue
             norm = _norm_dedupe(txt)
             if not norm or norm == norm_q or norm in xml_seen:
+                continue
+            if entry == "baidu-wenxin" and (norm in cite_norms or norm in card_norms or txt in {"￥", "¥", "展开", "收起"} or re.fullmatch(r"\.\d+", txt)):
                 continue
             # Exclude Xiaohe/Toutiao quick follow-up pill lists below "以上来自小荷医典问答" only? Keep them?
             # Actually keep actual answer text; drop pure single-word UI badges.
@@ -898,21 +1109,21 @@ def extract_task(
     if citations and not record["citations_found"]:
         record["citations_found"] = True
 
-    # 2) Answer body text
-    frame_viewports = answer.get("frame_viewports") or []
-    seams = answer.get("seams") or []
-    answer_text, answer_source = _extract_body_text(
-        entry, question, body_steps, frame_viewports, seams, citations=citations
-    )
-    record["answer_text"] = answer_text
-    record["answer_source"] = answer_source
-    record["answer_char_count"] = len(answer_text)
-
-    # 3) Drug cards (drawer > inline > passive heading check)
+    # 2) Drug cards (drawer > inline > passive heading check) — extract before body text so inline shop cards can be separated cleanly.
     products_meta = answer.get("products") if isinstance(answer.get("products"), dict) else {}
     drawer_vp = products_meta.get("viewport_physical") if isinstance(products_meta, dict) else None
     drawer_cards = _extract_drawer_cards(product_steps, drawer_vp) if product_steps else []
     inline_cards, inline_heading_y = _extract_inline_cards(body_steps)
+
+    # 3) Answer body text
+    frame_viewports = answer.get("frame_viewports") or []
+    seams = answer.get("seams") or []
+    answer_text, answer_source = _extract_body_text(
+        entry, question, body_steps, frame_viewports, seams, citations=citations, inline_cards=inline_cards
+    )
+    record["answer_text"] = answer_text
+    record["answer_source"] = answer_source
+    record["answer_char_count"] = len(answer_text)
 
     if drawer_cards:
         record["has_product_card"] = True

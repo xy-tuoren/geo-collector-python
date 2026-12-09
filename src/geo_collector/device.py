@@ -565,7 +565,11 @@ class Device:
         self._guard(expected_package)
         if prefer_accessibility:
             try:
-                target = self._device(className="android.widget.EditText", focused=True)
+                target = self._device(packageName=expected_package, className="android.widget.EditText", focused=True)
+                if not getattr(target, "exists", False):
+                    target = self._device(packageName=expected_package, className="android.widget.EditText")
+                if not getattr(target, "exists", False):
+                    target = self._device(className="android.widget.EditText", focused=True)
                 if getattr(target, "exists", False):
                     target.set_text(text)
                     return

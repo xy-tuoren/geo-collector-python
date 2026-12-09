@@ -35,7 +35,7 @@ def _png_bytes(width: int, height: int, *, fill=(255, 255, 255), rect=None, rect
 
 def test_capture_core_has_no_hardcoded_native_chat_packages():
     src_dir = Path(__file__).resolve().parents[1] / "src" / "geo_collector"
-    forbidden = ("com.larus.nova", "com.aliyun.tongyi", "com.aurora.xiaohe.aidoctor")
+    forbidden = ("com.larus.nova", "com.aliyun.tongyi", "com.aurora.xiaohe.aidoctor", "com.baidu.searchbox")
     for filename in ("capture.py", "capture_state.py", "capture_verify.py"):
         text = (src_dir / filename).read_text(encoding="utf-8")
         for pkg in forbidden:

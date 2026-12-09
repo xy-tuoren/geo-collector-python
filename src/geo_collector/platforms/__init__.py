@@ -1,6 +1,6 @@
 """Explicit platform flows; shared capture starts after ``answer_ready``."""
 
-from . import doubao, douyin, douyin_direct, qianwen, toutiao, xiaohe
+from . import baidu_common, baidu_health, baidu_wenxin, doubao, douyin, douyin_direct, qianwen, toutiao, xiaohe
 
 
 PLATFORMS = {
@@ -10,6 +10,8 @@ PLATFORMS = {
     douyin.ID: douyin,
     toutiao.ID: toutiao,
     douyin_direct.ID: douyin_direct,
+    baidu_wenxin.ID: baidu_wenxin,
+    baidu_health.ID: baidu_health,
 }
 PACKAGES = {name: platform.PACKAGE for name, platform in PLATFORMS.items()}
 
@@ -20,6 +22,8 @@ ENTRY_LABELS = {
     "douyin": "抖音搜索框（小荷AI小程序）",
     "toutiao": "头条搜索框（小荷AI小程序）",
     "douyin-direct": "抖音小荷小程序",
+    "baidu-wenxin": "百度文心助手（文心一言）",
+    "baidu-health": "百度健康（文心健康管家）",
 }
 
 
@@ -38,6 +42,20 @@ def platform_for_package(package: str):
         if getattr(platform, "PACKAGE", None) == package:
             return platform
     return None
+
+
+def platform_for_observation(observation, entry: str | None = None):
+    """Resolve the active platform module, disambiguating shared-package entries like Baidu."""
+    if entry and entry in PLATFORMS:
+        return PLATFORMS[entry]
+    if observation is None:
+        return None
+    package = getattr(observation, "package", None) or ""
+    if package == baidu_common.PACKAGE:
+        sub = baidu_common.detect_subentry(observation)
+        if sub in PLATFORMS:
+            return PLATFORMS[sub]
+    return platform_for_package(package)
 
 
 def platform_hook(platform, name: str):

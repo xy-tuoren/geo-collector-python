@@ -1,13 +1,13 @@
 ---
 name: geo-collector
-description: 安装、升级并使用 geo-collect CLI 从安卓手机采集小荷、豆包与千问回答、引用和参考药品，支持小荷 App、豆包 App、千问 App、抖音搜索、头条搜索及抖音小荷小程序。用于环境配置、手机连接检查、批量采集、页面改版自愈、用户协助和断点恢复，由当前对话 Agent 执行。
+description: 安装、升级并使用 geo-collect CLI 从安卓手机采集小荷、豆包、千问与百度回答、引用和参考药品，支持小荷 App、豆包 App、千问 App、百度文心助手、百度健康（文心健康管家）、抖音搜索、头条搜索及抖音小荷小程序。用于环境配置、手机连接检查、批量采集、页面改版自愈、用户协助和断点恢复，由当前对话 Agent 执行。
 ---
 
 ## 极速启动（默认 1 轮直发车）
 
 源码仓库内命令前缀用 `uv run geo-collect`，独立安装环境直接用 `geo-collect`。**不要预先串行跑 `--help`、`--version`、`doctor` 或翻阅源码**，`run` 内部自带设备连接、锁屏与分辨率校验：
 
-六个入口 ID：`xiaohe`（小荷 App 直接提问）、`doubao`（豆包 App 新对话直接提问并采集参考资料）、`qianwen`（千问 App 新对话直接提问并采集参考来源底栏；默认 `快速` 模式，用户要求切换时传 `--qianwen-mode fast|deep|go`，支持中文 `快速`/`思考研究`/`千问Go!`）、`douyin`（抖音搜索原题）、`toutiao`（头条搜索原题）、`douyin-direct`（抖音搜索“小荷ai医生 小程序”进入新会话提问并采集非说明书文献详情）。两抖音入口独立，不可互相替代。
+八个入口 ID：`xiaohe`（小荷 App 直接提问）、`doubao`（豆包 App 新对话直接提问并采集参考资料）、`qianwen`（千问 App 新对话直接提问并采集参考来源底栏；默认 `快速` 模式，用户要求切换时传 `--qianwen-mode fast|deep|go`，支持中文 `快速`/`思考研究`/`千问Go!`）、`baidu-wenxin`（百度 App 底部中间文心助手新对话直接提问）、`baidu-health`（百度 App 底部健康→文心健康管家新对话直接提问并采集参考资料底栏）、`douyin`（抖音搜索原题）、`toutiao`（头条搜索原题）、`douyin-direct`（抖音搜索“小荷ai医生 小程序”进入新会话提问并采集非说明书文献详情）。两抖音入口与两百度入口各自独立，不可互相替代。
 
 1. **启动前范围确认**：若用户未明确指定入口、题目/题库路径或（多机连接时）目标设备，先在当前对话向用户确认（不要默认只跑 `xiaohe douyin`），也可顺带确认是否需要实时投屏弹窗（默认静默不弹窗）；用户已明确时**第 1 轮直接启动 `run`**，不重复追问、不分多轮自检。
 2. **一步启动整批（默认静默不弹窗，严禁加 `--learn`）**：
@@ -25,7 +25,7 @@ description: 安装、升级并使用 geo-collect CLI 从安卓手机采集小�
    geo-collect run --all-devices --continue-on-error \
      --entry xiaohe doubao qianwen --questions-file captures/questions.txt
    ```
-   - **严禁在日常或新设备首次采集时加 `--learn`**：六个入口均内置自动规则，普通 `run` 即可全自动跑通；`--learn` 会强制跳过内置规则故意触发退出码 `20`，仅在用户明确要求强制示教时使用。
+   - **严禁在日常或新设备首次采集时加 `--learn`**：八个入口均内置自动规则，普通 `run` 即可全自动跑通；`--learn` 会强制跳过内置规则故意触发退出码 `20`，仅在用户明确要求强制示教时使用。
    - **严禁手写外部土法监控/滑动脚本绕过 CLI**：不要自己写 `adb swipe`、正则解析 `screen.xml` 或无限循环 `resume` 的外挂监控脚本；长批防卡死请直接使用 CLI 内置的 `--continue-on-error` 与 `geo-collect retry-failed <批次目录>`。
    - **投屏弹窗按需开启（严禁强制弹窗）**：采集完全走 ADB，无需投屏窗口也能正常跑；**默认不要加 `--screen`**，仅在用户要求实时观看手机画面时追加 `--screen`。若用户明确说不要弹窗，执行 `geo-collect screen --disable`（永久关闭采集期弹窗，且不影响正在运行的批次）。若在 Git 仓库内，确保 `captures/` 与 `.geo-collector/` 已在 `.gitignore` 中。
 3. **仅在命令报错或缺少入口时按需补查**：
