@@ -35,8 +35,9 @@ def parser():
             command.add_argument("--repair", choices=["pause", "wait"], default="pause", help="未知页面默认退出并保存断点；wait供正在运行的Agent接管")
             command.add_argument("--wait-timeout", type=int, default=180)
             command.add_argument("--teach", action="append", default=[], help="强制由Agent示教指定步骤，如citation.expand")
-            command.add_argument("--screen", action="store_true", help="采集期间自动打开只读实时同步屏幕（桌面环境推荐默认开启，缺 scrcpy 时自动安装）")
-            command.add_argument("--screen-control", action="store_true", help="采集期间打开实时同步屏幕并允许电脑键鼠操控手机")
+            command.add_argument("--screen", action="store_true", help="采集期间打开只读实时投屏弹窗（可选，默认关闭；可用 --no-screen 或 geo-collect screen --disable 禁用）")
+            command.add_argument("--screen-control", action="store_true", help="采集期间打开实时投屏弹窗并允许电脑键鼠操控手机（可选，默认关闭）")
+            command.add_argument("--no-screen", action="store_true", help="明确关闭采集期投屏弹窗（即使同时传入 --screen 也不弹窗）")
             command.add_argument("--scrcpy", help="配合 --screen 使用，指定自定义 scrcpy 路径")
             command.add_argument("--screen-window", type=int, nargs=3, metavar=("X", "Y", "WIDTH"),
                                  help="指定 --screen 窗口左上角坐标与宽度（多机平铺自动传入）")
@@ -213,6 +214,10 @@ def parser():
     screen.add_argument("--download-url", help="自定义 scrcpy 压缩包下载地址（仍校验官方 SHA256）")
     screen.add_argument("--mirror-prefix", help="GitHub 下载加速前缀，如 https://ghfast.top/")
     screen.add_argument("--dry-run", action="store_true", help="只检查设备与 scrcpy 命令，不下载也不启动窗口")
+    screen_pref = screen.add_mutually_exclusive_group()
+    screen_pref.add_argument("--disable", dest="screen_disable", action="store_true", help="永久禁止采集期间（run/resume/retry-failed）自动弹出投屏窗口（离线设置，不干扰正在运行的批次）")
+    screen_pref.add_argument("--enable", dest="screen_enable", action="store_true", help="恢复允许采集期间通过 --screen 打开投屏窗口（离线设置）")
+    screen_pref.add_argument("--status", dest="screen_status", action="store_true", help="查看当前采集期投屏弹窗的全局开关状态（离线）")
     return root
 
 
@@ -802,7 +807,13 @@ def execute(args):
         target = resolve_log_target(args.run_directory)
         return extract_run(target, output_dir=args.extract_output, ocr_fallback=bool(args.ocr_fallback))
     if args.command == "screen":
-        from .screen import run_screen_command
+        from .screen import get_capture_screen_preference, run_screen_command, set_capture_screen_preference
+        if getattr(args, "screen_disable", False):
+            return set_capture_screen_preference(False)
+        if getattr(args, "screen_enable", False):
+            return set_capture_screen_preference(True)
+        if getattr(args, "screen_status", False):
+            return get_capture_screen_preference()
         return run_screen_command(
             serial=args.serial,
             serials=args.serials,
@@ -875,15 +886,22 @@ def execute(args):
             state["serial"] = device.serial
             write_json(directory / "调试产物" / "run.json", state)
             print(json.dumps({"event": "run_opened", "run_directory": str(directory)}, ensure_ascii=False), file=sys.stderr, flush=True)
-            mirror_enabled = bool(getattr(args, "screen", False) or getattr(args, "screen_control", False))
-            if mirror_enabled:
+            from .screen import resolve_capture_screen_mode
+            screen_mode, screen_suppressed = resolve_capture_screen_mode(args)
+            if screen_suppressed:
+                print(
+                    json.dumps({"event": "screen_mirror_skipped", "reason": screen_suppressed}, ensure_ascii=False),
+                    file=sys.stderr,
+                    flush=True,
+                )
+            if screen_mode != "off":
                 from .screen import screen_mirror
                 win = getattr(args, "screen_window", None)
                 mirror_ctx = screen_mirror(
                     serial=device.serial,
                     adb_path=device.adb,
                     scrcpy_path=getattr(args, "scrcpy", None),
-                    control=bool(getattr(args, "screen_control", False)),
+                    control=(screen_mode == "control"),
                     window_x=win[0] if win else None,
                     window_y=win[1] if win else None,
                     window_width=win[2] if win else None,

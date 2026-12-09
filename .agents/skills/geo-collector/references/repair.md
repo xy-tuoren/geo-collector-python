@@ -7,13 +7,13 @@
 先看退出 `20` 内联 JSON 的 `triage.failure_class`、`prior_lessons`、`step` 与 `screenshot` 原图，直接查表执行：
 
 - **`triage.failure_class == "user_action_required"`**（登录、验证码、风控、锁屏）：**立即停止操作手机**，在对话简短告知用户入口、题号与需协助的具体一步，等待用户回复后再用 `teach <批次> status` 核验恢复。
-- **`*.send` 且 `uncertain: true`**：查看 `screenshot` 确认未锁屏、无弹窗遮挡后，**零修改直接执行** `geo-collect resume <批次> --screen`（绝不重输、重发或新建会话）。
-- **`*.results_ready`**（搜索结果未就绪）：看 `screenshot` 若有网络重试按钮，单轮执行 `geo-collect teach <批次> tap --ocr '^重试$' --transient && geo-collect resume <批次> --screen`；若仅加载慢，直接 `resume`。
+- **`*.send` 且 `uncertain: true`**：查看 `screenshot` 确认未锁屏、无弹窗遮挡后，**零修改直接执行** `geo-collect resume <批次>`（绝不重输、重发或新建会话）。
+- **`*.results_ready`**（搜索结果未就绪）：看 `screenshot` 若有网络重试按钮，单轮执行 `geo-collect teach <批次> tap --ocr '^重试$' --transient && geo-collect resume <批次>`；若仅加载慢，直接 `resume`。
 - **`douyin-direct.session_boundary`**：在 `candidates` 找到欢迎卡内稳定的示例标题（如 `你可以这样问我`），单轮绑定 `session_welcome` 并恢复（见下方模板 A）。
 - **`*.focus_input` / `*.open_*` / `*.return_to_chat` / `*.new_session`**（单步控件漂移）：
   - 若 `candidates` 中已有唯一目标 `nX` / `oX` 且单步即可达成当前 `step`，直接用模板 A 或 B 单轮完成 `preview && repair && resume`；
   - 若需要多跳未知导航（如折叠菜单），用 `geo-collect teach <批次> tap ...` 每次观察推进 1 步（无文案纯图标用 `teach <批次> tap --point X Y` 自动提取局部视觉模板），达成后 `resume`。
-- **可复用版本更新/广告弹窗**：单轮注册并恢复 `geo-collect teach <批次> interrupt --name <名> --detect-ocr '<特征词>' --node text=<关闭词> && geo-collect resume <批次> --screen`。
+- **可复用版本更新/广告弹窗**：单轮注册并恢复 `geo-collect teach <批次> interrupt --name <名> --detect-ocr '<特征词>' --node text=<关闭词> && geo-collect resume <批次>`。
 - **`layout.*` / `capture.review` / `products.images_wait`**：严格按 `allowed_resolutions` 选择 `--candidate <id> --role <role>`、节点锚点 `layout` 方案或列出的 `recover` 命令，绝不移动已采集视口或调低像素接缝/到底验收标准。
 
 ## 2. 单回合 `&&` 链式闭环模板（把 3 轮合并为 1 轮）
@@ -24,18 +24,18 @@
 # 模板 A：直接使用内联 candidates 的候选 ID（点击或绑定角色）+ 单轮恢复
 geo-collect repair <request.json> --sha256 <sha256> --candidate n1 --preview \
   && geo-collect repair <request.json> --sha256 <sha256> --candidate n1 \
-  && geo-collect resume <批次目录> --screen
+  && geo-collect resume <批次目录>
 
 # 绑定页面角色（question / input / session_welcome / session_divider / citations_header / citations_rows / products_header / products_entry / answer_page）：
 geo-collect repair <request.json> --sha256 <sha256> --candidate o5 --role session_welcome --preview \
   && geo-collect repair <request.json> --sha256 <sha256> --candidate o5 --role session_welcome \
-  && geo-collect resume <批次目录> --screen
+  && geo-collect resume <批次目录>
 
 # 模板 B：直接传内联 JSON（跨 bash/sh/PowerShell 通用，无需临时文件或 <(...) 进程替换；也兼容文件路径）+ 单轮恢复
 PLAN='{"actions":[{"type":"tap","target":{"kind":"node","attr":"class_name","value":"android.widget.EditText"}}]}'
 geo-collect repair <request.json> --sha256 <sha256> --plan "$PLAN" --preview \
   && geo-collect repair <request.json> --sha256 <sha256> --plan "$PLAN" \
-  && geo-collect resume <批次目录> --screen
+  && geo-collect resume <批次目录>
 ```
 
 - 一旦退出 `20` JSON 出现 `"stop_blind_resume": true`，**禁止再无修改重复执行 `resume`**；必须先读取 `screenshot` 并执行对应修复/恢复动作或向用户说明阻塞点。

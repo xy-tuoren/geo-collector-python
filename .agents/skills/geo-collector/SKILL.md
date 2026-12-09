@@ -9,24 +9,25 @@ description: 安装、升级并使用 geo-collect CLI 从安卓手机采集小�
 
 六个入口 ID：`xiaohe`（小荷 App 直接提问）、`doubao`（豆包 App 新对话直接提问并采集参考资料）、`qianwen`（千问 App 新对话直接提问并采集参考来源底栏；默认 `快速` 模式，用户要求切换时传 `--qianwen-mode fast|deep|go`，支持中文 `快速`/`思考研究`/`千问Go!`）、`douyin`（抖音搜索原题）、`toutiao`（头条搜索原题）、`douyin-direct`（抖音搜索“小荷ai医生 小程序”进入新会话提问并采集非说明书文献详情）。两抖音入口独立，不可互相替代。
 
-1. **启动前范围确认**：若用户未明确指定入口、题目/题库路径或（多机连接时）目标设备，先在当前对话向用户确认（不要默认只跑 `xiaohe douyin`）；用户已明确时**第 1 轮直接启动 `run`**，不重复追问、不分多轮自检。
-2. **一步启动整批（默认带 `--screen`，严禁加 `--learn`）**：
+1. **启动前范围确认**：若用户未明确指定入口、题目/题库路径或（多机连接时）目标设备，先在当前对话向用户确认（不要默认只跑 `xiaohe douyin`），也可顺带确认是否需要实时投屏弹窗（默认静默不弹窗）；用户已明确时**第 1 轮直接启动 `run`**，不重复追问、不分多轮自检。
+2. **一步启动整批（默认静默不弹窗，严禁加 `--learn`）**：
    ```bash
-   # 单题直接传 --question（无需先写题库文件）；多题传 UTF-8 每行一题的 --questions-file
+   # 单题直接传 --question（无需先写题库文件）；多题传 UTF-8 每行一题的 --questions-file（也支持带「类别,问题」表头的 CSV/TSV）
    geo-collect run --entry xiaohe doubao qianwen douyin toutiao douyin-direct \
-     --questions-file captures/questions.txt --serial <设备序列号> --screen
+     --questions-file captures/questions.txt --serial <设备序列号>
 
+   # 仅当用户明确要求实时查看手机画面时，再追加 --screen（可选，默认关闭）
    # 千问切换模式（默认 fast=快速；用户要求思考研究/千问Go! 时加 --qianwen-mode）：
-   geo-collect run --entry qianwen --qianwen-mode deep --questions-file captures/questions.txt --screen
+   geo-collect run --entry qianwen --qianwen-mode deep --questions-file captures/questions.txt
 
    # 大批量（如 >50 题或通宵跑批）推荐加 --continue-on-error 防单题偶发异常卡死整批，跑完后用 retry-failed 补跑失败题；
    # 多台空闲手机并行平铺直接用 --all-devices（N 台手机 ≈ N 倍提速）：
-   geo-collect run --all-devices --continue-on-error --screen \
+   geo-collect run --all-devices --continue-on-error \
      --entry xiaohe doubao qianwen --questions-file captures/questions.txt
    ```
    - **严禁在日常或新设备首次采集时加 `--learn`**：六个入口均内置自动规则，普通 `run` 即可全自动跑通；`--learn` 会强制跳过内置规则故意触发退出码 `20`，仅在用户明确要求强制示教时使用。
    - **严禁手写外部土法监控/滑动脚本绕过 CLI**：不要自己写 `adb swipe`、正则解析 `screen.xml` 或无限循环 `resume` 的外挂监控脚本；长批防卡死请直接使用 CLI 内置的 `--continue-on-error` 与 `geo-collect retry-failed <批次目录>`。
-   - **桌面环境默认带 `--screen`**（无图形界面 SSH 除外）。若在 Git 仓库内，确保 `captures/` 与 `.geo-collector/` 已在 `.gitignore` 中。
+   - **投屏弹窗按需开启（严禁强制弹窗）**：采集完全走 ADB，无需投屏窗口也能正常跑；**默认不要加 `--screen`**，仅在用户要求实时观看手机画面时追加 `--screen`。若用户明确说不要弹窗，执行 `geo-collect screen --disable`（永久关闭采集期弹窗，且不影响正在运行的批次）。若在 Git 仓库内，确保 `captures/` 与 `.geo-collector/` 已在 `.gitignore` 中。
 3. **仅在命令报错或缺少入口时按需补查**：
    - 未找到命令或老版本缺少入口（例如 `geo-collect entries` 不含 `doubao`）：唯一官方 PyPI 包名 `xiaohe-geo-collector`，优先升级 `geo-collect upgrade`（或国内源 `geo-collect upgrade --mirror tuna`），切勿切回废弃的旧版外部插件；首次安装执行 `uv tool install --force --python 3.11 --default-index https://pypi.tuna.tsinghua.edu.cn/simple xiaohe-geo-collector && geo-collect setup --installed`。
    - 报设备未指定/未授权/环境缺失：跑 `geo-collect devices` 或 `geo-collect doctor`，仅在 `uv`/`adb`/系统依赖报错时读取 [references/install.md](references/install.md)。
@@ -35,7 +36,7 @@ description: 安装、升级并使用 geo-collect CLI 从安卓手机采集小�
 
 - **严禁读取巨型调试文件（防止上下文膨胀拖慢每轮推理）**：**绝对不要**用 `read_file`/`cat` 直接读取 `observation.json`（70KB+ 原始 XML）、`screen.xml`、`run.json`（90KB+）或全量 `events.jsonl`。
 - **被动等待 + 400B 轻量同步**：启动后台 `run/resume` 后利用进程退出回调或 3～5 分钟超时通知（如 `NotificationTimeoutSeconds`）等待，不要高频轮询。需要汇报进度时仅离线执行 **`geo-collect status <批次或fleet目录>`**（内置版本号、单题中位耗时 `median_task_seconds` 与剩余预估 `eta_minutes`）。
-- 已有回答采集用 `--capture-current-answer`（须明确 1 个入口和准确 1 题）。暂停后始终 `resume <原批次目录> --screen`，绝不新开批次绕过发送断点；带 `--continue-on-error` 跑完后若有失败题，用 `geo-collect retry-failed <批次或fleet目录> --screen` 补跑。
+- 已有回答采集用 `--capture-current-answer`（须明确 1 个入口和准确 1 题）。暂停后始终 `resume <原批次目录>`，绝不新开批次绕过发送断点；带 `--continue-on-error` 跑完后若有失败题，用 `geo-collect retry-failed <批次或fleet目录>` 补跑（均默认不弹投屏窗口，仅当用户明确要看画面时再加 `--screen`）。
 
 ## 退出码 20 极速接管（目标 1～2 轮闭环）
 
@@ -50,7 +51,9 @@ description: 安装、升级并使用 geo-collect CLI 从安卓手机采集小�
   - **“导出排障包 / 打包日志 / 导出日志 / 发给开发排查”** → 直接离线只读执行 `geo-collect log <当前批次目录> --export`（若对话中无指定目录则省略目录自动匹配最新批次），**不暂停、不影响后台正在跑的批次**，完成后直接回报导出的 `.zip` 路径与大小。
   - **“看下进度 / 跑到哪了”** → 直接离线执行 `geo-collect status <当前批次或fleet目录>`，汇报进度、单题中位耗时与剩余 ETA。
   - **“看下报错 / 哪里卡住了 / 看下第 N 题”** → 直接离线执行 `geo-collect log <当前批次目录> --issues`（单题加 `--entry <入口> --index <题号>`），严禁读取原始 `events.jsonl`。
-  - **“继续跑 / 接着跑”** → `geo-collect resume <原批次目录> --screen`；**“补跑失败题”** → `geo-collect retry-failed <批次或fleet目录> --screen`。
+  - **“继续跑 / 接着跑”** → `geo-collect resume <原批次目录>`；**“补跑失败题”** → `geo-collect retry-failed <批次或fleet目录>`（默认不弹窗；用户要求看画面时才加 `--screen`）。
+  - **“不要弹窗 / 关掉投屏窗口 / 后台静默跑”** → 立即离线执行 `geo-collect screen --disable`（永久关闭采集期弹窗，不中断正在运行的批次；后续 `run / resume / retry-failed` 不再传 `--screen` 或显式加 `--no-screen`）。
+  - **“开启投屏 / 看手机画面”** → 执行 `geo-collect screen --enable`（下次采集可加 `--screen`；若当前正在跑批想临时看一眼，直接跑 `geo-collect screen --background`，不会中断采集）。
   - **“升级 / 更新到最新版”** → `geo-collect upgrade`（国内慢时加 `--mirror tuna`），同步更新 CLI 与本 Skill。
   - **“导出结构化数据 / 提取药品卡 / 导出表格”** → 直接离线执行 `geo-collect extract <当前批次或fleet目录>`（省略目录自动匹配最新批次；零 API 成本直出 `结构化数据/extracted.jsonl` 与 Excel 可直接打开的 UTF-8-SIG `extracted.csv`）。
   - **“千问切思考研究 / 切千问Go / 切回快速”** → 对应 `--qianwen-mode deep|go|fast`；题库若为带表头的 `.csv`/`.tsv`（如 `类别,问题`）或单题加 `--category`，会自动写入唯一键。

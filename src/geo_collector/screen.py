@@ -84,6 +84,68 @@ class ScrcpyInstallation:
         return data
 
 
+SCREEN_PREF_FILE = "screen-preference.json"
+_FALSY_ENV = {"0", "false", "off", "no", "disable", "disabled"}
+_TRUTHY_ENV = {"1", "true", "on", "yes", "enable", "enabled"}
+
+
+def screen_preference_path(pref_file: Path | None = None) -> Path:
+    if pref_file is not None:
+        return Path(pref_file).expanduser().resolve()
+    return (Path.home() / ".cache" / "geo-collector" / SCREEN_PREF_FILE).expanduser().resolve()
+
+
+def get_capture_screen_preference(*, pref_file: Path | None = None) -> dict:
+    """Read global preference controlling whether capture commands may open scrcpy popups."""
+    path = screen_preference_path(pref_file)
+    raw_env = os.environ.get("GEO_COLLECT_SCREEN")
+    if raw_env is not None:
+        norm = raw_env.strip().lower()
+        if norm in _FALSY_ENV:
+            return {"enabled": False, "source": "env", "env": raw_env, "file": str(path)}
+        if norm in _TRUTHY_ENV:
+            return {"enabled": True, "source": "env", "env": raw_env, "file": str(path)}
+    if path.is_file():
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+            if isinstance(data, dict) and isinstance(data.get("capture_screen_enabled"), bool):
+                return {"enabled": data["capture_screen_enabled"], "source": "preference", "file": str(path)}
+        except (OSError, ValueError):
+            pass
+    return {"enabled": True, "source": "default", "file": str(path)}
+
+
+def set_capture_screen_preference(enabled: bool, *, pref_file: Path | None = None) -> dict:
+    """Persist whether capture commands (`run`/`resume`/`retry-failed`) may open scrcpy popups."""
+    path = screen_preference_path(pref_file)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    payload = {"capture_screen_enabled": bool(enabled), "updated_at": time.time()}
+    tmp = path.with_suffix(".tmp")
+    tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+    os.replace(tmp, path)
+    return {
+        "status": "disabled" if not enabled else "enabled",
+        "enabled": bool(enabled),
+        "source": "preference",
+        "file": str(path),
+    }
+
+
+def resolve_capture_screen_mode(args, *, pref_file: Path | None = None) -> tuple[str, str | None]:
+    """Return `(mode, suppressed_reason)` where mode is `'off' | 'readonly' | 'control'`."""
+    requested_control = bool(getattr(args, "screen_control", False))
+    requested_readonly = bool(getattr(args, "screen", False))
+    requested = requested_control or requested_readonly
+    if getattr(args, "no_screen", False):
+        return "off", ("no_screen_flag" if requested else None)
+    if not requested:
+        return "off", None
+    pref = get_capture_screen_preference(pref_file=pref_file)
+    if not pref["enabled"]:
+        return "off", f"disabled_by_{pref['source']}"
+    return ("control" if requested_control else "readonly"), None
+
+
 def scrcpy_cache_root(cache_root: Path | None = None) -> Path:
     return (cache_root or (Path.home() / ".cache" / "geo-collector" / "scrcpy")).expanduser().resolve()
 

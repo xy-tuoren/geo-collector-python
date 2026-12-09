@@ -315,3 +315,47 @@ def test_rule_and_lesson_stores_use_cross_process_lock_files(tmp_path):
     saved = lessons.add({"note": "多机并发测试经验", "strategy": "note"})
     assert saved["id"]
     assert (tmp_path / "rules" / ".lessons.lock").is_file()
+
+
+def test_fleet_respects_no_screen_and_disabled_preference(tmp_path, monkeypatch):
+    monkeypatch.setattr(Path, "home", classmethod(lambda cls: tmp_path))
+    monkeypatch.delenv("GEO_COLLECT_SCREEN", raising=False)
+    qfile = tmp_path / "q.txt"
+    qfile.write_text("问题一\n问题二\n", encoding="utf-8")
+    monkeypatch.setattr(fleet, "select_adb_devices", lambda **kw: ("/opt/adb", ["DEV-A", "DEV-B"]))
+
+    def forbid_scrcpy(**kw):
+        raise AssertionError("resolve_scrcpy must not be called when screen mirror is disabled")
+
+    monkeypatch.setattr(fleet, "resolve_scrcpy", forbid_scrcpy)
+    seen = []
+
+    def fake_spawn(cmd, spec):
+        seen.append(cmd)
+        shard = spec["shard"]
+        batch = _make_complete_device_batch(spec["device_output"], shard["serial"], shard["entries"], shard["questions"])
+        payload = {"complete": True, "tasks": len(shard["questions"]), "captured": len(shard["questions"]),
+                   "entry_not_found": 0, "run_directory": str(batch)}
+        return 0, json.dumps(payload), ""
+
+    # 1. --no-screen overrides --screen in fleet mode
+    args = cli.parser().parse_args([
+        "run", "--all-devices", "--questions-file", str(qfile),
+        "--entry", "xiaohe", "--output", str(tmp_path / "out1"),
+        "--rule-dir", str(tmp_path / "rules"), "--screen", "--no-screen",
+    ])
+    res = fleet.run_fleet(args, spawn=fake_spawn)
+    assert res["complete"] is True
+    assert all("--screen" not in cmd and "--no-screen" in cmd for cmd in seen)
+
+    # 2. Persistent `screen --disable` suppresses `--screen` in fleet mode
+    seen.clear()
+    screen.set_capture_screen_preference(False)
+    args2 = cli.parser().parse_args([
+        "run", "--all-devices", "--questions-file", str(qfile),
+        "--entry", "xiaohe", "--output", str(tmp_path / "out2"),
+        "--rule-dir", str(tmp_path / "rules"), "--screen",
+    ])
+    res2 = fleet.run_fleet(args2, spawn=fake_spawn)
+    assert res2["complete"] is True
+    assert all("--screen" not in cmd and "--screen-window" not in cmd for cmd in seen)

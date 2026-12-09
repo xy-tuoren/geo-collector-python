@@ -8,6 +8,7 @@ import sys
 import time
 
 from .screen import (
+    resolve_capture_screen_mode,
     resolve_scrcpy,
     safe_serial_slug,
     select_adb_devices,
@@ -157,13 +158,16 @@ def _build_worker_command(
     for step in getattr(args, "teach", []) or []:
         cmd.extend(["--teach", step])
 
-    if getattr(args, "screen_control", False):
+    screen_mode, _ = resolve_capture_screen_mode(args)
+    if screen_mode == "control":
         cmd.append("--screen-control")
-    elif getattr(args, "screen", False):
+    elif screen_mode == "readonly":
         cmd.append("--screen")
-    if scrcpy_path:
+    elif getattr(args, "no_screen", False):
+        cmd.append("--no-screen")
+    if scrcpy_path and screen_mode != "off":
         cmd.extend(["--scrcpy", scrcpy_path])
-    if window is not None and (getattr(args, "screen", False) or getattr(args, "screen_control", False)):
+    if window is not None and screen_mode != "off":
         cmd.extend([
             "--screen-window",
             str(window["window_x"]),
@@ -377,7 +381,8 @@ def run_fleet(args, *, spawn=None) -> dict:
 
     rule_root = (args.rule_dir or Path(".geo-collector")).resolve()
     questions_file = args.questions_file.resolve() if args.questions_file else None
-    mirror_enabled = bool(getattr(args, "screen", False) or getattr(args, "screen_control", False))
+    screen_mode, _ = resolve_capture_screen_mode(args)
+    mirror_enabled = screen_mode != "off"
     scrcpy_bin = None
     windows: list[dict[str, int] | None] = [None] * len(shards)
     if mirror_enabled:
@@ -403,7 +408,7 @@ def run_fleet(args, *, spawn=None) -> dict:
         "selected_serials": selected_serials,
         "unused_serials": unused_serials,
         "screen": mirror_enabled,
-        "screen_control": bool(getattr(args, "screen_control", False)),
+        "screen_control": (screen_mode == "control"),
         "shards": shards,
         "devices": [],
     }
@@ -510,7 +515,8 @@ def resume_fleet(args, fleet_directory: Path, *, spawn=None) -> dict:
             "devices": rows,
         }
 
-    mirror_enabled = bool(getattr(args, "screen", False) or getattr(args, "screen_control", False))
+    screen_mode, _ = resolve_capture_screen_mode(args)
+    mirror_enabled = screen_mode != "off"
     scrcpy_bin = None
     windows: list[dict[str, int] | None] = [None] * len(pending_shards)
     if mirror_enabled:
@@ -607,7 +613,8 @@ def retry_failed_fleet(args, fleet_directory: Path, *, spawn=None) -> dict:
             "devices": rows,
         }
 
-    mirror_enabled = bool(getattr(args, "screen", False) or getattr(args, "screen_control", False))
+    screen_mode, _ = resolve_capture_screen_mode(args)
+    mirror_enabled = screen_mode != "off"
     scrcpy_bin = None
     windows: list[dict[str, int] | None] = [None] * len(retry_shards)
     if mirror_enabled:

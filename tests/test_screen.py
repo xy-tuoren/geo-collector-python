@@ -318,6 +318,8 @@ def test_run_with_screen_flag_starts_and_cleans_up_on_success_and_needs_repair(t
 
     monkeypatch.setattr(device, "Device", FakeDevice)
     monkeypatch.setattr(screen, "screen_mirror", fake_screen_mirror)
+    monkeypatch.setattr(screen, "screen_preference_path", lambda pref_file=None: tmp_path / "screen-pref.json")
+    monkeypatch.delenv("GEO_COLLECT_SCREEN", raising=False)
     import geo_collector.workflow as wf
 
     # 1. Normal completion closes mirror cleanly.
@@ -350,3 +352,87 @@ def test_run_with_screen_flag_starts_and_cleans_up_on_success_and_needs_repair(t
         ]))
     assert mirror_events[0][0] == "enter" and mirror_events[0][1]["control"] is True
     assert mirror_events[1] == ("exit", "SER-99")
+
+
+def test_screen_opt_out_flag_preference_and_env_killswitch(tmp_path, monkeypatch, capsys):
+    pref_path = tmp_path / "screen-preference.json"
+    monkeypatch.setattr(screen, "screen_preference_path", lambda pref_file=None: pref_path)
+    monkeypatch.delenv("GEO_COLLECT_SCREEN", raising=False)
+
+    mirror_calls = []
+
+    @contextmanager
+    def fake_screen_mirror(**kwargs):
+        mirror_calls.append(kwargs)
+        yield {"event": "screen_started"}
+
+    class FakeDevice:
+        def __init__(self, serial=None, adb=None):
+            self.serial = serial or "SER-NO-POP"
+            self.adb = adb or "/opt/adb"
+
+        def close(self):
+            pass
+
+    import geo_collector.workflow as wf
+
+    monkeypatch.setattr(device, "Device", FakeDevice)
+    monkeypatch.setattr(screen, "screen_mirror", fake_screen_mirror)
+    monkeypatch.setattr(wf, "run_questions", lambda *a, **kw: None)
+    monkeypatch.setattr(cli, "verify_run", lambda directory: {"complete": True, "run_directory": str(directory)})
+
+    # 1. Default run without --screen stays completely silent.
+    cli.execute(cli.parser().parse_args([
+        "run", "--question", "静默测试", "--entry", "xiaohe",
+        "--output", str(tmp_path / "cap0"), "--rule-dir", str(tmp_path / "rules"),
+    ]))
+    assert mirror_calls == []
+
+    # 2. Explicit --no-screen overrides --screen / --screen-control.
+    cli.execute(cli.parser().parse_args([
+        "run", "--question", "静默测试", "--entry", "xiaohe",
+        "--output", str(tmp_path / "cap1"), "--rule-dir", str(tmp_path / "rules"),
+        "--screen", "--no-screen",
+    ]))
+    assert mirror_calls == []
+    assert "no_screen_flag" in capsys.readouterr().err
+
+    # 3. Persistent `geo-collect screen --disable` suppresses even `--screen` on run/resume.
+    disabled = cli.execute(cli.parser().parse_args(["screen", "--disable"]))
+    assert disabled["status"] == "disabled" and disabled["enabled"] is False
+    assert cli.execute(cli.parser().parse_args(["screen", "--status"]))["enabled"] is False
+
+    cli.execute(cli.parser().parse_args([
+        "run", "--question", "静默测试", "--entry", "xiaohe",
+        "--output", str(tmp_path / "cap2"), "--rule-dir", str(tmp_path / "rules"),
+        "--screen",
+    ]))
+    assert mirror_calls == []
+    assert "disabled_by_preference" in capsys.readouterr().err
+
+    # Standalone `geo-collect screen --dry-run` still works when explicitly invoked.
+    monkeypatch.setattr(screen.shutil, "which", lambda name: "/opt/bin/scrcpy" if name == "scrcpy" else None)
+    monkeypatch.setattr(screen, "select_adb_device", lambda serial=None, adb=None: ("/opt/adb", "SER-NO-POP"))
+    dry = cli.execute(cli.parser().parse_args(["screen", "--dry-run"]))
+    assert dry["status"] == "preview"
+
+    # 4. Re-enabling restores `--screen`, and `GEO_COLLECT_SCREEN=0` acts as an env kill-switch.
+    enabled = cli.execute(cli.parser().parse_args(["screen", "--enable"]))
+    assert enabled["status"] == "enabled" and enabled["enabled"] is True
+
+    monkeypatch.setenv("GEO_COLLECT_SCREEN", "0")
+    cli.execute(cli.parser().parse_args([
+        "run", "--question", "静默测试", "--entry", "xiaohe",
+        "--output", str(tmp_path / "cap3"), "--rule-dir", str(tmp_path / "rules"),
+        "--screen",
+    ]))
+    assert mirror_calls == []
+    assert "disabled_by_env" in capsys.readouterr().err
+
+    monkeypatch.delenv("GEO_COLLECT_SCREEN")
+    cli.execute(cli.parser().parse_args([
+        "run", "--question", "开投屏测试", "--entry", "xiaohe",
+        "--output", str(tmp_path / "cap4"), "--rule-dir", str(tmp_path / "rules"),
+        "--screen",
+    ]))
+    assert len(mirror_calls) == 1

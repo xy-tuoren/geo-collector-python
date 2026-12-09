@@ -30,7 +30,7 @@ uv run --locked --no-dev geo-collect run --entry xiaohe douyin \
   --question-index 1,5,12 --output captures/smoke
 ```
 
-`--question-index` 对应原文件行号，从 1 开始；不传则使用全部非空行。连接多台手机时可用 `--serial` 指定单台，或使用 `--all-devices` / `--serials` 按题自动分片并行采集；如需实时监看手机画面，可加 `--screen`（首次自动下载并校验 `scrcpy`，默认只读投屏且复用同一 ADB，不影响 `uiautomator2`）：
+`--question-index` 对应原文件行号，从 1 开始；不传则使用全部非空行。连接多台手机时可用 `--serial` 指定单台，或使用 `--all-devices` / `--serials` 按题自动分片并行采集；采集默认静默后台运行不弹投屏窗口，如需实时监看手机画面可加 `--screen`（首次自动下载并校验 `scrcpy`，默认只读投屏且复用同一 ADB，不影响 `uiautomator2`），也可用 `--no-screen`、`GEO_COLLECT_SCREEN=0` 或 `geo-collect screen --disable` 永久禁用采集期弹窗：
 
 ```bash
 geo-collect devices                                                # 列出已连接 ADB 设备
