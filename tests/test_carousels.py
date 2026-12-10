@@ -304,3 +304,82 @@ def test_product_card_matches_wrapped_single_char_ocr_continuation():
     evidence = product_image_evidence(obs, ds["viewport"])
     assert evidence["ready"] is True
     assert evidence["regions"] == [(211, 727, 618, 1108)]
+
+
+def test_drawer_image_evidence_ignores_obscured_background_thumbnails_outside_recycler():
+    import xml.etree.ElementTree as ET
+    from PIL import ImageDraw
+    from geo_collector.capture import drawer_state, product_image_evidence
+    from geo_collector.device import Observation
+
+    image = Image.new("RGB", (1080, 2400), "white")
+    draw = ImageDraw.Draw(image)
+    # Foreground card photo at (33, 1289, 440, 1667) is loaded; background slot (66, 1035, 220, 1189) is blank white margin.
+    for y in range(1310, 1640, 12):
+        draw.rectangle((50, y, 420, y + 6), fill=(30, 120, 200))
+    png_bytes = _png(image)
+
+    pkg = "com.ss.android.ugc.aweme"
+    root = ET.Element("hierarchy")
+    bg_layer = ET.SubElement(root, "node", {"package": pkg, "class": "android.widget.FrameLayout", "bounds": "[0,0][1080,2356]"})
+    ET.SubElement(bg_layer, "node", {"package": pkg, "class": "android.view.ViewGroup", "bounds": "[66,1035][220,1189]"})
+    rv = ET.SubElement(root, "node", {"package": pkg, "class": "androidx.recyclerview.widget.RecyclerView", "scrollable": "true", "bounds": "[0,614][1080,2356]"})
+    row = ET.SubElement(rv, "node", {"package": pkg, "class": "android.widget.FrameLayout", "bounds": "[33,1110][1047,2018]"})
+    hsv = ET.SubElement(row, "node", {"package": pkg, "class": "android.widget.HorizontalScrollView", "scrollable": "false", "bounds": "[33,1289][1047,2018]"})
+    ET.SubElement(hsv, "node", {"package": pkg, "class": "android.view.ViewGroup", "bounds": "[33,1289][440,2018]"})
+    xml = ET.tostring(root, encoding="unicode")
+
+    nodes = [
+        {"text": "", "description": "", "resource_id": "", "class_name": "android.view.ViewGroup",
+         "bounds": (66, 1035, 220, 1189), "clickable": False, "scrollable": False, "package": pkg, "focused": False, "enabled": True},
+        {"text": "", "description": "", "resource_id": "", "class_name": "androidx.recyclerview.widget.RecyclerView",
+         "bounds": (0, 614, 1080, 2356), "clickable": False, "scrollable": True, "package": pkg, "focused": False, "enabled": True},
+        {"text": "", "description": "", "resource_id": "", "class_name": "android.widget.FrameLayout",
+         "bounds": (33, 1110, 1047, 2018), "clickable": False, "scrollable": False, "package": pkg, "focused": False, "enabled": True},
+        {"text": "", "description": "", "resource_id": "", "class_name": "android.widget.HorizontalScrollView",
+         "bounds": (33, 1289, 1047, 2018), "clickable": False, "scrollable": False, "package": pkg, "focused": False, "enabled": True},
+        {"text": "", "description": "", "resource_id": "", "class_name": "android.view.ViewGroup",
+         "bounds": (33, 1289, 440, 2018), "clickable": False, "scrollable": False, "package": pkg, "focused": False, "enabled": True},
+    ]
+    texts = [
+        {"text": "参考药品", "confidence": 0.99, "bounds": (441, 511, 637, 573)},
+        {"text": "方德·对乙酰氨基酚注射液", "confidence": 0.99, "bounds": (28, 1201, 509, 1249)},
+        {"text": "方德·对乙酰氨基酚", "confidence": 0.99, "bounds": (56, 1676, 414, 1728)},
+        {"text": "注射液", "confidence": 0.99, "bounds": (55, 1732, 192, 1788)},
+        {"text": "查看说明书", "confidence": 0.99, "bounds": (155, 1917, 316, 1959)},
+    ]
+    obs = Observation(png_bytes, xml, pkg, "com.tt.miniapphost.placeholder.MiniAppHostActivity0",
+                      (1080, 2400), (1080, 2400), "40.4.0", nodes, texts)
+    ds = drawer_state(obs)
+    assert ds is not None
+    evidence = product_image_evidence(obs, ds["viewport"])
+    assert evidence["ready"] is True
+    assert (66, 1035, 220, 1189) not in evidence["regions"]
+    assert evidence["regions"] == [(33, 1289, 440, 1667)]
+
+
+def test_drawer_state_ignores_packaging_ocr_inside_medicine_thumbnail():
+    from geo_collector.capture import drawer_state
+    from geo_collector.device import Observation
+
+    pkg = "com.aurora.xiaohe.aidoctor"
+    png_bytes = _png(Image.new("RGB", (1080, 2400), "white"))
+    nodes = [
+        {"text": "", "description": "", "resource_id": "", "class_name": "androidx.recyclerview.widget.RecyclerView",
+         "bounds": (0, 1086, 1080, 2334), "clickable": False, "scrollable": False, "package": pkg, "focused": False, "enabled": True},
+        {"text": "", "description": "", "resource_id": "", "class_name": "android.widget.FrameLayout",
+         "bounds": (55, 1086, 1025, 1317), "clickable": False, "scrollable": False, "package": pkg, "focused": False, "enabled": True},
+        {"text": "", "description": "", "resource_id": "", "class_name": "android.widget.FrameLayout",
+         "bounds": (55, 1317, 1025, 1548), "clickable": False, "scrollable": False, "package": pkg, "focused": False, "enabled": True},
+    ]
+    texts = [
+        {"text": "参考药品", "confidence": 0.998, "bounds": (442, 984, 636, 1044)},
+        # Tiny OCR inside the left medicine-box thumbnail sits 8px above the actual title.
+        {"text": "布洛芬昆悬液", "confidence": 0.843, "bounds": (136, 1156, 201, 1184)},
+        {"text": "美林·布洛芬混悬液>", "confidence": 0.996, "bounds": (251, 1164, 665, 1210)},
+    ]
+    obs = Observation(png_bytes, "<hierarchy/>", pkg, "com.aurora.xiaohe.aidoctor.MainActivity",
+                      (1080, 2400), (1080, 2400), "4.0.0", nodes, texts)
+    ds = drawer_state(obs)
+    assert ds is not None
+    assert ds["first_item"] == "美林布洛芬混悬液"

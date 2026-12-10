@@ -153,6 +153,46 @@ def combined_bubble_mask(r, g, b):
     return wenxin_mask | health_mask
 
 
+def dismiss_update_installer(engine, observation=None, package: str = PACKAGE):
+    """Decline unsolicited OS package-installer update prompts triggered when Baidu launches.
+
+    Strictly taps only an explicit '取消' button inside a packageinstaller dialog (never '继续'/'安装').
+    """
+    from ..device import DeviceError
+    current = observation if observation is not None else engine.observe()
+    for _ in range(2):
+        pkg = str(current.package or "")
+        if "packageinstaller" not in pkg.lower():
+            return current
+        cancel = next(
+            (
+                n for n in current.nodes
+                if n.get("package") == pkg
+                and n.get("clickable")
+                and str(n.get("text") or "").strip() == "取消"
+                and len(n.get("bounds") or ()) == 4
+            ),
+            None,
+        )
+        if cancel is None:
+            return current
+        bx = (cancel["bounds"][0] + cancel["bounds"][2]) / 2
+        by = (cancel["bounds"][1] + cancel["bounds"][3]) / 2
+        try:
+            engine.device.tap((bx, by), expected_package=pkg)
+            engine.log("baidu_update_installer_declined", installer_package=pkg)
+        except DeviceError:
+            pass
+        current = engine.observe()
+    return current
+
+
+def reuse_foreground(engine, package: str = PACKAGE) -> bool:
+    """Reuse Baidu if already foreground (after declining any unsolicited update-installer dialog)."""
+    current = dismiss_update_installer(engine, engine.observe(), package)
+    return current.package == package
+
+
 def ensure_main_tabs(engine, package: str = PACKAGE) -> None:
     """Close any open chat/subpage until Baidu MainActivity bottom tabs are visible."""
     from ..device import DeviceError

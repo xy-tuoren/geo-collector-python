@@ -13,10 +13,12 @@ from .baidu_common import (
     center_ai_tab_defaults,
     combined_bubble_mask,
     detect_subentry,
+    dismiss_update_installer,
     ensure_main_tabs,
     is_main_tabs_visible,
     match_question_node,
     portrait_geometry_ok,
+    reuse_foreground,
     tight_region,
 )
 from .common import edit, exact, label_taps, nodes, tap
@@ -243,7 +245,7 @@ def floating_scroll_button_physical(observation):
 
 
 def open(engine, task):
-    current = engine.observe()
+    current = dismiss_update_installer(engine, engine.observe(), PACKAGE)
     if not answer_ready(current):
         if current.package == PACKAGE and not is_main_tabs_visible(current):
             ensure_main_tabs(engine, PACKAGE)

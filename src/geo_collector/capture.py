@@ -1674,14 +1674,19 @@ class AnswerCapture:
                 continue
             unchanged = 0
             frame = crop(after.png, after_bounds)
+            timer_hook = self._hook("dynamic_timer_regions")
+            dyn_regions = timer_hook(after, after_bounds) if timer_hook is not None else None
             try:
-                seam = match_overlap(frames[-1], frame, expected_shift=distance)
+                seam = (match_overlap(frames[-1], frame, expected_shift=distance, dynamic_regions=dyn_regions)
+                        if dyn_regions else match_overlap(frames[-1], frame, expected_shift=distance))
             except CaptureError:
                 after = self._settled(after)
                 observed_at = self._save("seam-recapture", after)
                 after_bounds, frame_info = capture_viewport(after, self.viewport)
                 frame = crop(after.png, after_bounds)
-                seam = match_overlap(frames[-1], frame, expected_shift=distance)
+                dyn_regions = timer_hook(after, after_bounds) if timer_hook is not None else None
+                seam = (match_overlap(frames[-1], frame, expected_shift=distance, dynamic_regions=dyn_regions)
+                        if dyn_regions else match_overlap(frames[-1], frame, expected_shift=distance))
             if not seam["verified"] or seam["shift"] < 0 or image_size(frame)[1] <= seam["overlap"]:
                 raise CaptureError("正文接缝未证明连续新增内容")
             frames.append(frame)

@@ -192,7 +192,9 @@ def verify_capture_images(result, debug, delivery, *, match_overlap_fn=None, mat
             if not isinstance(seam, dict) or seam.get("verified") is not True or type(seam.get("overlap")) is not int:
                 raise CaptureError("原始接缝记录无效")
             matcher = _match_product_overlap if metadata is products else _match_overlap
-            measured = matcher(frames[index], frames[index + 1])
+            dyn_regions = seam.get("dynamic_regions") if metadata is not products else None
+            measured = (matcher(frames[index], frames[index + 1], dynamic_regions=dyn_regions)
+                        if dyn_regions else matcher(frames[index], frames[index + 1]))
             if measured["overlap"] != seam["overlap"] or image_size(frames[index + 1])[1] <= measured["overlap"]:
                 raise CaptureError("记录的接缝与原始帧不一致")
             overlaps.append(measured["overlap"])

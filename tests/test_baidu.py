@@ -372,3 +372,92 @@ def test_extract_baidu_wenxin_inline_shopping_drug_cards(tmp_path):
     assert rec["product_cards"][1]["brand"] == "感康"
     assert rec["product_cards"][1]["price"] == "¥7.5"
     assert "非常大药房旗舰店" not in rec["answer_text"]
+
+
+def test_health_answer_viewport_excludes_bottom_fade_gradient():
+    obs = _obs(_health_base_nodes())
+    vp = answer_viewport(obs)
+    # Bottom shortcut text is at y=2040 -> bottom_bar_top=2004 -> viewport bottom must stay <= 1882 to exclude the bottom fade overlay.
+    assert vp[3] <= 1882
+    assert vp[3] - vp[1] >= 1500
+
+
+def test_dismiss_update_installer_declines_only_cancel_button():
+    installer_pkg = "com.miui.packageinstaller"
+    installer_obs = Observation(
+        png=_png_bytes(),
+        xml="<hierarchy/>",
+        package=installer_pkg,
+        activity="com.miui.packageInstaller.ui.InstallPrepareAlertActivity",
+        logical_size=(1080, 2400),
+        physical_size=(1080, 2400),
+        version="1.0",
+        nodes=[
+            _node("android.widget.TextView", text="百度正尝试安装应用", bounds=(132, 1762, 948, 1830), package=installer_pkg),
+            _node("android.widget.Button", text="取消", bounds=(99, 2121, 523, 2259), clickable=True, package=installer_pkg),
+            _node("android.widget.Button", text="继续", bounds=(556, 2121, 981, 2259), clickable=True, package=installer_pkg),
+        ],
+        texts=[],
+    )
+    after_obs = _obs(_wenxin_base_nodes())
+    taps = []
+    logs = []
+
+    class FakeDevice:
+        def tap(self, point, expected_package=None):
+            taps.append((point, expected_package))
+
+    class FakeEngine:
+        device = FakeDevice()
+
+        def __init__(self):
+            self._calls = 0
+
+        def observe(self):
+            self._calls += 1
+            return after_obs
+
+        def log(self, event, **fields):
+            logs.append((event, fields))
+
+    res = baidu_common.dismiss_update_installer(FakeEngine(), installer_obs)
+    assert res is after_obs
+    assert len(taps) == 1
+    assert taps[0][1] == installer_pkg
+    assert 99 <= taps[0][0][0] <= 523 and 2121 <= taps[0][0][1] <= 2259
+    assert logs and logs[0][0] == "baidu_update_installer_declined"
+
+
+def test_health_dynamic_timer_regions_allows_ticking_promo_badge_and_rejects_oversized_mask():
+    import pytest
+    from geo_collector.images import CaptureError, match_overlap
+
+    obs = _obs(_health_base_nodes(extra=[
+        _node("android.widget.TextView", text="限时优惠 00:44:35", bounds=(346, 665, 583, 695)),
+        _node("android.widget.TextView", text="体温38.5℃以上可服布洛芬", bounds=(68, 760, 820, 810)),
+    ]))
+    vp = answer_viewport(obs)
+    regions = baidu_health.dynamic_timer_regions(obs, vp)
+    assert len(regions) == 1
+    l, t, r, b = regions[0]
+    assert r - l <= (vp[2] - vp[0]) * 0.28 and b - t <= (vp[3] - vp[1]) * 0.035
+
+    # Build two textured 600x1200 frames shifted by 200px differing ONLY inside a tiny countdown badge.
+    rng = np.random.default_rng(7)
+    canvas = rng.integers(30, 230, size=(1400, 600, 3), dtype=np.uint8)
+    f1 = Image.fromarray(canvas[:1200])
+    f2_arr = canvas[200:1400].copy()
+    f2_arr[300:324, 200:320] = 255 - f2_arr[300:324, 200:320]  # simulated ticking seconds inside badge
+    f2 = Image.fromarray(f2_arr)
+    b1, b2 = BytesIO(), BytesIO()
+    f1.save(b1, format="PNG")
+    f2.save(b2, format="PNG")
+
+    with pytest.raises(CaptureError):
+        match_overlap(b1.getvalue(), b2.getvalue())
+    seam = match_overlap(b1.getvalue(), b2.getvalue(), dynamic_regions=[(198, 298, 322, 326)])
+    assert seam["verified"] and seam["overlap"] == 1000 and seam["dynamic_regions"] == [[198, 298, 322, 326]]
+
+    # Oversized dynamic mask must be rejected.
+    with pytest.raises(CaptureError):
+        match_overlap(b1.getvalue(), b2.getvalue(), dynamic_regions=[(0, 200, 400, 400)])

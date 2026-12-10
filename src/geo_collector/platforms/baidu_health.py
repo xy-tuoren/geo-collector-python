@@ -13,10 +13,12 @@ from .baidu_common import (
     PACKAGE,
     baidu_edit_node,
     detect_subentry,
+    dismiss_update_installer,
     ensure_main_tabs,
     is_main_tabs_visible,
     match_question_node,
     portrait_geometry_ok,
+    reuse_foreground,
     tight_region,
 )
 from .common import exact, label_taps, nodes, tap
@@ -50,6 +52,7 @@ _PLACEHOLDER_RE = re.compile(r"^(?:发消息或按住说话|发消息|发送消�
 _LOADING_RE = re.compile(r"^(?:停止回答|停止生成|正在思考|思考中|正在生成|生成中|加载中|联网搜索中|搜索中)$")
 _REF_TITLE_RE = re.compile(r"^参考\s*(\d+)\s*篇(?:权威)?(?:文献|资料|指南|共识|医学文献|临床指南|药品说明书?)$")
 _SHEET_HEADER_RE = re.compile(r"^参考(?:资料|来源|文献)(?:\s*[（(]\s*(\d+)\s*[)）])?$")
+_COUNTDOWN_BADGE_RE = re.compile(r"^限时优惠\s*\d{2}:\d{2}:\d{2}$")
 _SHORTCUT_LABELS = frozenset({"问真人医生", "拍视频", "答题得现金", "涨知识领福利", "报告解读", "查疾病"})
 
 
@@ -416,7 +419,7 @@ def clean_session(observation, expected_draft: str | None = None) -> bool:
 
 
 def open(engine, task):
-    current = engine.observe()
+    current = dismiss_update_installer(engine, engine.observe(), PACKAGE)
     # Dismiss stray 参考资料 bottom sheet by tapping its close X / backdrop (never back, which exits chat!).
     if current.package == PACKAGE and _detect_sheet_top_physical(current) is not None:
         sheet_top = _detect_sheet_top_physical(current)
@@ -560,8 +563,8 @@ def answer_viewport(observation, composer_bounds):
     if not answer_ready(observation):
         raise CaptureError("无法从百度健康（文心健康管家）对话界面确定回答视口，拒绝猜测裁剪边界")
     top = header_bottom_logical(observation) + math.ceil(lh * 0.004)
-    # Trim the soft translucent white fade directly above the shortcut pills (~2.2% height).
-    bottom = bottom_bar_top_logical(observation) - math.ceil(lh * 0.022)
+    # Trim the translucent bottom fade gradient above the shortcut pills (~5.2% height).
+    bottom = bottom_bar_top_logical(observation) - math.ceil(lh * 0.052)
     # Inset horizontally (~3.2% per side) to stay inside the scrolling white answer card
     # and exclude the fixed outer cyan-to-lavender background gradient that breaks pixel seams.
     inset = max(12, math.ceil(lw * 0.032))
@@ -594,8 +597,31 @@ def capture_viewport_adjust(observation, base):
     # When not yet at the bottom of the answer card, a circular floating down-arrow sits in the
     # lower-right corner (~74%..81% ph); trim above it to guarantee glitch-free seams.
     if not completion_toolbar_visible(observation):
-        bottom = min(bottom, int(base[3] - ph * 0.095))
+        bottom = min(bottom, int(base[3] - ph * 0.065))
     return top, bottom, blockers
+
+
+def dynamic_timer_regions(observation, frame_bounds) -> list[tuple[int, int, int, int]]:
+    """Return tight frame-relative boxes for live ticking '限时优惠 HH:MM:SS' promo badges."""
+    if observation.package != PACKAGE:
+        return []
+    vl, vt, vr, vb = map(int, frame_bounds)
+    fw, fh = vr - vl, vb - vt
+    if fw <= 0 or fh <= 0:
+        return []
+    regions = []
+    for node in nodes(observation):
+        txt = str(node.get("text") or "").strip()
+        if not txt or not _COUNTDOWN_BADGE_RE.fullmatch(txt):
+            continue
+        pb = map_bounds(node["bounds"], observation.logical_size, observation.physical_size)
+        l = max(0, pb[0] - vl - 2)
+        t = max(0, pb[1] - vt - 2)
+        r = min(fw, pb[2] - vl + 2)
+        b = min(fh, pb[3] - vt + 2)
+        if l < r and t < b and (r - l) <= fw * 0.28 and (b - t) <= fh * 0.035:
+            regions.append((l, t, r, b))
+    return regions[:2]
 
 
 def completion_check(observation, viewport_physical, base_loading: bool) -> tuple[bool, bool, bool]:

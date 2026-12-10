@@ -187,12 +187,37 @@ def _unique_content_anchors(first: Image.Image, second: Image.Image, overlap: in
     return []
 
 
-def _match_overlap_images(first: Image.Image, second: Image.Image, expected_shift: float | None = None, *, unique_content: bool = False) -> dict:
+def _validate_dynamic_regions(regions, width: int, height: int) -> list[tuple[int, int, int, int]]:
+    """Validate tight frame-relative dynamic regions (e.g., live 1s promo countdown badges)."""
+    if not regions:
+        return []
+    if not isinstance(regions, (list, tuple)) or len(regions) > 2:
+        raise CaptureError("Dynamic seam regions must contain at most 2 tight rectangles")
+    validated = []
+    total_area = 0
+    for box in regions:
+        if (not isinstance(box, (list, tuple)) or len(box) != 4
+                or any(isinstance(v, bool) or not isinstance(v, int) for v in box)):
+            raise CaptureError("Dynamic seam region must be 4 integer coordinates")
+        l, t, r, b = box
+        if not (0 <= l < r <= width and 0 <= t < b <= height):
+            raise CaptureError("Dynamic seam region lies outside frame bounds")
+        if (r - l) > width * 0.28 or (b - t) > height * 0.035:
+            raise CaptureError("Dynamic seam region exceeds tight badge size limit")
+        total_area += (r - l) * (b - t)
+        validated.append((l, t, r, b))
+    if total_area > width * height * 0.008:
+        raise CaptureError("Total dynamic seam region area exceeds 0.8% limit")
+    return validated
+
+
+def _match_overlap_images(first: Image.Image, second: Image.Image, expected_shift: float | None = None, *, unique_content: bool = False, dynamic_regions=None) -> dict:
     """Core overlap verification operating directly on decoded RGB images."""
     if first.width != second.width:
         raise CaptureError("Adjacent frames have different widths")
     if expected_shift is not None and (not isfinite(expected_shift) or expected_shift < 0):
         raise CaptureError("Expected shift must be finite and nonnegative")
+    masked_boxes = _validate_dynamic_regions(dynamic_regions, second.width, second.height) if dynamic_regions else []
     minimum = max(24, round(min(first.height, second.height) * 0.06))
     maximum = min(first.height, second.height)
     if maximum < minimum or first.width < 24:
@@ -252,6 +277,10 @@ def _match_overlap_images(first: Image.Image, second: Image.Image, expected_shif
             # Bands locate the seam; every discarded pixel region must also
             # match. Callers must crop fixed controls out before matching.
             difference = np.abs(np.asarray(first, dtype=np.int16)[-overlap:] - np.asarray(second, dtype=np.int16)[:overlap])
+            if masked_boxes:
+                for l, t, r, b in masked_boxes:
+                    if t < overlap:
+                        difference[t:min(b, overlap), l:r] = 0
             if difference.max() > 18 or any(float(strip.mean()) > 2
                                           for strip in np.array_split(difference, 8, axis=0) if strip.size):
                 continue
@@ -274,17 +303,21 @@ def _match_overlap_images(first: Image.Image, second: Image.Image, expected_shif
     result = {"overlap": best_overlap, "shift": first.height - best_overlap, "score": max(0.0, 1.0 - best_error ** 0.5), "verified": True}
     if anchors:
         result["unique_content_anchors"] = anchors
+    if masked_boxes:
+        active_masked = [list(box) for box in masked_boxes if box[1] < best_overlap]
+        if active_masked:
+            result["dynamic_regions"] = active_masked
     return result
 
 
-def match_overlap(previous: bytes, current: bytes, expected_shift: float | None = None, *, unique_content: bool = False) -> dict:
+def match_overlap(previous: bytes, current: bytes, expected_shift: float | None = None, *, unique_content: bool = False, dynamic_regions=None) -> dict:
     """Return a verified suffix/prefix seam; score is confidence (1 is best).
 
     ``shift`` is previous-frame height minus overlap, including when the first
     frame was cropped. The requested gesture distance is only a search hint,
     never evidence that authorizes cropping. Ambiguous seams raise CaptureError.
     """
-    return _match_overlap_images(_image(previous), _image(current), expected_shift, unique_content=unique_content)
+    return _match_overlap_images(_image(previous), _image(current), expected_shift, unique_content=unique_content, dynamic_regions=dynamic_regions)
 
 
 def match_product_overlap(previous: bytes, current: bytes, expected_shift: float | None = None) -> dict:

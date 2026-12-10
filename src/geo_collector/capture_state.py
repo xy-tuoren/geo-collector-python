@@ -4,6 +4,7 @@ from __future__ import annotations
 from difflib import SequenceMatcher
 import re
 import unicodedata
+import xml.etree.ElementTree as ET
 
 import numpy as np
 
@@ -842,6 +843,19 @@ def drawer_state(observation):
              and not re.fullmatch(r"参考药品|推荐药品|全部药品|处方药|非处方药|OTC|医保[甲乙丙]类|去购买|购买|关闭|返回|拖动柄", _label(line), re.I)
              and not re.match(r"^(?:参考价|[¥￥]|[0-9]+(?:\.[0-9]+)?\s*(?:mg|ml|g|片|粒|袋|支|盒)(?:\W|$))", _label(line), re.I)]
     names.sort(key=lambda line: (line["bounds"][1], line["bounds"][0]))
+    if len(names) > 1:
+        photo_boxes = _product_image_boxes(observation, viewport, canvas_cards=True)
+        if photo_boxes:
+            non_photo = [
+                line for line in names
+                if not any(
+                    pb[0] <= (line["bounds"][0] + line["bounds"][2]) / 2 <= pb[2]
+                    and pb[1] <= (line["bounds"][1] + line["bounds"][3]) / 2 <= pb[3]
+                    for pb in photo_boxes
+                )
+            ]
+            if non_photo:
+                names = non_photo
     fixed_modal_sheet = (
         "miniapp" in (observation.activity or "").lower()
         and normalized(_label(header)) == "全部药品"
@@ -853,14 +867,63 @@ def drawer_state(observation):
             "first_item_bounds": names[0]["bounds"] if names else None}
 
 
+def _drawer_background_nodes(observation, viewport) -> set[tuple[str, tuple[int, int, int, int]]]:
+    """Return (class_name, logical_bounds) keys present in XML strictly outside the drawer RecyclerView."""
+    xml = getattr(observation, "xml", "") or ""
+    if "RecyclerView" not in xml:
+        return set()
+    try:
+        root = ET.fromstring(xml)
+    except ET.ParseError:
+        return set()
+    lw, lh = observation.logical_size
+    pw, ph = observation.physical_size
+    inside_keys: set[tuple[str, tuple[int, int, int, int]]] = set()
+    outside_keys: set[tuple[str, tuple[int, int, int, int]]] = set()
+    matched_recycler = False
+
+    def visit(element, inside=False):
+        nonlocal matched_recycler
+        attrs = element.attrib
+        pkg = attrs.get("package", "")
+        cls = attrs.get("class", "")
+        match = re.fullmatch(r"\[(-?\d+),(-?\d+)\]\[(-?\d+),(-?\d+)\]", attrs.get("bounds", ""))
+        raw = tuple(map(int, match.groups())) if match else None
+        physical = None
+        if raw and raw[0] < raw[2] and raw[1] < raw[3]:
+            vis = (max(0, raw[0]), max(0, raw[1]), min(lw, raw[2]), min(lh, raw[3]))
+            if vis[0] < vis[2] and vis[1] < vis[3]:
+                physical = map_bounds(vis, (lw, lh), (pw, ph))
+        own = (
+            cls.endswith("RecyclerView")
+            and physical is not None
+            and tuple(physical) == tuple(viewport)
+            and pkg in ("", observation.package)
+        )
+        if own:
+            matched_recycler = True
+        in_drawer = inside or own
+        if raw is not None and pkg in ("", observation.package):
+            (inside_keys if in_drawer else outside_keys).add((cls, raw))
+        for child in element:
+            visit(child, in_drawer)
+
+    visit(root)
+    return (outside_keys - inside_keys) if matched_recycler else set()
+
+
 def _product_image_boxes(observation, viewport, *, canvas_cards=False):
     """ImageView or unlabelled square Compose leaf regions, in physical pixels."""
     w, h = observation.logical_size
+    background_nodes = _drawer_background_nodes(observation, viewport) if canvas_cards else set()
     candidates = set()
     for node in observation.nodes:
         if node.get("package") not in ("", observation.package) or _label(node):
             continue
         box = node["bounds"]
+        if (background_nodes and not node.get("layout_hint")
+                and (node.get("class_name", ""), tuple(box)) in background_nodes):
+            continue
         bw, bh = box[2] - box[0], box[3] - box[1]
         if not (0 <= box[0] < box[2] <= w and 0 <= box[1] < box[3] <= h and w * .075 <= bw <= w * (.5 if node.get("layout_hint") else .40) and .6 <= bw / max(bh, 1) <= 1.7):
             continue
@@ -945,6 +1008,8 @@ def _product_image_boxes(observation, viewport, *, canvas_cards=False):
             if node.get("package") not in ("", observation.package) or _label(node) or node.get("class_name") != "android.view.ViewGroup":
                 continue
             nb = node["bounds"]
+            if background_nodes and (node.get("class_name", ""), tuple(nb)) in background_nodes:
+                continue
             if not (0 <= nb[0] < nb[2] <= w and 0 <= nb[1] < nb[3] <= h):
                 continue
             box = map_bounds(nb, observation.logical_size, observation.physical_size)
