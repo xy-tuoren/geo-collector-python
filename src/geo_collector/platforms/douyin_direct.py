@@ -17,6 +17,7 @@ import numpy as np
 
 from ..capture import (AnswerCapture, _answer_content_visible, answer_viewport, direct_question_bubble,
                        direct_scroll_seam, drawer_state, guide_visible, latest_user_bubble, question_bubble)
+from ..capture_state import is_session_divider_label
 from ..device import DeviceError, map_bounds, validate_geometry
 from ..goals import BEFORE_SEND, SESSION_HINTS, role_nodes
 from ..images import CaptureError, _image, stable
@@ -275,10 +276,10 @@ def session_boundary(observation):
         return None
     w, h = observation.logical_size
     visible = _labels(observation)
-    markers = [v for v in visible if v["label"] == "已开始新会话"
+    markers = [v for v in visible if is_session_divider_label(v["label"])
                and logical[1] < v["bounds"][1] < v["bounds"][3] < logical[3] - h * .025
-               and abs(sum(v["bounds"][::2]) / 2 - w / 2) < w * .08
-               and v["bounds"][2] - v["bounds"][0] < w * .4]
+               and abs(sum(v["bounds"][::2]) / 2 - w / 2) < w * .10
+               and v["bounds"][2] - v["bounds"][0] < w * .75]
     if not markers:
         return standalone_welcome_boundary(observation, logical, visible)
     marker = max(markers, key=lambda v: v["bounds"][3])
@@ -316,7 +317,7 @@ def reset_welcome_witness(before, after):
     if len(old) < 2 or len(prior) < 2:
         return None
     anchors = [exact(row['text']) for row in old[-2:]]
-    if min(map(len, anchors)) < 3 or '已开始新会话' in anchors or anchors != [exact(r['text']) for r in prior[-2:]]:
+    if min(map(len, anchors)) < 3 or any(is_session_divider_label(a) for a in anchors) or anchors != [exact(r['text']) for r in prior[-2:]]:
         return None
     for rows in (old, full):
         values = [exact(r['text']) for r in rows]
@@ -397,7 +398,7 @@ def draft_session_verdict(current, question, baseline):
                (baseline.package, baseline.activity, baseline.logical_size, baseline.physical_size)):
         return None, '需要同一小程序和尺寸下本题的空白新会话证据'
     source = session_boundary(baseline)['marker']
-    bounds = {tuple(n['bounds']) for n in anchors if exact(n.get('text') or n.get('description') or '') == '已开始新会话'}
+    bounds = {tuple(n['bounds']) for n in anchors if is_session_divider_label(n.get('text') or n.get('description') or '')}
     if len(bounds) != 1:
         return None, '需要绑定原图可见的新会话分隔本身'
     box = bounds.pop()
@@ -789,7 +790,7 @@ def sent(observation, task):
         bubble = direct_question_bubble(observation, task["text"], answer_viewport(observation))
         if not bubble:
             return False
-        markers = [item for item in _labels(observation) if item["label"] == "已开始新会话"]
+        markers = [item for item in _labels(observation) if is_session_divider_label(item["label"])]
         if not markers:
             return submission_evidence(task) is not None
         last = max(markers, key=lambda item: item["bounds"][3])

@@ -33,7 +33,14 @@ PRODUCT_TITLE = r"^(?:参考|推荐)药品(?:\s*[（(]?[0-9]+(?:种|个|款)[)�
 DRAWER_TITLE = r"^(?:参考|推荐|全部)药品(?:\s*[（(]?[0-9]+(?:种|个|款)[)）]?)?$"
 PRODUCT_ENTRY = r"^(?:查看(?:全部|所有)(?:参考|推荐)?药品|全部药品|更多药品)\s*(?:[>›〉》»→⟩]\s*)?$"
 GUIDE_HINT = r"^在这里查看[「『“\"]?历史对话[」』”\"]?$"
+SESSION_DIVIDER_PATTERN = re.compile(r"^已开始新(?:会话|对话)(?:[,，]下拉查看历史消息)?$")
+_MINIAPP_SHORTCUT_CONTROL_RE = re.compile(r"报告解读|立即下载|打开APP|[\+＋]?看病报销|拍报告|拍患处|拍药盒|拍药品|就医", re.I)
 _BASE_COMPOSER_PLACEHOLDERS = ("输入问题", "输入消息", "发送消息", "发消息", "按住说话")
+
+
+def is_session_divider_label(text: str) -> bool:
+    """True for Douyin Xiaohe mini-app new-session dividers (e.g. 已开始新会话 / 已开始新对话，下拉查看历史消息)."""
+    return bool(SESSION_DIVIDER_PATTERN.fullmatch(_exact_question(text)))
 
 
 def _platform_for(package: str, observation=None):
@@ -181,8 +188,8 @@ def answer_viewport(observation):
     # a mention of a control in answer prose cannot become a crop boundary.
     controls = [map_bounds(line["bounds"], observation.physical_size, observation.logical_size)
                 for line in _ocr(observation)
-                if re.fullmatch(r"报告解读|立即下载|拍报告|拍患处|拍药盒|就医", _label(line))]
-    controls += [node["bounds"] for node in nodes if re.fullmatch(r"报告解读|立即下载|拍报告|拍患处|拍药盒|就医", _label(node))]
+                if _MINIAPP_SHORTCUT_CONTROL_RE.fullmatch(_label(line))]
+    controls += [node["bounds"] for node in nodes if _MINIAPP_SHORTCUT_CONTROL_RE.fullmatch(_label(node))]
     if inputs:
         input_top = min(box[1] for box in inputs)
         strips = []
@@ -231,9 +238,9 @@ def session_boundary(observation, viewport):
         return None
     width = observation.physical_size[0]
     markers = [line["bounds"] for line in _physical_labels(observation)
-               if _exact_question(_label(line)) == "已开始新会话"
+               if is_session_divider_label(_label(line))
                and viewport[1] <= line["bounds"][1] < line["bounds"][3] <= viewport[3]
-               and line["bounds"][2] - line["bounds"][0] < width * .5
+               and line["bounds"][2] - line["bounds"][0] < width * .75
                and abs((line["bounds"][0] + line["bounds"][2]) / 2 - width / 2) < width * .15]
     return max(markers, key=lambda box: box[3], default=None)
 
@@ -1108,7 +1115,8 @@ def _answer_content_visible(observation, viewport, question):
         if not content_top <= box[1] < box[3] <= viewport[3] or len(value) < 6 or value in expected:
             continue
         if (re.match(r"^(?:小荷AI医生|AI回答仅供参考|AI生成|本回答由AI生成|豆包|嗨[，,]我是豆包|有什么我能帮你的吗|为你推荐|停止生成|停止回答|正在思考|思考中|生成中|正在生成|加载中|联网搜索中|你还可以问|猜你想问|搜索\s*\d+\s*个关键词)", text, re.I)
-                or re.fullmatch(r"(?:发送消息|发消息或按住说话[…\.]*|按住说话|输入问题|输入消息|开启新会话|新会话|报告解读|立即下载|拍患处|拍报告|免费咨询|参考药品|推荐药品|对话|AI\s*创作|拍题答疑|出行用豆包)", text)
+                or re.fullmatch(r"(?:发送消息|发消息或按住说话[…\.]*|按住说话|输入问题|输入消息|开启新会话|新会话|报告解读|立即下载|打开APP|[\+＋]?看病报销|拍患处|拍报告|拍药品|免费咨询|参考药品|推荐药品|对话|AI\s*创作|拍题答疑|出行用豆包)", text, re.I)
+                or is_session_divider_label(text)
                 or re.fullmatch(TITLE, re.sub(r"\s+", "", text)) or value.isdigit()):
             continue
         if re.search(r"[A-Za-z\u4e00-\u9fff]", text):

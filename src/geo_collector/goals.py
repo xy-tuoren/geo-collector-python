@@ -28,7 +28,7 @@ SESSION_STEP = "douyin-direct.session_boundary"
 BEFORE_SEND = "douyin-direct.before_send"
 SESSION_EVIDENCE = ["当前小荷小程序、单次新会话确认和最新会话分隔",
                     "分隔以下为空白，或只有可复验的系统欢迎卡且没有用户发言、其他回答或遮挡"]
-SESSION_HINTS = ["已开始新会话", "AI医生", "你可以这样问我", "系统欢迎卡"]
+SESSION_HINTS = ["已开始新会话", "已开始新对话", "AI医生", "你可以这样问我", "系统欢迎卡"]
 
 CAPTURE_OBJECTIVES = {
     "xiaohe.new_session": ("进入没有旧回答的小荷新会话首页", ["小荷前台应用", "唯一空输入框且正文视口无历史问答残留"]),

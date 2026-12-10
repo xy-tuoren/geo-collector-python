@@ -628,3 +628,73 @@ def test_expanded_composer_covering_divider_scrolls_to_reveal_before_send(tmp_pa
     assert len([c for c in phone.calls if c[0] == "send"]) == 1
     proof = direct.submission_evidence(run["tasks"][0], tmp_path / "run")
     assert proof is not None and proof["session_evidence"] == "blank" and proof["draft_evidence"] == "blank"
+
+
+def test_douyin_direct_accepts_new_session_divider_and_shortcut_strip_in_40_5():
+    from io import BytesIO
+    from PIL import Image, ImageDraw
+    from geo_collector.capture_state import answer_viewport, session_boundary as capture_session_boundary
+    from geo_collector.device import Observation
+
+    w, h = 1080, 2400
+    img = Image.new("RGB", (w, h), (245, 246, 248))
+    draw = ImageDraw.Draw(img)
+    # White welcome card inside container [0, 708, 1080, 1250]
+    draw.rectangle((36, 708, 990, 1246), fill=(255, 255, 255))
+    # Simulate dark ink inside each text line box so _card_pixels verifies text pixels
+    line_boxes = [
+        (118, 642, 256, 694),
+        (75, 766, 903, 819),
+        (75, 839, 868, 892),
+        (75, 913, 512, 962),
+        (75, 1010, 421, 1063),
+        (79, 1083, 574, 1133),
+        (80, 1156, 484, 1205),
+    ]
+    for l, t, r, b in line_boxes:
+        for y in range(t + 10, b - 10, 8):
+            draw.rectangle((l + 6, y, r - 6, y + 3), fill=(30, 30, 30))
+    buf = BytesIO()
+    img.save(buf, format="PNG")
+
+    pkg = direct.PACKAGE
+    nodes = [
+        {"package": pkg, "class_name": "android.widget.FrameLayout", "text": "", "description": "",
+         "resource_id": "", "bounds": [0, 0, 1080, 2356], "clickable": False, "scrollable": False, "focused": False, "enabled": True},
+        {"package": pkg, "class_name": "android.widget.ImageView", "text": "", "description": "关闭",
+         "resource_id": pkg + ":id/axi", "bounds": [954, 121, 1058, 209], "clickable": True, "scrollable": False, "focused": False, "enabled": True},
+        {"package": pkg, "class_name": "android.view.ViewGroup", "text": "", "description": "",
+         "resource_id": "", "bounds": [0, 708, 1080, 1250], "clickable": False, "scrollable": False, "focused": False, "enabled": True},
+        # Shortcut strip above composer (报告解读 | 打开APP | +看病报销 | 拍)
+        {"package": pkg, "class_name": "android.widget.HorizontalScrollView", "text": "", "description": "",
+         "resource_id": "", "bounds": [0, 1958, 1080, 2100], "clickable": False, "scrollable": True, "focused": False, "enabled": True},
+        # Voice composer container
+        {"package": pkg, "class_name": "android.view.ViewGroup", "text": "", "description": "",
+         "resource_id": "", "bounds": [0, 2100, 1080, 2312], "clickable": False, "scrollable": False, "focused": False, "enabled": True},
+    ]
+    texts = [
+        {"text": "小荷AI医生", "confidence": 0.999, "bounds": [133, 137, 451, 192]},
+        {"text": "AI生成非医疗诊断可能有误仅供参考，不适请就医", "confidence": 0.999, "bounds": [144, 250, 935, 287]},
+        {"text": "已开始新对话，下拉查看历史消息", "confidence": 1.0, "bounds": [270, 541, 811, 582]},
+        {"text": "AI医生", "confidence": 0.99, "bounds": [118, 642, 256, 694]},
+        {"text": "你好，我是小荷健康推出的AI健康咨询助", "confidence": 0.999, "bounds": [75, 766, 903, 819]},
+        {"text": "手，可以为你提供全天24小时的健康帮", "confidence": 1.0, "bounds": [75, 839, 868, 892]},
+        {"text": "助，快来和我对话吧！", "confidence": 0.988, "bounds": [75, 913, 512, 962]},
+        {"text": "你可以这样问我：", "confidence": 0.986, "bounds": [75, 1010, 421, 1063]},
+        {"text": "·小肚子胀胀的怎么回事", "confidence": 0.989, "bounds": [79, 1083, 574, 1133]},
+        {"text": "·便秘怎么快速排便", "confidence": 0.996, "bounds": [80, 1156, 484, 1205]},
+        {"text": "报告解读", "confidence": 1.0, "bounds": [74, 2020, 292, 2069]},
+        {"text": "打开APP", "confidence": 1.0, "bounds": [371, 2020, 592, 2070]},
+        {"text": "+看病报销", "confidence": 0.975, "bounds": [671, 2020, 890, 2069]},
+        {"text": "拍", "confidence": 0.997, "bounds": [965, 2016, 1079, 2074]},
+        {"text": "按住说话", "confidence": 0.999, "bounds": [439, 2176, 637, 2235]},
+    ]
+    obs = Observation(buf.getvalue(), "<hierarchy/>", pkg, "com.tt.miniapphost.placeholder.MiniAppHostActivity0",
+                      (w, h), (w, h), "40.5.0", nodes, texts)
+    vp = answer_viewport(obs)
+    assert vp[3] <= 1958, f"shortcut strip must be cropped out of viewport, got {vp}"
+    assert capture_session_boundary(obs, vp) == [270, 541, 811, 582]
+    b = direct.session_boundary(obs)
+    assert b is not None and b["marker"] == (270, 541, 811, 582)
+    assert direct.session_evidence(obs) == "welcome"
+    assert direct.clean_session(obs) is True
