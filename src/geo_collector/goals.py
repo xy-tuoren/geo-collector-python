@@ -21,7 +21,12 @@ CONTRACT = {
     "agent_loop": "run/resume 退出码20 → `handoff` 读取目标、证据、候选和 SHA256 → `repair --preview` 离线试验，再提交能解释现场的方案 → `teach status|tap|swipe|back|perception|interrupt` 逐步驱动手机（CLI记录每跳页面证据）或 repair/recover → resume 验收；verify通过才结束",
     "unattended": "正常采集本地连续执行，默认只返回结果或退出码20；已验证规则直接本地复用，不调用任何内置模型",
 }
-ROLES = {"question", "citations_header", "citations_rows", "products_header", "products_entry", "input", "answer_page", "session_welcome", "session_divider"}
+ROLES = {
+    "question", "citations_header", "citations_rows", "products_header",
+    "products_entry", "input", "answer_page", "session_welcome", "session_divider",
+    "completion_marker", "floating_control", "shortcut_strip", "dynamic_region",
+}
+_MULTI_MATCH_ROLES = {"question", "citations_rows", "completion_marker", "floating_control", "dynamic_region"}
 
 # These are result requirements, not an executable workflow or Agent assertions.
 SESSION_STEP = "douyin-direct.session_boundary"
@@ -91,7 +96,10 @@ def repair_context(state, step, reason):
     readonly = step in {"capture.review", "products.images_wait", BEFORE_SEND} or step.endswith(".results_ready") or step.startswith("layout.")
     resolutions = ["resume"]
     if step != "products.images_wait" and not step.endswith(".results_ready"):
-        resolutions.append("repair.layout" if step.startswith("layout.") else "repair.perception")
+        if step == "capture.review":
+            resolutions.extend(["repair.perception", "repair.layout"])
+        else:
+            resolutions.append("repair.layout" if step.startswith("layout.") else "repair.perception")
     if not readonly and step != "page.perception" and not step.endswith(".send"):
         resolutions.extend(["teach.explore", "repair.explore"])
     task = next((task for task in state.get("tasks", []) if (task["entry"], task["index"]) == (state.get("entry"), state.get("index"))), None)
@@ -170,7 +178,7 @@ def bind_roles(plan, observation, *, require=False):
         matches = role_matches(target, observation, nodes)
         if target["kind"] == "ocr":
             nodes.extend(matches)
-        if role not in {"question", "citations_rows"} and len({tuple(n["bounds"]) for n in matches}) > 1:
+        if role not in _MULTI_MATCH_ROLES and len({tuple(n["bounds"]) for n in matches}) > 1:
             raise LocateError("页面角色不唯一：" + role)
         if require and not matches:
             raise LocateError("现场未找到页面角色：" + role)

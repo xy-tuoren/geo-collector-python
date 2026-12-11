@@ -58,6 +58,7 @@ from .capture_state import (
     drawer_state,
     guide_visible,
     latest_user_bubble,
+    learned_dynamic_regions,
     network_error_visible,
     product_image_evidence,
     product_state,
@@ -67,7 +68,7 @@ from .capture_state import (
 from .capture_verify import verify_capture_images, verify_direct_capture_identity
 from .carousels import ProductCarousels, product_carousels
 from .device import DeviceError, physical_to_logical, validate_geometry
-from .goals import role_nodes
+from .goals import role_labels, role_nodes
 from .images import CaptureError, _image, compose, crop, image_size, match_overlap, match_product_overlap, stable, stable_with_jitter
 from .recovery import load_observation, save_observation
 from .storage import read_json, write_json
@@ -492,6 +493,12 @@ class AnswerCapture:
             explicit_complete = False
             if callable(completion_fn):
                 loading, platform_complete, explicit_complete = completion_fn(after, self.viewport, loading)
+            if not loading and not explicit_complete:
+                for item in role_labels(after, "completion_marker"):
+                    box = item["bounds"]
+                    if self.viewport[1] <= box[1] < box[3] <= self.viewport[3]:
+                        explicit_complete = True
+                        break
             content_seen = content_seen or _answer_content_visible(after, self.viewport, question)
             compare_bounds = self._stability_bounds(after, navigation=use_nav)
             if platform_complete and not loading and stable(current.png, after.png, bounds=compare_bounds):
@@ -1705,7 +1712,13 @@ class AnswerCapture:
             unchanged = 0
             frame = crop(after.png, after_bounds)
             timer_hook = self._hook("dynamic_timer_regions")
-            dyn_regions = timer_hook(after, after_bounds) if timer_hook is not None else None
+            def _dyn_regions(obs, bounds):
+                boxes = list(timer_hook(obs, bounds)) if timer_hook is not None else []
+                for box in learned_dynamic_regions(obs, bounds):
+                    if box not in boxes and len(boxes) < 2:
+                        boxes.append(box)
+                return boxes
+            dyn_regions = _dyn_regions(after, after_bounds)
             try:
                 seam = (match_overlap(frames[-1], frame, expected_shift=distance, dynamic_regions=dyn_regions)
                         if dyn_regions else match_overlap(frames[-1], frame, expected_shift=distance))
@@ -1714,7 +1727,7 @@ class AnswerCapture:
                 observed_at = self._save("seam-recapture", after)
                 after_bounds, frame_info = capture_viewport(after, self.viewport)
                 frame = crop(after.png, after_bounds)
-                dyn_regions = timer_hook(after, after_bounds) if timer_hook is not None else None
+                dyn_regions = _dyn_regions(after, after_bounds)
                 seam = (match_overlap(frames[-1], frame, expected_shift=distance, dynamic_regions=dyn_regions)
                         if dyn_regions else match_overlap(frames[-1], frame, expected_shift=distance))
             if not seam["verified"] or seam["shift"] < 0 or image_size(frame)[1] <= seam["overlap"]:

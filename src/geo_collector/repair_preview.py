@@ -127,9 +127,17 @@ def preview_plan(request, observation, plan=None, *, point_override=None):
             if 'perception' in plan:
                 scene = bind_roles(plan, observation, require=True)
             elif 'layout' in plan:
-                if request['step'] != 'layout.' + plan['layout']['role']:
-                    raise ValueError('布局角色与当前请求不符')
-                scene = apply_layout(plan, observation)
+                role_name = plan['layout']['role']
+                if role_name == 'exclude_band' and request['step'] == 'capture.review':
+                    scene = apply_layout(plan, observation)
+                    marker = 'exclude_top' if plan['layout']['edge'] == 'top' else 'exclude_bottom'
+                    band_node = next((n for n in scene.nodes if n.get('collector_role') == marker), None)
+                    if band_node is not None:
+                        result['exclude_band'] = {'edge': plan['layout']['edge'], 'bounds': list(band_node['bounds'])}
+                else:
+                    if request['step'] != 'layout.' + role_name:
+                        raise ValueError('布局角色与当前请求不符')
+                    scene = apply_layout(plan, observation)
             else:
                 action = plan['actions'][0]
                 if not request['step'].endswith('.send'):

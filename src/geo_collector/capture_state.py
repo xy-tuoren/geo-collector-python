@@ -210,6 +210,10 @@ def answer_viewport(observation):
                 strips.append(box)
         if strips:
             bottom = min(bottom, min(box[1] for box in strips))
+    for strip_node in role_nodes(observation, "shortcut_strip"):
+        box = strip_node["bounds"]
+        if lh * .55 <= box[1] < bottom and box[3] - box[1] <= lh * .14:
+            bottom = min(bottom, box[1])
     content_boxes = [node["bounds"] for node in nodes
                      if node["bounds"][2] - node["bounds"][0] >= lw * .90
                      and lh * .07 <= node["bounds"][1] < lh * .20
@@ -475,10 +479,69 @@ def capture_viewport(observation, base):
         blockers.append(direct)
         # The MiniApp has a large soft shadow outside its accessibility box.
         bottom = min(bottom, direct[1] - (direct[2] - direct[0]) * .5)
+    ph = observation.physical_size[1]
+    for item in role_labels(observation, "floating_control"):
+        fbox = item["bounds"]
+        if not (base[1] <= fbox[1] < fbox[3] <= base[3] + ph * .04) or fbox[3] - fbox[1] > ph * .14:
+            continue
+        if fbox[1] >= base[1] + (base[3] - base[1]) * .65:
+            blockers.append(fbox)
+            bottom = min(bottom, int(fbox[1]) - round(ph * .005))
+        elif fbox[3] <= base[1] + (base[3] - base[1]) * .25:
+            blockers.append(fbox)
+            top = max(top, int(fbox[3]) + round(ph * .005))
+    for band in role_labels(observation, "exclude_top"):
+        bbox = band["bounds"]
+        if bbox[3] > top and bbox[3] < bottom - ph * .25:
+            cap_top = bbox[3]
+            bubble = latest_user_bubble(observation, base)
+            if bubble is not None and bubble["bounds"][1] < cap_top:
+                cap_top = max(top, bubble["bounds"][1] - round(ph * .006))
+            if cap_top > top:
+                blockers.append((base[0], int(top), base[2], int(cap_top)))
+                top = cap_top
+    for band in role_labels(observation, "exclude_bottom"):
+        bbox = band["bounds"]
+        if bbox[1] < bottom and bbox[1] > top + ph * .25:
+            blockers.append((base[0], int(bbox[1]), base[2], int(bottom)))
+            bottom = bbox[1]
     bounds = (base[0], int(top), base[2], int(bottom))
-    if bounds[3] - bounds[1] < observation.physical_size[1] * .30:
+    if bounds[3] - bounds[1] < ph * .30:
         raise CaptureError("浮动控件使正式正文视口过小，无法可靠采集")
     return bounds, {"occlusion_checked": True, "viewport_physical": list(bounds), "excluded_controls": [list(box) for box in blockers]}
+
+
+def learned_dynamic_regions(observation, frame_bounds) -> list[tuple[int, int, int, int]]:
+    """Convert learned dynamic_region roles into tight frame-relative seam masks."""
+    vl, vt, vr, vb = map(int, frame_bounds)
+    fw, fh = vr - vl, vb - vt
+    if fw <= 0 or fh <= 0:
+        return []
+    regions = []
+    total_area = 0
+    for item in role_labels(observation, "dynamic_region"):
+        pb = item["bounds"]
+        if pb[3] <= vt or pb[1] >= vb or pb[2] <= vl or pb[0] >= vr:
+            continue
+        pad = 4
+        l = max(0, int(pb[0]) - vl - pad)
+        t = max(0, int(pb[1]) - vt - pad)
+        r = min(fw, int(pb[2]) - vl + pad)
+        b = min(fh, int(pb[3]) - vt + pad)
+        if not (0 <= l < r <= fw and 0 <= t < b <= fh):
+            continue
+        if (r - l) > fw * .28 or (b - t) > fh * .035:
+            continue
+        area = (r - l) * (b - t)
+        if total_area + area > fw * fh * .008:
+            continue
+        box = (l, t, r, b)
+        if box not in regions:
+            regions.append(box)
+            total_area += area
+        if len(regions) >= 2:
+            break
+    return regions
 
 
 def _parse_zh_number(raw):

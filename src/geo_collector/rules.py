@@ -2,8 +2,10 @@ from __future__ import annotations
 
 import hashlib
 import io
+import json
 import re
 import time
+import zipfile
 from pathlib import Path
 
 import numpy as np
@@ -80,9 +82,25 @@ def validate_recipe(recipe):
         return recipe
     if isinstance(recipe, dict) and set(recipe) == {"layout"}:
         layout = recipe["layout"]
-        if not isinstance(layout, dict) or set(layout) - {"role", "target", "photo_region"}:
+        if not isinstance(layout, dict):
+            raise ValueError("布局修复必须为对象")
+        role = layout.get("role")
+        if role == "exclude_band":
+            if set(layout) - {"role", "target", "edge", "margin_fraction"}:
+                raise ValueError("exclude_band 只接受 role、target、edge 和 margin_fraction")
+            if layout.get("edge") not in {"top", "bottom"}:
+                raise ValueError("exclude_band 的 edge 必须为 top 或 bottom")
+            target = layout.get("target", {})
+            if not isinstance(target, dict) or target.get("kind") not in {"node", "ocr"} or "offset" in target:
+                raise ValueError("exclude_band 必须使用真实节点或 OCR 锚点，不能用偏移或裸坐标")
+            validate_recipe({"actions": [{"type": "tap", "target": target}]})
+            margin = layout.get("margin_fraction")
+            if isinstance(margin, bool) or not isinstance(margin, (int, float)) or not np.isfinite(margin) or not .005 <= float(margin) <= .08:
+                raise ValueError("exclude_band 的 margin_fraction 必须在 0.005～0.08 之间")
+            return recipe
+        if set(layout) - {"role", "target", "photo_region"}:
             raise ValueError("布局修复只接受 role、节点 target 和可选 photo_region")
-        if layout.get("role") not in {"answer_container", "product_list", "product_images"}:
+        if role not in {"answer_container", "product_list", "product_images"}:
             raise ValueError("未知布局角色")
         target = layout.get("target", {})
         if target.get("kind") != "node" or "offset" in target:
@@ -90,7 +108,7 @@ def validate_recipe(recipe):
         validate_recipe({"actions": [{"type": "tap", "target": target}]})
         region = layout.get("photo_region")
         if region is not None:
-            if layout["role"] != "product_images":
+            if role != "product_images":
                 raise ValueError("仅药品卡片允许相对图片区域")
             # Reuse the existing normalized-region validator.
             validate_recipe({"actions": [{"type": "tap", "target": {**target, "region": region}}]})
@@ -166,6 +184,37 @@ def apply_layout(recipe, observation):
     layout = recipe["layout"]
     target, role = layout["target"], layout["role"]
     w, h = observation.logical_size
+    if role == "exclude_band":
+        from .goals import role_matches
+        matches = role_matches(target, observation, observation.nodes)
+        if not matches:
+            raise LocateError("排除条带锚点不存在")
+        edge = layout["edge"]
+        margin = h * float(layout["margin_fraction"])
+        marker_role = "exclude_top" if edge == "top" else "exclude_bottom"
+        nodes = [dict(node) for node in observation.nodes if node.get("collector_role") != marker_role]
+        if edge == "top":
+            anchor_bottom = max(item["bounds"][3] for item in matches)
+            if anchor_bottom > h * .35:
+                raise LocateError("顶部排除锚点不在屏幕上半区")
+            band = [0, anchor_bottom, w, min(h * .40, anchor_bottom + margin)]
+        else:
+            anchor_top = min(item["bounds"][1] for item in matches)
+            if anchor_top < h * .55:
+                raise LocateError("底部排除锚点不在屏幕下半区")
+            band = [0, max(h * .50, anchor_top - margin), w, anchor_top]
+        if band[3] <= band[1]:
+            raise LocateError("排除条带区域无效")
+        nodes.append({
+            "package": observation.package,
+            "bounds": band,
+            "class_name": "collector.ExcludeBand",
+            "text": "",
+            "collector_role": marker_role,
+            "layout_hint": True,
+            "exclude_margin": float(layout["margin_fraction"]),
+        })
+        return replace(observation, nodes=nodes)
     matches = {tuple(node["bounds"]): node for node in observation.nodes
                if node.get("package") == observation.package and node.get(target["attr"]) == target["value"]
                and in_region(node["bounds"], (w, h), target.get("region", [0, 0, 1, 1]))}
@@ -429,6 +478,26 @@ def infer_target(observation, physical_point, assets: Path | None, hints=(), *, 
 
 FAILURE_LIMIT = 3
 VERSION_HISTORY = 8
+RULE_BUNDLE_FORMAT = "geo-collector-rule-bundle"
+RULE_BUNDLE_VERSION = 1
+
+
+def _recipe_template_files(obj) -> set[str]:
+    """Collect template filenames referenced anywhere inside a validated recipe."""
+    found: set[str] = set()
+    if isinstance(obj, dict):
+        if obj.get("kind") == "template" and isinstance(obj.get("file"), str):
+            found.add(obj["file"])
+        for val in obj.values():
+            found.update(_recipe_template_files(val))
+    elif isinstance(obj, list):
+        for item in obj:
+            found.update(_recipe_template_files(item))
+    return found
+
+
+def _recipe_uses_template(recipe) -> bool:
+    return bool(_recipe_template_files(recipe))
 
 
 def rule_eligible(rule, version=None):
@@ -449,11 +518,12 @@ class RuleStore:
         return read_json(self.file) if self.file.exists() else {"version": 1, "rules": {}}
 
     def candidates(self, package, step, observation=None):
-        """Same activity and aspect ratio are required; the app version only ranks.
+        """Same activity is required; semantic rules generalize across portrait aspect ratios.
 
         A rule verified on another version is still tried, so an app update does
-        not discard every learned locator at once. Failures are counted per rule
-        and a rule is disabled only after FAILURE_LIMIT consecutive failures.
+        not discard every learned locator at once. Pure semantic (node/OCR) rules
+        tolerate up to 15% aspect-ratio variation across portrait phones, while
+        pixel template rules stay within 2%. Exact version and ratio rank first.
         """
         entry = self.all()["rules"].get(f"{package}:{step}")
         if not entry:
@@ -461,18 +531,26 @@ class RuleStore:
         candidates = [entry, *reversed(entry.get("variants", []))]
         version = observation.version if observation else None
 
+        def _ratio_diff(rule):
+            if not observation:
+                return 0.0
+            size = rule.get("screen_size", observation.logical_size)
+            return abs((size[0] / size[1]) / (observation.logical_size[0] / observation.logical_size[1]) - 1)
+
         def compatible(rule):
             if not rule_eligible(rule, version):
                 return False
             if not observation:
                 return True
-            size = rule.get("screen_size", observation.logical_size)
-            return (rule.get("activity", observation.activity) == observation.activity
-                    and abs((size[0] / size[1]) / (observation.logical_size[0] / observation.logical_size[1]) - 1) <= .02)
+            if rule.get("activity", observation.activity) != observation.activity:
+                return False
+            tol = .02 if _recipe_uses_template(rule.get("recipe", {})) else .15
+            return _ratio_diff(rule) <= tol
 
         def rank(rule):
             known = version is not None and (rule.get("app_version") == version or version in rule.get("verified_versions", []))
-            return (0 if known else 1, rule.get("failures", 0), -(rule.get("last_success_at") or rule.get("verified_at") or 0))
+            exact_ratio = _ratio_diff(rule) <= .02
+            return (0 if known else 1, 0 if exact_ratio else 1, rule.get("failures", 0), -(rule.get("last_success_at") or rule.get("verified_at") or 0))
 
         return sorted([rule for rule in candidates if compatible(rule)], key=rank)
 
@@ -553,3 +631,228 @@ class RuleStore:
                                "last_error": rule.get("last_error") or rule.get("reason"),
                                "invalidated_version": rule.get("invalidated_version")})
         return report
+
+    def export_bundle(self, destination: Path, *, include_lessons: bool = True, packages: set[str] | None = None) -> dict:
+        """Export active, validated rules, referenced templates, and optional active lessons to a portable ZIP."""
+        destination = Path(destination).resolve()
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        with file_lock(self.root / ".rules.lock"):
+            raw = self.all()
+            exported_rules: dict[str, dict] = {}
+            template_bytes: dict[str, bytes] = {}
+            template_hashes: dict[str, str] = {}
+            pkg_set: set[str] = set()
+            for key, entry in raw.get("rules", {}).items():
+                if not entry.get("active"):
+                    continue
+                pkg = key.split(":", 1)[0]
+                if packages and pkg not in packages:
+                    continue
+                recipe = entry.get("recipe")
+                try:
+                    validate_recipe(recipe)
+                except ValueError:
+                    continue
+                needed = _recipe_template_files(recipe)
+                missing_asset = False
+                staged: dict[str, bytes] = {}
+                for fname in needed:
+                    if Path(fname).name != fname:
+                        missing_asset = True
+                        break
+                    asset_path = (self.assets / fname).resolve()
+                    if not asset_path.is_relative_to(self.assets) or not asset_path.is_file():
+                        missing_asset = True
+                        break
+                    staged[fname] = asset_path.read_bytes()
+                if missing_asset:
+                    continue
+                for fname, data in staged.items():
+                    template_bytes[fname] = data
+                    template_hashes[fname] = hashlib.sha256(data).hexdigest()
+                versions = [v for v in entry.get("verified_versions", [entry.get("app_version")]) if v]
+                exported_rules[key] = {
+                    "recipe": recipe,
+                    "source": entry.get("source", "agent"),
+                    "app_version": entry.get("app_version"),
+                    "verified_versions": versions[-VERSION_HISTORY:],
+                    "activity": entry.get("activity"),
+                    "screen_size": list(entry.get("screen_size") or []),
+                }
+                pkg_set.add(pkg)
+            exported_lessons = []
+            if include_lessons:
+                from .lessons import LessonStore
+                lstore = LessonStore(self.root)
+                for item in lstore.list(include_inactive=False):
+                    if packages and item.get("package") and item["package"] not in packages:
+                        continue
+                    exported_lessons.append({
+                        "entry": item.get("entry", ""),
+                        "package": item.get("package", ""),
+                        "step": item.get("step", ""),
+                        "activity": item.get("activity", ""),
+                        "match_texts": list(item.get("match_texts") or []),
+                        "strategy": item.get("strategy", "note"),
+                        "role": item.get("role"),
+                        "note": item.get("note", ""),
+                        "source": item.get("source", "agent"),
+                    })
+            manifest = {
+                "format": RULE_BUNDLE_FORMAT,
+                "version": RULE_BUNDLE_VERSION,
+                "exported_at": time.time(),
+                "rule_count": len(exported_rules),
+                "template_count": len(template_bytes),
+                "lesson_count": len(exported_lessons),
+                "packages": sorted(pkg_set),
+                "template_hashes": template_hashes,
+            }
+            with zipfile.ZipFile(destination, "w", compression=zipfile.ZIP_DEFLATED) as archive:
+                archive.writestr("manifest.json", json.dumps(manifest, ensure_ascii=False, indent=2))
+                archive.writestr("rules.json", json.dumps({"version": 1, "rules": exported_rules}, ensure_ascii=False, indent=2))
+                if include_lessons:
+                    archive.writestr("lessons.json", json.dumps({"version": 1, "lessons": exported_lessons}, ensure_ascii=False, indent=2))
+                for fname, data in sorted(template_bytes.items()):
+                    archive.writestr(f"templates/{fname}", data)
+        return {
+            "bundle": str(destination),
+            "exported_rules": len(exported_rules),
+            "exported_templates": len(template_bytes),
+            "exported_lessons": len(exported_lessons),
+            "packages": sorted(pkg_set),
+        }
+
+    def import_bundle(self, source: Path, *, include_lessons: bool = True, replace: bool = False) -> dict:
+        """Validate and merge a portable rule bundle into this RuleStore safely."""
+        source = Path(source).resolve()
+        if not source.is_file():
+            raise ValueError(f"规则包文件不存在：{source}")
+        with zipfile.ZipFile(source, "r") as archive:
+            for member in archive.namelist():
+                if member.startswith("/") or ".." in Path(member).parts:
+                    raise ValueError(f"规则包包含非法路径：{member}")
+            try:
+                manifest = json.loads(archive.read("manifest.json").decode("utf-8"))
+                payload = json.loads(archive.read("rules.json").decode("utf-8"))
+            except (KeyError, ValueError, UnicodeDecodeError) as exc:
+                raise ValueError("规则包缺少有效的 manifest.json 或 rules.json") from exc
+            if manifest.get("format") != RULE_BUNDLE_FORMAT or manifest.get("version") != RULE_BUNDLE_VERSION:
+                raise ValueError("不支持的规则包格式或版本")
+            incoming_rules = payload.get("rules")
+            if not isinstance(incoming_rules, dict):
+                raise ValueError("规则包 rules 字段无效")
+            expected_hashes = manifest.get("template_hashes") or {}
+            if not isinstance(expected_hashes, dict):
+                raise ValueError("规则包 template_hashes 无效")
+            validated_templates: dict[str, bytes] = {}
+            for fname, digest in expected_hashes.items():
+                if Path(fname).name != fname:
+                    raise ValueError(f"非法模板文件名：{fname}")
+                try:
+                    data = archive.read(f"templates/{fname}")
+                except KeyError as exc:
+                    raise ValueError(f"规则包缺少模板文件：{fname}") from exc
+                if hashlib.sha256(data).hexdigest() != digest:
+                    raise ValueError(f"模板文件校验失败：{fname}")
+                validated_templates[fname] = data
+            validated_rules: dict[str, dict] = {}
+            for key, item in incoming_rules.items():
+                if ":" not in str(key) or not isinstance(item, dict):
+                    raise ValueError(f"无效规则条目：{key}")
+                recipe = validate_recipe(item.get("recipe"))
+                for fname in _recipe_template_files(recipe):
+                    if fname not in validated_templates:
+                        raise ValueError(f"规则 {key} 引用的模板未在规则包中校验：{fname}")
+                validated_rules[key] = {**item, "recipe": recipe}
+            incoming_lessons = []
+            if include_lessons and "lessons.json" in archive.namelist():
+                try:
+                    lpayload = json.loads(archive.read("lessons.json").decode("utf-8"))
+                    if isinstance(lpayload.get("lessons"), list):
+                        incoming_lessons = lpayload["lessons"]
+                except (ValueError, UnicodeDecodeError) as exc:
+                    raise ValueError("规则包 lessons.json 无效") from exc
+
+        added = merged = variants_added = replaced = templates_copied = 0
+        with file_lock(self.root / ".rules.lock"):
+            if validated_templates:
+                self.assets.mkdir(parents=True, exist_ok=True)
+                for fname, data in validated_templates.items():
+                    target_path = (self.assets / fname).resolve()
+                    if not target_path.is_relative_to(self.assets):
+                        raise ValueError(f"非法模板路径：{fname}")
+                    if not target_path.exists() or target_path.read_bytes() != data:
+                        target_path.write_bytes(data)
+                        templates_copied += 1
+            value = self.all()
+            now = time.time()
+            for key, item in validated_rules.items():
+                versions = [v for v in (item.get("verified_versions") or [item.get("app_version")]) if v]
+                fresh_rule = {
+                    "revision": 1,
+                    "active": True,
+                    "recipe": item["recipe"],
+                    "source": item.get("source", "bundle"),
+                    "verified_at": now,
+                    "app_version": item.get("app_version"),
+                    "activity": item.get("activity"),
+                    "screen_size": list(item.get("screen_size") or []),
+                    "verified_versions": versions[-VERSION_HISTORY:],
+                    "successes": 0,
+                    "failures": 0,
+                }
+                existing = value["rules"].get(key)
+                if not existing:
+                    value["rules"][key] = {**fresh_rule, "variants": []}
+                    added += 1
+                    continue
+                same_top = (existing.get("recipe") == fresh_rule["recipe"]
+                            and existing.get("activity") == fresh_rule["activity"])
+                if same_top:
+                    combined = [v for v in existing.get("verified_versions", []) if v]
+                    for v in versions:
+                        if v not in combined:
+                            combined.append(v)
+                    existing["verified_versions"] = combined[-VERSION_HISTORY:]
+                    existing["active"] = True
+                    existing.pop("invalidated_version", None)
+                    merged += 1
+                    continue
+                if replace:
+                    revision = int(existing.get("revision", 0)) + 1
+                    write_json(self.root / "history" / f"{hashlib.sha256(key.encode()).hexdigest()[:16]}-{existing.get('revision', 0)}.json", existing)
+                    variants = [*existing.get("variants", []), {k: v for k, v in existing.items() if k != "variants"}]
+                    value["rules"][key] = {**fresh_rule, "revision": revision, "variants": variants}
+                    replaced += 1
+                else:
+                    existing_variants = existing.setdefault("variants", [])
+                    duplicate_variant = any(
+                        v.get("recipe") == fresh_rule["recipe"] and v.get("activity") == fresh_rule["activity"]
+                        for v in existing_variants
+                    )
+                    if duplicate_variant:
+                        merged += 1
+                    else:
+                        max_rev = max([int(existing.get("revision", 1)), *(int(v.get("revision", 0)) for v in existing_variants)])
+                        existing_variants.append({**fresh_rule, "revision": max_rev + 1})
+                        variants_added += 1
+            write_json(self.file, value)
+
+        lessons_imported = 0
+        if include_lessons and incoming_lessons:
+            from .lessons import LessonStore
+            lstore = LessonStore(self.root)
+            for spec in incoming_lessons:
+                if isinstance(spec, dict) and spec.get("note"):
+                    lstore.add(spec)
+                    lessons_imported += 1
+        return {
+            "bundle": str(source),
+            "added": added,
+            "merged": merged,
+            "variants_added": variants_added,
+            "replaced": replaced,
+            "templates_copied": templates_copied,
+            "lessons_imported": lessons_imported,
+        }

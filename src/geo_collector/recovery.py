@@ -129,14 +129,24 @@ def _repair_scene(request_file, sha256, *, archived=False):
     return request, observation
 
 
+def _is_review_layout(request, plan) -> bool:
+    return (
+        isinstance(plan, dict)
+        and isinstance(plan.get("layout"), dict)
+        and plan["layout"].get("role") == "exclude_band"
+        and request.get("step") == "capture.review"
+    )
+
+
 def validate_repair_plan(request, observation, plan, *, skip_locate=False):
     validate_recipe(plan)
     if "interrupt" in plan:
         raise ValueError("中断规则需要 teach interrupt 验证实际关闭效果")
     if request.get("package") and observation.package != request["package"]:
         raise ValueError("原始现场前台应用与请求不匹配")
-    if request.get("readonly") and ("perception" not in plan or request.get("step", "").endswith(".results_ready")):
-        raise ValueError("完整性复查仅接受页面角色；等待后resume或使用请求列出的recover命令，不能直接移动已采集位置")
+    review_layout = _is_review_layout(request, plan)
+    if request.get("readonly") and ((not ("perception" in plan or review_layout)) or request.get("step", "").endswith(".results_ready")):
+        raise ValueError("完整性复查仅接受页面角色或排除条带布局；等待后resume或使用请求列出的recover命令，不能直接移动已采集位置")
     if "route" in plan:
         raise ValueError("完整路径只能由实际逐步探索生成，不能直接提交未执行的路线")
     if "perception" in plan:
@@ -145,7 +155,11 @@ def validate_repair_plan(request, observation, plan, *, skip_locate=False):
         bind_roles(plan, observation, require=True)
     elif request.get("step") == "page.perception":
         raise ValueError("页面识别请求需要perception角色方案")
-    if ("layout" in plan) != request.get("step", "").startswith("layout."):
+    if review_layout:
+        if request.get("uncertain_send") or request.get("uncertain_action"):
+            raise ValueError("操作结果不确定，必须先只读确认")
+        apply_layout(plan, observation)
+    elif ("layout" in plan) != request.get("step", "").startswith("layout."):
         raise ValueError("布局方案只能用于布局请求，操作请求必须使用动作方案")
     if request.get("uncertain_send") or request.get("uncertain_action"):
         raise ValueError("操作结果不确定，不能用修复动作重放；先只读检查当前状态")
@@ -218,6 +232,7 @@ class StepEngine:
         self.teach = set(teach)
         self.layout_used = set()
         self.perception_used = set()
+        self.saved_rules_used = {}
         self.log_file = self.run_dir / "调试产物" / "events.jsonl"
 
     def save(self):
@@ -266,11 +281,28 @@ class StepEngine:
         request = read_json(file)
         if (file.parent / "response.json").exists():
             recipe, current, file = self._request("capture.review", request["goal"], observation, (), request["reason"])
-            if "perception" not in recipe:
-                raise ValueError("采集复查只能重新识别页面角色，不能替代完整性验收")
-            return self._accept_perception(recipe, current, file)
+            if "perception" in recipe:
+                return self._accept_perception(recipe, current, file)
+            if _is_review_layout(request, recipe):
+                return self._accept_exclude_band(recipe, current, file)
+            raise ValueError("采集复查只能重新识别页面角色或提交 exclude_band 排除条带，不能替代完整性验收")
         self.resolve_capture_request("capture.review")
         return observation
+
+    def _accept_exclude_band(self, recipe, observation, file):
+        try:
+            apply_layout(recipe, observation)
+        except (ValueError, LocateError) as error:
+            self._reject_binding(file, observation, error)
+        edge = recipe["layout"]["edge"]
+        step_key = f"layout.exclude_band.{edge}"
+        self.state.setdefault("layout_candidates", {})[step_key] = {
+            "recipe": recipe, "context": self._context(observation), "request": str(file), "used": True,
+        }
+        self.layout_used.add(step_key)
+        self._close_request(file, "candidate")
+        self.log("layout_exclude_band_learned", step=step_key, edge=edge, margin_fraction=recipe["layout"]["margin_fraction"])
+        return self.decorate(observation)
 
     def decorate(self, observation):
         from .goals import ROLES
@@ -278,6 +310,13 @@ class StepEngine:
             task = next((t for t in self.state.get('tasks', []) if (t['entry'], t['index']) == ('douyin-direct', self.state.get('index'))), {})
             if signature := task.get('direct_open', {}).get('reset_welcome'):
                 observation = replace(observation, reset_welcome=signature)
+        def _ensure_ocr_for(target):
+            if target.get("kind") == "ocr" and not observation.texts and callable(getattr(self.device, "recognize", None)):
+                try:
+                    self.device.recognize(observation)
+                except Exception:
+                    pass
+
         for role in sorted(ROLES):
             if role in {"session_welcome", "session_divider"} and self.state.get("entry") != "douyin-direct":
                 continue
@@ -286,13 +325,34 @@ class StepEngine:
             candidates = ([pending] if pending and pending["context"] == self._context(observation) else []) + self.store.candidates(observation.package, key, observation)
             for item in candidates:
                 try:
+                    for target in item["recipe"].get("perception", {}).values():
+                        _ensure_ocr_for(target)
                     result = bind_roles(item["recipe"], observation)
                     if any(n.get("collector_role") == role for n in result.nodes):
                         observation = result
                         if item is pending:
                             self.perception_used.add(key)
                             item["used"] = True
+                        elif item.get("revision") is not None:
+                            self.saved_rules_used[(observation.package, key, item["revision"])] = observation
                         break
+                except (ValueError, RuntimeError):
+                    continue
+        for edge in ("top", "bottom"):
+            step_key = f"layout.exclude_band.{edge}"
+            pending = self.state.get("layout_candidates", {}).get(step_key)
+            candidates = ([pending] if pending and pending["context"] == self._context(observation) else []) + self.store.candidates(observation.package, step_key, observation)
+            for item in candidates:
+                try:
+                    _ensure_ocr_for(item["recipe"].get("layout", {}).get("target", {}))
+                    result = apply_layout(item["recipe"], observation)
+                    observation = result
+                    if item is pending:
+                        self.layout_used.add(step_key)
+                        item["used"] = True
+                    elif item.get("revision") is not None:
+                        self.saved_rules_used[(observation.package, step_key, item["revision"])] = observation
+                    break
                 except (ValueError, RuntimeError):
                     continue
         return observation
@@ -378,6 +438,10 @@ class StepEngine:
                 self.log("lesson_promoted", lesson_id=saved["id"], strategy=saved["strategy"])
             for lid in recalled_lessons:
                 lesson_store.record_outcome(lid, success=True)
+        for (pkg, step, rev), obs in list(self.saved_rules_used.items()):
+            if step.startswith("perception."):
+                self.store.record_success(pkg, step, rev, obs)
+                self.saved_rules_used.pop((pkg, step, rev), None)
         self.save()
 
     def resolve_capture_request(self, step):
@@ -405,6 +469,8 @@ class StepEngine:
                     if candidate is pending:
                         self.layout_used.add(step)
                         candidate["used"] = True
+                    elif candidate.get("revision") is not None:
+                        self.saved_rules_used[(package, step, candidate["revision"])] = observation
                     self.log("layout_rule_used", step=step, candidate=candidate is pending)
                     return result
             except (ValueError, RuntimeError):
@@ -450,6 +516,10 @@ class StepEngine:
                 self.log("layout_rule_promoted", step=step, capture_complete=True)
             value.update(status="verified" if used else "unused", finished_at=time.time())
             write_json(Path(item["request"]), value)
+        for (pkg, step, rev), obs in list(self.saved_rules_used.items()):
+            if step.startswith("layout."):
+                self.store.record_success(pkg, step, rev, obs)
+                self.saved_rules_used.pop((pkg, step, rev), None)
         self.save()
 
     def _request(self, step, goal, observation, hints, reason, *, uncertain_send=False, uncertain_action=False, stale_count=0, postcondition=None, hand_back=False):
@@ -520,7 +590,7 @@ class StepEngine:
         recipe = validate_recipe(response["recipe"])
         if uncertain_send or uncertain_action or request.get("uncertain_send") or request.get("uncertain_action"):
             raise NeedsRepair(request_file)
-        if request.get("readonly") and ("perception" not in recipe or request.get("step", "").endswith(".results_ready")):
+        if request.get("readonly") and (not ("perception" in recipe or _is_review_layout(request, recipe)) or request.get("step", "").endswith(".results_ready")):
             raise ValueError("只读完整性复查不能执行动作")
         original = load_observation(request_file.parent)
         if hashlib.sha256(original.png).hexdigest() != request["sha256"]:

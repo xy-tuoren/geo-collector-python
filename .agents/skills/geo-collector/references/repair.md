@@ -14,7 +14,10 @@
   - 若 `candidates` 中已有唯一目标 `nX` / `oX` 且单步即可达成当前 `step`，直接用模板 A 或 B 单轮完成 `preview && repair && resume`；
   - 若需要多跳未知导航（如折叠菜单），用 `geo-collect teach <批次> tap ...` 每次观察推进 1 步（无文案纯图标用 `teach <批次> tap --point X Y` 自动提取局部视觉模板），达成后 `resume`。
 - **可复用版本更新/广告弹窗**：单轮注册并恢复 `geo-collect teach <批次> interrupt --name <名> --detect-ocr '<特征词>' --node text=<关闭词> && geo-collect resume <批次>`。
-- **`layout.*` / `capture.review` / `products.images_wait`**：严格按 `allowed_resolutions` 选择 `--candidate <id> --role <role>`、节点锚点 `layout` 方案或列出的 `recover` 命令，绝不移动已采集视口或调低像素接缝/到底验收标准。
+- **`layout.*` / `capture.review` / `products.images_wait`**：严格按 `allowed_resolutions` 选择 `--candidate <id> --role <role>`、布局方案或列出的 `recover` 命令，绝不移动已采集视口或调低像素接缝/到底验收标准。
+  - 若 `capture.review` 因**悬浮按钮、底部快捷条、跳动倒计时角标或顶部/底部半透明渐变带**导致接缝或视口不通过：
+    - 悬浮按钮 / 快捷条 / 倒计时角标 / 生成完成标志：绑定角色 `floating_control`、`shortcut_strip`、`dynamic_region` 或 `completion_marker`；
+    - 顶部/底部半透明渐变遮罩：直接提交 `layout.exclude_band`（支持 `node`/`ocr` 锚点，`margin_fraction` 限 `0.005～0.08`，见模板 C），整题通过后自动晋升复用。
 
 ## 2. 单回合 `&&` 链式闭环模板（把 3 轮合并为 1 轮）
 
@@ -26,7 +29,7 @@ geo-collect repair <request.json> --sha256 <sha256> --candidate n1 --preview \
   && geo-collect repair <request.json> --sha256 <sha256> --candidate n1 \
   && geo-collect resume <批次目录>
 
-# 绑定页面角色（question / input / session_welcome / session_divider / citations_header / citations_rows / products_header / products_entry / answer_page）：
+# 绑定页面角色（question / input / session_welcome / session_divider / citations_header / citations_rows / products_header / products_entry / answer_page / completion_marker / floating_control / shortcut_strip / dynamic_region）：
 geo-collect repair <request.json> --sha256 <sha256> --candidate o5 --role session_welcome --preview \
   && geo-collect repair <request.json> --sha256 <sha256> --candidate o5 --role session_welcome \
   && geo-collect resume <批次目录>
@@ -36,6 +39,15 @@ PLAN='{"actions":[{"type":"tap","target":{"kind":"node","attr":"class_name","val
 geo-collect repair <request.json> --sha256 <sha256> --plan "$PLAN" --preview \
   && geo-collect repair <request.json> --sha256 <sha256> --plan "$PLAN" \
   && geo-collect resume <批次目录>
+
+# 模板 C：capture.review 遇到顶部/底部半透明渐变遮罩导致接缝失败时，提交 exclude_band 排除条带并恢复
+BAND='{"layout":{"role":"exclude_band","edge":"top","margin_fraction":0.04,"target":{"kind":"ocr","pattern":"^AI生成非医疗诊断"}}}'
+geo-collect repair <request.json> --sha256 <sha256> --plan "$BAND" --preview \
+  && geo-collect repair <request.json> --sha256 <sha256> --plan "$BAND" \
+  && geo-collect resume <批次目录>
+
+# 多机共享已验证规则与排障经验（离线，带模板 SHA256 与合法性校验）：
+geo-collect rules export shared-rules.zip && geo-collect rules import shared-rules.zip
 ```
 
 - 一旦退出 `20` JSON 出现 `"stop_blind_resume": true`，**禁止再无修改重复执行 `resume`**；必须先读取 `screenshot` 并执行对应修复/恢复动作或向用户说明阻塞点。

@@ -77,8 +77,21 @@ def parser():
     target.add_argument("--point", type=float, nargs=2, metavar=("X", "Y"), help="原始PNG物理坐标，自动提取锚点或模板")
     target.add_argument("--plan", help="tap/back/swipe 动作或 layout 修复方案（支持 JSON 文件路径或直接传 '{...}' 内联 JSON）")
     target.add_argument("--plan-json", dest="plan_json", help="直接传入内联修复方案 JSON 字符串（与 --plan '{...}' 等价）")
-    rules = commands.add_parser("rules", help="列出规则及健康度：成功/失败次数、已验证版本、失活原因")
-    rules.add_argument("--rule-dir", type=Path, default=Path(".geo-collector"))
+    rules = commands.add_parser("rules", help="列出、导出或导入本地规则库（离线，不连接手机）")
+    rules.add_argument("--rule-dir", type=Path, default=None)
+    rule_actions = rules.add_subparsers(dest="rule_action")
+    rule_list = rule_actions.add_parser("list", help="列出规则及健康度：成功/失败次数、已验证版本、失活原因")
+    rule_list.add_argument("--rule-dir", dest="sub_rule_dir", type=Path, default=None)
+    rule_export = rule_actions.add_parser("export", help="将已验证的活跃规则、模板与经验导出为可跨机共享的 ZIP 规则包")
+    rule_export.add_argument("bundle", type=Path, help="输出 ZIP 路径")
+    rule_export.add_argument("--rule-dir", dest="sub_rule_dir", type=Path, default=None)
+    rule_export.add_argument("--package", action="append", default=[], help="仅导出指定应用包名（可重复传参）")
+    rule_export.add_argument("--no-lessons", action="store_true", help="不包含 lessons.json 排障经验")
+    rule_import = rule_actions.add_parser("import", help="校验并导入跨机共享的 ZIP 规则包（默认无损合并，不覆盖本地主规则）")
+    rule_import.add_argument("bundle", type=Path, help="输入 ZIP 路径")
+    rule_import.add_argument("--rule-dir", dest="sub_rule_dir", type=Path, default=None)
+    rule_import.add_argument("--replace", action="store_true", help="同键不同方案时将导入规则设为主规则（原本地规则保留至 variants/history）")
+    rule_import.add_argument("--no-lessons", action="store_true", help="不导入 lessons.json 排障经验")
     lessons = commands.add_parser("lessons", help="管理本地排障经验库 lessons.json（离线，不连接手机）")
     lessons.add_argument("--rule-dir", type=Path, default=None)
     lessons.add_argument("--all", dest="include_inactive", action="store_true", help="包含已停用的历史经验")
@@ -716,8 +729,11 @@ def execute(args):
     if args.command == "goals":
         from .goals import CONTRACT, ROLES
         return {**CONTRACT, "roles": sorted(ROLES),
+                "layout_roles": ["answer_container", "product_list", "product_images", "exclude_band"],
                 "explore_example": {"actions": [{"type": "tap", "target": {"kind": "node", "attr": "description", "value": "更多"}}], "explore": True},
-                "perception_example": {"perception": {"question": {"kind": "node", "attr": "resource_id", "value": "example:id/question"}}}}
+                "perception_example": {"perception": {"question": {"kind": "node", "attr": "resource_id", "value": "example:id/question"}}},
+                "exclude_band_example": {"layout": {"role": "exclude_band", "edge": "top", "margin_fraction": 0.04,
+                                                    "target": {"kind": "ocr", "pattern": "^AI生成非医疗诊断"}}}}
     if args.command == "stats":
         directory = args.run_directory.resolve()
         state = read_json(directory / "调试产物" / "run.json")
@@ -735,7 +751,17 @@ def execute(args):
         return submit_repair(args.request, point=args.point, plan=_parse_plan_arg(raw_plan) if raw_plan is not None else None,
                              sha256=args.sha256, candidate=args.candidate, role=args.role, preview=args.preview)
     if args.command == "rules":
-        return {"rules": RuleStore(args.rule_dir).health()}
+        root = getattr(args, "sub_rule_dir", None) or args.rule_dir or Path(".geo-collector")
+        store = RuleStore(root)
+        sub = getattr(args, "rule_action", None) or "list"
+        if sub == "list":
+            return {"rules": store.health()}
+        if sub == "export":
+            pkgs = set(args.package) if args.package else None
+            return store.export_bundle(args.bundle, include_lessons=not args.no_lessons, packages=pkgs)
+        if sub == "import":
+            return store.import_bundle(args.bundle, include_lessons=not args.no_lessons, replace=args.replace)
+        raise ValueError(f"未知规则操作 {sub}")
     if args.command == "lessons":
         from .lessons import LessonStore
         root = getattr(args, "sub_rule_dir", None) or args.rule_dir or Path(".geo-collector")
