@@ -153,3 +153,19 @@ def test_overlap_runtime_is_bounded_for_a_normal_phone():
     assert match_overlap(before, after, expected_shift=850)["overlap"] == 1150
     # A generous regression ceiling, not a claim about every host or phone.
     assert time.monotonic() - started < 5
+
+
+def test_match_overlap_handles_single_column_card_between_full_width_rows():
+    from geo_collector.images import match_product_overlap
+    # Simulate a 1-card medicine row (left 35% only) sandwiched between 2-card (top) and 3-card (bottom) rows.
+    canvas = Image.new("RGB", (600, 1800), (255, 255, 255))
+    top_wide = texture(560, 420, seed=10)
+    mid_narrow = texture(200, 620, seed=20)
+    bot_wide = texture(560, 500, seed=30)
+    canvas.paste(top_wide, (20, 20))
+    canvas.paste(mid_narrow, (20, 520))
+    canvas.paste(bot_wide, (20, 1220))
+    frame1 = png(canvas.crop((0, 0, 600, 1180)))
+    frame2 = png(canvas.crop((0, 480, 600, 1660)))
+    seam = match_product_overlap(frame1, frame2, expected_shift=480)
+    assert seam["verified"] and seam["overlap"] == 700 and seam["shift"] == 480

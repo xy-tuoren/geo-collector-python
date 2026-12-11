@@ -741,6 +741,32 @@ def test_silent_empty_answer_and_unknown_based_on_citation_cannot_pass(tmp_path)
     observation.texts.append({"text": "根据3篇资料为你总结", "confidence": .99, "bounds": (20, 210, 290, 235)})
     with pytest.raises(CaptureError, match="未知引用"):
         citation_state(observation, answer_viewport(observation))
+    # Answer prose starting with '根据' that mentions a guideline and a number (e.g. '2型糖尿病') is NOT an unknown citation header.
+    prose_obs = observe(ocr=True)
+    prose_obs.texts.append({"text": "根据国内指南，高血压合并2型糖尿病，优", "confidence": .99, "bounds": (20, 260, 340, 285)})
+    assert citation_state(prose_obs, answer_viewport(prose_obs))["present"] is False
+
+
+def test_learned_citations_header_accepts_sequential_ellipsis_rows():
+    from dataclasses import replace
+    device = FakeDevice(references=True)
+    obs = device.observe(ocr=True)
+    header = next(line for line in obs.texts if line["text"].startswith("参考"))
+    obs = replace(
+        obs,
+        texts=[
+            header,
+            {"text": "1. 复方嗜酸乳杆菌联合四联疗法治疗幽门螺杆菌感染...", "confidence": .99, "bounds": (20, header["bounds"][3] + 6, 330, header["bounds"][3] + 22)},
+            {"text": "2. 养胃颗粒联合西药四联疗法治疗幽门螺旋杆菌感染..", "confidence": .99, "bounds": (20, header["bounds"][3] + 26, 330, header["bounds"][3] + 42)},
+        ],
+        nodes=[
+            *obs.nodes,
+            {"package": PACKAGE, "class_name": "android.widget.TextView", "text": header["text"],
+             "bounds": header["bounds"], "roles": ["citations_header"]},
+        ],
+    )
+    state = citation_state(obs, answer_viewport(obs))
+    assert state["present"] is True and state["expanded"] is True
 
 
 def test_older_text_above_current_question_is_not_proof_of_a_new_answer():

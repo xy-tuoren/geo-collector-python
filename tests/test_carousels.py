@@ -383,3 +383,44 @@ def test_drawer_state_ignores_packaging_ocr_inside_medicine_thumbnail():
     ds = drawer_state(obs)
     assert ds is not None
     assert ds["first_item"] == "美林布洛芬混悬液"
+
+
+def test_carousel_tolerates_small_nested_vertical_drift_and_passes_verify(tmp_path):
+    class DriftingCarouselDevice(CarouselDevice):
+        def __init__(self):
+            super().__init__()
+            self.drift_y = 0
+
+        def observe(self):
+            # Shift the vertical RecyclerView content + carousel row together by self.drift_y.
+            image = self.outside.copy()
+            if self.drift_y:
+                arr = np.asarray(image).copy()
+                vp_t, vp_b = self.viewport[1], self.viewport[3]
+                arr[vp_t:vp_b - self.drift_y] = arr[vp_t + self.drift_y:vp_b]
+                image = Image.fromarray(arr)
+            image.paste(self.strip.crop((self.offset, 0, self.offset + 320, 180)), (self.row[0], self.row[1]))
+            def bounds(box):
+                a, b, c, d = box
+                return f"[{a},{b}][{c},{d}]"
+            xml = (f'<hierarchy><node class="androidx.recyclerview.widget.RecyclerView" package="{self.package}" bounds="{bounds(self.viewport)}">'
+                   f'<node class="android.widget.HorizontalScrollView" scrollable="true" package="{self.package}" bounds="{bounds(self.row)}" />'
+                   '</node></hierarchy>')
+            return Observation(_png(image), xml, self.package, "MiniAppHostActivity0", (360, 800), image.size, "1", parse_nodes(xml), [])
+
+        def swipe(self, start, end, duration=0.8, expected_package=None):
+            super().swipe(start, end, duration, expected_package=expected_package)
+            if not self.drift_y and end[0] < start[0]:
+                # Simulate 10px nested-RecyclerView upward drift on first horizontal swipe.
+                self.drift_y = 10
+                l, t, r, b = self.row
+                self.row = (l, t - 10, r, b - 10)
+
+    phone = DriftingCarouselDevice()
+    capture = CarouselCapture(tmp_path, phone)
+    collector = ProductCarousels(capture, {})
+    result = collector.capture_visible(phone.observe(), final=True)
+    assert phone.offset == 0
+    assert collector.state["complete"] is True
+    delivery = export_rows(collector, tmp_path)
+    verify_carousels(collector.state, capture.attempt, delivery)

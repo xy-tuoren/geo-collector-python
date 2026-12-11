@@ -19,6 +19,11 @@ NUMBER = r"[0-9零〇一二三四五六七八九十百两]+"
 ITEM = NUMBER + r"(?:篇|份|条|部|本|项)(?:药品说明书?|说明书|医学文献|临床文献|文献|医学资料|临床指南|指南|专家共识)"
 TITLE = r"^参考" + ITEM + r"(?:(?:以及|和|及|与|、|\+|&)" + ITEM + r")*$"
 TITLE_HINT = r"^参考[0-9零〇一二三四五六七八九十百两]+(?:篇|份|条|部|本|项).*(?:文献|资料|指南|共识|说明书?|说明)[\s\^∧︿⌃˄∨⌄vVへ~～]*$"
+_UNKNOWN_CITATION_HEADER = re.compile(
+    r"^(?:参考|根据)(?:了|以上|以下|权威|相关|共)?"
+    + NUMBER
+    + r"(?:篇|份|条|部|本|项|个)[^，。；：！？]*(?:文献|资料|指南|共识|说明)"
+)
 SOURCE = re.compile(r"^(?:药监局|医学文献|药品说明书?|临床指南|指南|专家共识|期刊)$")
 NON_MONOGRAPH_HEADER_ITEM = re.compile(
     r"(" + NUMBER + r")(?:篇|份|条|部|本|项)(?!药品说明书?|说明书)(?:医学文献|临床文献|文献|医学资料|临床指南|指南|专家共识)"
@@ -678,7 +683,7 @@ def citation_state(observation, viewport, expected=None):
         rows.extend(line for line in lines if re.match(r"^\s*[12][.、．]", _label(line))
                     and box[3] <= line["bounds"][1] <= box[3] + observation.physical_size[1] * .075
                     and line["bounds"][3] <= viewport[3] and len(normalized(_label(line))) >= 6)
-        bibliography = any(re.search(r"说明书|指南|共识|研究|分析|文献|规范|doi|pubmed|(?:19|20)\d{2}", row["text"], re.I) for row in rows)
+        bibliography = any(re.search(r"说明书|指南|共识|研究|分析|文献|规范|doi|pubmed|(?:19|20)\d{2}|[…]{1,3}|\.{2,}$", row["text"], re.I) for row in rows)
         source = any(SOURCE.fullmatch(_label(line)) and any(abs(line["bounds"][1] - row["bounds"][1]) <= observation.physical_size[1] * .025 for row in rows) for line in lines)
         return {"present": True, "expanded": bool(rows) and (bibliography or source) and (expected is None or expected == canonical)
                 and not _collapsed_reference_preview(observation, {**header, "canonical": canonical}, lines),
@@ -696,7 +701,7 @@ def citation_state(observation, viewport, expected=None):
         plain = re.sub(r"[\^∧︿⌃˄∨⌄vVへ~～]+$", "", text)
         if re.fullmatch(TITLE, plain):
             headers.append({**line, "canonical": plain})
-        elif text.startswith(("参考", "根据")) and re.search(NUMBER, text) and re.search(r"文献|资料|指南|共识|说明", text):
+        elif _UNKNOWN_CITATION_HEADER.match(plain):
             raise CaptureError("发现未知引用资料标题，不能按无引用交付")
     if len(headers) > 1:
         raise CaptureError("视口包含多个引用标题，无法确认本题引用范围")

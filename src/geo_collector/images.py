@@ -226,22 +226,60 @@ def _match_overlap_images(first: Image.Image, second: Image.Image, expected_shif
     width = min(192, first.width)
     reduced = [np.asarray(image.convert("L").resize((width, image.height), Image.Resampling.BILINEAR), dtype=np.float64) / 255
                for image in (first, second)]
-    bands = ((0.04, 0.32), (0.36, 0.64), (0.68, 0.96))
+    base_bands = ((0.04, 0.32), (0.36, 0.64), (0.68, 0.96))
+    bands = base_bands
     active = np.flatnonzero(np.minimum(reduced[0].var(axis=0), reduced[1].var(axis=0)) > .0004)
     narrow = len(active) >= 12 and active[-1] - active[0] < width * .65
     if narrow:
         # Keep independent bands inside the actual medicine column. The blank
         # remainder is still checked at full RGB resolution before cropping.
         start, span = active[0] / width, (active[-1] - active[0] + 1) / width
-        bands = tuple((start + left * span, start + right * span) for left, right in bands)
-    errors, information = [], []
-    for left, right in bands:
-        error, informative = _overlap_errors(reduced[0][:, round(width * left):round(width * right)], reduced[1][:, round(width * left):round(width * right)], overlaps)
-        errors.append(error)
-        information.append(informative)
-    errors, information = np.array(errors), np.array(information)
-    votes = ((errors <= 0.03) & information).sum(axis=0)
-    eligible = (votes >= 2) & (votes > information.sum(axis=0) / 2)
+        bands = tuple((start + left * span, start + right * span) for left, right in base_bands)
+
+    def _score_bands(selected_bands):
+        errs, infos = [], []
+        for left, right in selected_bands:
+            error, informative = _overlap_errors(
+                reduced[0][:, round(width * left):round(width * right)],
+                reduced[1][:, round(width * left):round(width * right)],
+                overlaps,
+            )
+            errs.append(error)
+            infos.append(informative)
+        errs_arr, infos_arr = np.array(errs), np.array(infos)
+        v = ((errs_arr <= 0.03) & infos_arr).sum(axis=0)
+        el = (v >= 2) & (v > infos_arr.sum(axis=0) / 2)
+        return errs_arr, infos_arr, v, el
+
+    errors, information, votes, eligible = _score_bands(bands)
+    if not eligible.any() and not narrow:
+        # A 1-card medicine row sandwiched between wider multi-card rows keeps
+        # whole-frame active width wide while the actual overlap lives in one
+        # column; narrow the 3 bands to that overlap's active column only.
+        single = (votes == 1) & (information.sum(axis=0) == 1)
+        if single.any():
+            single_err = np.min(np.where(information, errors, np.inf), axis=0)
+            single_order = np.argsort(np.where(single, single_err, np.inf))
+            tried = []
+            for idx in single_order:
+                if not single[idx]:
+                    break
+                cand_ov = int(overlaps[idx])
+                if any(abs(cand_ov - prev_ov) <= 2 for prev_ov in tried):
+                    continue
+                tried.append(cand_ov)
+                ov_active = np.flatnonzero(
+                    np.minimum(reduced[0][-cand_ov:].var(axis=0), reduced[1][:cand_ov].var(axis=0)) > .0004
+                )
+                if len(ov_active) >= 12 and ov_active[-1] - ov_active[0] < width * .65:
+                    start, span = ov_active[0] / width, (ov_active[-1] - ov_active[0] + 1) / width
+                    narrow_bands = tuple((start + left * span, start + right * span) for left, right in base_bands)
+                    n_errors, n_info, n_votes, n_eligible = _score_bands(narrow_bands)
+                    if n_eligible.any():
+                        bands, errors, information, votes, eligible = narrow_bands, n_errors, n_info, n_votes, n_eligible
+                        break
+                if len(tried) >= 3:
+                    break
     if not eligible.any():
         raise CaptureError("No matching overlap supported by multiple informative content bands")
     ranked = np.sort(np.where(information, errors, np.inf), axis=0)[:2].mean(axis=0)
