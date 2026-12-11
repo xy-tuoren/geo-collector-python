@@ -183,14 +183,18 @@ def _run_local_ocr(png: Path, holder: list[Any] | None = None) -> list[dict[str,
     from PIL import Image
     import numpy as np
     from rapidocr import RapidOCR
+    from .device import rapidocr_params
 
     engine = holder[0] if holder else None
     if engine is None:
-        engine = RapidOCR()
+        try:
+            engine = RapidOCR(params=rapidocr_params())
+        except TypeError:
+            engine = RapidOCR()
         if holder is not None:
             holder.append(engine)
     arr = np.asarray(Image.open(png).convert("RGB"))
-    res = engine(arr)
+    res = engine(arr, use_det=True, use_cls=False, use_rec=True, text_score=0.5)
     boxes = getattr(res, "boxes", None)
     txts = getattr(res, "txts", None)
     scores = getattr(res, "scores", None)

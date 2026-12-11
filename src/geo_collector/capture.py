@@ -66,7 +66,7 @@ from .capture_state import (
 )
 from .capture_verify import verify_capture_images, verify_direct_capture_identity
 from .carousels import ProductCarousels, product_carousels
-from .device import physical_to_logical, validate_geometry
+from .device import DeviceError, physical_to_logical, validate_geometry
 from .goals import role_nodes
 from .images import CaptureError, _image, compose, crop, image_size, match_overlap, match_product_overlap, stable, stable_with_jitter
 from .recovery import load_observation, save_observation
@@ -324,6 +324,9 @@ class AnswerCapture:
         if fast_probe:
             if initial is not None:
                 self._dismiss_guide(initial)
+            else:
+                # Brief post-scroll pause so inertial deceleration finishes before probe #1.
+                self._sleep(.15)
             current = next_probe()
         else:
             current = self._dismiss_guide(initial).png if initial is not None else self.device.screenshot()
@@ -518,7 +521,7 @@ class AnswerCapture:
 
     def _top(self, current, question):
         from .device import DeviceError
-        deadline, unchanged = self._clock() + 90, 0
+        deadline, unchanged = self._clock() + 180, 0
         top_observations = []
         direct = self.engine.state.get("entry") == "douyin-direct"
         use_nav = bool(getattr(self._platform(), "USE_NAVIGATION_SETTLE", False))
@@ -625,8 +628,11 @@ class AnswerCapture:
             if not did_swipe:
                 if bubble_near:
                     self._swipe("up", .40, unchanged > 0, duration=.38)
+                elif direct:
+                    stride = .12 if fragment else (.55 if unchanged == 0 else .43)
+                    self._swipe(direction, stride, unchanged > 0, duration=.42)
                 else:
-                    self._swipe(direction, .12 if fragment else .43 if direct else .65, unchanged > 0)
+                    self._swipe(direction, .12 if fragment else .65, unchanged > 0)
             after = self._settled(navigation=use_nav)
             if direct:
                 path = self._save("latest-question-backtrack", after)
@@ -635,7 +641,11 @@ class AnswerCapture:
             compare_bounds = self._stability_bounds(after, navigation=use_nav)
             unchanged = unchanged + 1 if stable(current.png, after.png, bounds=compare_bounds) else 0
             current = after
-        raise CaptureError("90秒内未定位到本题完整问题气泡")
+        # Always check the final settled frame before declaring a timeout.
+        target = direct_question_bubble(current, question, self.viewport) if direct else question_bubble(current, question, self.viewport)
+        if target:
+            return current, target
+        raise CaptureError("180秒内未定位到本题完整问题气泡")
 
     def _search_source(self, question):
         from .platforms import PLATFORMS
@@ -975,8 +985,18 @@ class AnswerCapture:
                 self._last = obs
                 raise CaptureError(f"参考文献第{row['index']}篇详情页加载异常，拒绝交付异常截图")
             if _citation_detail_valid(obs, row["title"], self.package):
-                self._sleep(.25)
-                probe = self.device.screenshot()
+                self._sleep(.20)
+                probe_fn = getattr(self.device, "probe_image", None)
+                probe = None
+                if callable(probe_fn):
+                    try:
+                        probe = probe_fn()
+                    except DeviceError:
+                        raise
+                    except Exception:
+                        probe = None
+                if probe is None:
+                    probe = self.device.screenshot()
                 if stable(obs.png, probe, bounds=content_bounds):
                     return obs
                 continue
@@ -996,19 +1016,39 @@ class AnswerCapture:
         retry_after = min(3.0, timeout * .35)
         self.device.press("back", expected_package=self.package)
         retried_back = False
+        first_poll = True
         while self._clock() < deadline:
-            self._sleep(.3)
-            obs = self.device.observe(ocr=True)
-            if hasattr(self.engine, "decorate"):
-                obs = self.engine.decorate(obs)
+            self._sleep(.45 if first_poll else .3)
+            first_poll = False
+            obs = self.device.observe(ocr=False)
             self._last = obs
             if obs.package != self.package:
                 raise CaptureError("从参考文献详情返回后前台应用发生变化")
             validate_geometry(obs.logical_size, obs.physical_size)
             if (tuple(obs.logical_size), tuple(obs.physical_size)) != self.geometry:
                 raise CaptureError("从参考文献详情返回后窗口尺寸发生变化")
+            if obs.activity == detail_obs.activity and stable(detail_obs.png, obs.png, bounds=self.viewport):
+                if not retried_back and self._clock() - started >= retry_after:
+                    self.device.press("back", expected_package=self.package)
+                    retried_back = True
+                continue
+            self.device.recognize(obs)
+            if hasattr(self.engine, "decorate"):
+                obs = self.engine.decorate(obs)
+            self._last = obs
             back_in_answer = answer_page_ready(obs) and (self.answer_page_check is None or self.answer_page_check(obs))
             if back_in_answer:
+                probe_fn = getattr(self.device, "probe_image", None)
+                if callable(probe_fn) and not guide_visible(obs):
+                    self._sleep(.18)
+                    try:
+                        probe = probe_fn()
+                        if stable(obs.png, probe, bounds=self._stability_bounds(obs)):
+                            return obs
+                    except DeviceError:
+                        raise
+                    except Exception:
+                        pass
                 return self._settled(obs)
             if not retried_back and self._clock() - started >= retry_after:
                 self.device.press("back", expected_package=self.package)
@@ -1064,16 +1104,6 @@ class AnswerCapture:
         scrolled = False
 
         for _ in range(7):
-            live_citations = citation_state(current, self.viewport, canonical)
-            header = live_citations["header"] if live_citations.get("present") else None
-            parsed = citation_detail_rows(
-                current, self.viewport, header,
-                min_index=max(1, max_seen_index - 1) if header is None else 1,
-                max_total=total_refs or None,
-            )
-            seen_monographs.update(row["index"] for row in parsed["monographs"])
-            max_seen_index = max(max_seen_index, parsed["max_index"])
-
             while True:
                 live_citations = citation_state(current, self.viewport, canonical)
                 header = live_citations["header"] if live_citations.get("present") else None

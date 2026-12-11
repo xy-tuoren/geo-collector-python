@@ -6,6 +6,7 @@ uncertain send can bypass the exact question and session evidence.
 """
 from __future__ import annotations
 
+from collections import OrderedDict
 import re
 import hashlib
 import time
@@ -38,6 +39,9 @@ SEND_HINTS = ("发送",)
 ANSWER_PAGE_ERROR = "当前不是抖音小荷小程序的对话页，不能继续采集"
 _BRAND = re.compile(r"^[<‹〈く]?小荷AI医生$", re.I)
 _INPUT = {"发送消息", "输入消息", "输入问题"}
+_COMPLETION_MARKER_RE = re.compile(r"^(?:AI生成仅供参考|保存方案对照执行|打开APP选择历史对话)$", re.I)
+_COMPLETION_FOLLOWUP_RE = re.compile(r"^(?:资料补充|立即上传|上传患处图片|上传药盒或说明书图片)$")
+_SUBMISSION_EVIDENCE_CACHE: OrderedDict[tuple, bool] = OrderedDict()
 
 
 def _box_valid(box, size):
@@ -64,7 +68,7 @@ def _labels(observation):
             seen.add(key)
             result.append({"label": exact(label), "bounds": node["bounds"], "node": node})
     for line in observation.texts:
-        if line.get("confidence", 0) < .85 or not _box_valid(line["bounds"], observation.physical_size):
+        if line.get("confidence", 0) < .78 or not _box_valid(line["bounds"], observation.physical_size):
             continue
         label = exact(line["text"])
         box = map_bounds(line["bounds"], observation.physical_size, observation.logical_size)
@@ -376,7 +380,7 @@ def draft_session_verdict(current, question, baseline):
             baseline = load_observation(baseline)
         except (OSError, ValueError):
             return None, '需要本题已确认的新会话原图'
-    if (baseline and session_evidence(baseline) == 'welcome' and chat_state(current) and not dialog_target(current)
+    if (baseline and session_evidence(baseline, question) == 'welcome' and chat_state(current) and not dialog_target(current)
             and (current.package, current.activity, current.logical_size, current.physical_size)
             == (baseline.package, baseline.activity, baseline.logical_size, baseline.physical_size)):
         try:
@@ -393,7 +397,7 @@ def draft_session_verdict(current, question, baseline):
     anchors = role_nodes(current, 'session_divider')
     if not anchors:
         return None, fault
-    if (not baseline or session_evidence(baseline) != 'blank' or not chat_state(current) or dialog_target(current)
+    if (not baseline or session_evidence(baseline, question) != 'blank' or not chat_state(current) or dialog_target(current)
             or (current.package, current.activity, current.logical_size, current.physical_size) !=
                (baseline.package, baseline.activity, baseline.logical_size, baseline.physical_size)):
         return None, '需要同一小程序和尺寸下本题的空白新会话证据'
@@ -515,6 +519,8 @@ def _find_empty_tail(engine, task):
     check = lambda current: clean_session(current, task["text"])
     if engine.goal_pending(step):
         return engine.perform(step, "确认最新分隔以下仅有空白或系统欢迎卡、没有用户提问", PACKAGE, check)
+    cleared_stale = False
+    probe_fn = getattr(engine.device, "probe_image", None)
     for _pass in range(2):
         previous = None
         last_scroll = None
@@ -526,10 +532,46 @@ def _find_empty_tail(engine, task):
                 if previous and previous[0].logical_size == current.logical_size and previous[1]["tail"] == boundary["tail"] and stable(
                         previous[0].png, current.png, bounds=boundary["physical_tail"]):
                     return current
+                if previous is None and callable(probe_fn):
+                    time.sleep(.2)
+                    try:
+                        probe = probe_fn()
+                        if stable(current.png, probe, bounds=boundary["physical_tail"]):
+                            return current
+                    except DeviceError:
+                        raise
+                    except Exception:
+                        pass
                 previous = (current, boundary)
                 time.sleep(.2)
                 continue
             previous = None
+            if boundary and not dialog_target(current) and not cleared_stale and hasattr(engine.device, "clear_text"):
+                chat = chat_state(current)
+                field = chat["input"] if chat else None
+                draft = str(field.get("text") or "") if field else ""
+                if field and not _input_empty(field) and draft != task["text"]:
+                    # Only clear drafts left behind by an earlier non-submitting task in this exact batch;
+                    # never overwrite a user's unrelated personal draft.
+                    batch_drafts = {
+                        t.get("text") for t in engine.state.get("tasks", [])
+                        if t.get("text") and t.get("text") != task["text"] and t.get("phase") != "submitting"
+                    }
+                    if draft in batch_drafts:
+                        cleared_stale = True
+                        if not field.get("focused"):
+                            engine.perform(
+                                ID + ".focus_input",
+                                "聚焦小荷小程序唯一的问题输入框以清理本批次上一题残留草稿",
+                                PACKAGE,
+                                lambda o: bool(chat_state(o) and chat_state(o)["input"] and chat_state(o)["input"].get("focused")),
+                                defaults=focus_defaults(),
+                                hints=INPUT_HINTS,
+                            )
+                        engine.device.clear_text(PACKAGE)
+                        engine.log("douyin_direct_stale_batch_draft_cleared", draft_chars=len(draft))
+                        time.sleep(.25)
+                        continue
             if boundary or dialog_target(current):
                 break
             viewport = answer_viewport(current)
@@ -573,7 +615,9 @@ def reuse_foreground(engine):
 
 
 def open(engine, task):
-    progress = task.setdefault("direct_open", {"stage": "discover"})
+    progress = task.setdefault("direct_open", {})
+    progress.setdefault("stage", "discover")
+    latest_chat = None
     if progress["stage"] == "discover":
         current = engine.observe()
         if chat_state(current) or home_target(current):
@@ -682,23 +726,28 @@ def open(engine, task):
         if kind == "welcome":
             origin = "candidate" if "perception.session_welcome" in engine.state.get("flow_candidates", {}) else "saved"
             engine.log("session_welcome_verified", source=origin)
+        latest_chat = current
         _set_stage(engine, task, "text_mode")
     if progress["stage"] == "text_mode":
-        current = _require_chat(engine)
+        current = latest_chat if latest_chat is not None and chat_state(latest_chat) is not None else _require_chat(engine)
         chat = chat_state(current)
-        voice = chat["voice"]
-        defaults = label_taps(["切换文字输入"])
-        if voice:
-            box = voice["bounds"]
-            point = (current.logical_size[0] * .115, (box[1] + box[3]) / 2)
-            candidate = _target(voice, current.logical_size, point)
-            if candidate:
-                defaults.append(candidate)
-        engine.perform(ID + ".text_mode", "切换为唯一的文字输入框", PACKAGE,
-                       lambda o: bool(chat_state(o) and chat_state(o)["input"]), defaults=defaults,
-                       hints=["按住说话", "切换文字输入"], risk="toggle")
+        if chat["input"] is not None and not engine.goal_pending(ID + ".text_mode"):
+            engine.log("step_already_satisfied", step=ID + ".text_mode")
+            latest_chat = current
+        else:
+            voice = chat["voice"]
+            defaults = label_taps(["切换文字输入"])
+            if voice:
+                box = voice["bounds"]
+                point = (current.logical_size[0] * .115, (box[1] + box[3]) / 2)
+                candidate = _target(voice, current.logical_size, point)
+                if candidate:
+                    defaults.append(candidate)
+            latest_chat = engine.perform(ID + ".text_mode", "切换为唯一的文字输入框", PACKAGE,
+                                         lambda o: bool(chat_state(o) and chat_state(o)["input"]), defaults=defaults,
+                                         hints=["按住说话", "切换文字输入"], risk="toggle")
         _set_stage(engine, task, "ready")
-    current = _require_chat(engine)
+    current = latest_chat if latest_chat is not None and chat_state(latest_chat) is not None else _require_chat(engine)
     field = chat_state(current)["input"]
     if not progress.get("session_confirmed") or field is None or not (_input_empty(field) or field.get("text") == task["text"]):
         raise DeviceError("新会话或输入草稿无法确认，未输入问题")
@@ -836,6 +885,19 @@ def submission_evidence(task, run_dir=None):
             all_paths.update({root / 'before-reset', root / 'after-reset'})
         if any(not path.is_relative_to(root) or proof.get("evidence_hashes", {}).get(str(path)) != _evidence_hash(path) for path in all_paths):
             return None
+        cache_key = (
+            tuple(identity),
+            str(root),
+            tuple(sorted((str(path), proof["evidence_hashes"][str(path)]) for path in all_paths)),
+            task.get("direct_open", {}).get("reset_welcome"),
+            proof.get("draft_evidence"),
+            proof.get("session_evidence"),
+            len(ends),
+            len(trace),
+        )
+        if cache_key in _SUBMISSION_EVIDENCE_CACHE:
+            _SUBMISSION_EVIDENCE_CACHE.move_to_end(cache_key)
+            return proof
         loaded = {path: load_observation(path) for path in all_paths}
         observations = {key: loaded[path] for key, path in paths.items()}
         before, new = observations["before_send"], observations["new_session"]
@@ -844,7 +906,7 @@ def submission_evidence(task, run_dir=None):
             if not witness or not (new.reset_welcome == before.reset_welcome == witness):
                 return None
         before_chat = chat_state(before)
-        new_kind = session_evidence(new)
+        new_kind = session_evidence(new, task["text"])
         draft_kind, _ = draft_session_verdict(before, task["text"], new)
         if (not before_chat or not before_chat["input"] or before_chat["input"].get("text") != task["text"]
                 or not draft_kind or proof.get("draft_evidence", draft_kind) != draft_kind or not new_kind
@@ -888,6 +950,9 @@ def submission_evidence(task, run_dir=None):
                     return None
             if candidate and candidate["complete"] and not target:
                 return None
+        _SUBMISSION_EVIDENCE_CACHE[cache_key] = True
+        while len(_SUBMISSION_EVIDENCE_CACHE) > 16:
+            _SUBMISSION_EVIDENCE_CACHE.popitem(last=False)
         return proof
     except (OSError, ValueError, KeyError, TypeError, CaptureError, DeviceError):
         return None
@@ -902,8 +967,7 @@ def capture_identity(engine, question):
 class _SubmissionProbe(AnswerCapture):
     """Reuse capture's read/scroll checks without its navigation recoveries."""
 
-    def _observe(self, ocr=False):
-        current = self.engine.decorate(self.device.observe(ocr=True))
+    def _validate(self, current):
         self._last = current
         chat = chat_state(current)
         if (not chat or not _input_empty(chat["input"]) or dialog_target(current) is not None
@@ -913,13 +977,37 @@ class _SubmissionProbe(AnswerCapture):
             raise CaptureError("发送确认的页面、输入框或视口变化，保留现场且不操作")
         return current
 
+    def _observe(self, ocr=False):
+        if ocr:
+            current = self.engine.decorate(self.device.observe(ocr=True))
+            self._validate(current)
+            self._fresh_verified = True
+            return current
+        # When called from AnswerCapture._settled() before stability confirmation,
+        # avoid paying full RapidOCR on frames that may still be animating.
+        current = self.device.observe(ocr=False)
+        if (current.package != PACKAGE
+                or (tuple(current.logical_size), tuple(current.physical_size)) != self.geometry):
+            raise CaptureError("发送确认的页面、输入框或视口变化，保留现场且不操作")
+        return current
+
+    def _settled(self, initial=None, *, deadline=None, navigation=False, need_ocr=None):
+        after = super()._settled(initial=initial, deadline=deadline, navigation=navigation, need_ocr=True)
+        self._validate(after)
+        self._fresh_verified = True
+        return after
+
     def _swipe(self, direction, fraction=.43, alternate=False, *, duration=.4):
         # These are observation-only body scrolls.  Each gesture rechecks the
         # shell and empty input; no tap, back, new session or retry is available.
-        self._observe()
+        if getattr(self, "_fresh_verified", False) and self._last is not None:
+            self._validate(self._last)
+        else:
+            self._observe(ocr=True)
         if self.scrolls >= 32:
             raise CaptureError("发送确认已达到32次只读滚动上限，不能进入更早会话")
         self.scrolls += 1
+        self._fresh_verified = False
         self.engine.log("submission_read_scroll", direction=direction, count=self.scrolls)
         return super()._swipe(direction, fraction, alternate, duration=duration)
 
@@ -961,7 +1049,7 @@ def confirm_submission(engine, task, observation=None):
     before_chat = chat_state(before)
     draft_kind, _ = draft_session_verdict(before, task["text"], new_session)
     if (not before_chat or not before_chat["input"] or before_chat["input"].get("text") != task["text"]
-            or not draft_kind or not clean_session(new_session)
+            or not draft_kind or not clean_session(new_session, task["text"])
             or (before.logical_size, before.physical_size) != (new_session.logical_size, new_session.physical_size)):
         raise CaptureError("发送前原题或新会话证据不匹配，不能扫描历史回答")
     probe = _SubmissionProbe(engine.device, engine)
@@ -972,7 +1060,11 @@ def confirm_submission(engine, task, observation=None):
     probe.viewport = answer_viewport(current)
     probe.attempt = root / ("submission-confirm-" + uuid4().hex[:12])
     probe.attempt.mkdir(parents=True, exist_ok=True)
-    current = probe._observe()
+    if observation is not None:
+        current = probe._validate(engine.decorate(observation))
+        probe._fresh_verified = True
+    else:
+        current = probe._observe(ocr=True)
     probe._save("initial", current)
     current = probe._complete(current, task["text"])
     current, target = probe._top(current, task["text"])
@@ -983,7 +1075,7 @@ def confirm_submission(engine, task, observation=None):
         "identity": [task["text"], PACKAGE, ID, task["index"]], "root": str(root.resolve()),
         "new_session": str((root / "new-session").resolve()), "before_send": str((root / "before-send").resolve()),
         "latest_tail": probe._latest_tail_evidence, "question_observation": evidence,
-        "send_intent": dict(inflight), "latest_user_question": True, "session_evidence": session_evidence(new_session), "draft_evidence": draft_kind,
+        "send_intent": dict(inflight), "latest_user_question": True, "session_evidence": session_evidence(new_session, task["text"]), "draft_evidence": draft_kind,
         "end_observations": probe._direct_end_observations, "backtrack": probe._direct_backtrack,
     }
     proof = task["direct_submission"]
@@ -1006,19 +1098,22 @@ def _prepare_draft(engine, task):
         raise DeviceError("没有已确认的新会话，未输入")
     if not (_input_empty(field) or field.get("text") == task["text"]):
         raise DeviceError("输入框存在其他草稿，未覆盖")
-    engine.perform(ID + ".focus_input", "聚焦小荷小程序唯一的问题输入框", PACKAGE,
-                   lambda o: bool(chat_state(o) and chat_state(o)["input"] and chat_state(o)["input"].get("focused")),
-                   defaults=focus_defaults(), hints=INPUT_HINTS)
-    current = _require_chat(engine)
-    field = chat_state(current)["input"]
+    if not field.get("focused") or engine.goal_pending(ID + ".focus_input"):
+        current = engine.perform(ID + ".focus_input", "聚焦小荷小程序唯一的问题输入框", PACKAGE,
+                                 lambda o: bool(chat_state(o) and chat_state(o)["input"] and chat_state(o)["input"].get("focused")),
+                                 defaults=focus_defaults(), hints=INPUT_HINTS)
+    chat = chat_state(current)
+    field = chat["input"] if chat else None
     if not field or not field.get("focused") or not (_input_empty(field) or field.get("text") == task["text"]):
         raise DeviceError("输入前焦点或草稿变化，未写入")
     if field.get("text") != task["text"]:
         engine.device.input_text(task["text"], expected_package=PACKAGE, clear=True)
+        return None
+    return current
 
 
-def _divider_covered_by_composer(current, baseline) -> bool:
-    """True when focusing/typing expanded the composer upward over a verified blank-tail divider."""
+def _divider_covered_by_composer(current, baseline, question="") -> bool:
+    """True when focusing/typing expanded the composer into or over a verified blank-tail divider."""
     if session_boundary(current) is not None:
         return False
     if isinstance(baseline, Path):
@@ -1026,7 +1121,7 @@ def _divider_covered_by_composer(current, baseline) -> bool:
             baseline = load_observation(baseline)
         except (OSError, ValueError):
             return False
-    if (not baseline or session_evidence(baseline) != "blank" or not chat_state(current) or dialog_target(current)
+    if (not baseline or session_evidence(baseline, question) != "blank" or not chat_state(current) or dialog_target(current)
             or (current.package, current.activity, current.logical_size, current.physical_size) !=
                (baseline.package, baseline.activity, baseline.logical_size, baseline.physical_size)):
         return False
@@ -1038,21 +1133,25 @@ def _divider_covered_by_composer(current, baseline) -> bool:
         return False
     source = session_boundary(baseline)["marker"]
     marker = map_bounds(source, baseline.logical_size, baseline.physical_size)
-    return marker[3] > cur_view[3]
+    # Match session_boundary()'s bottom margin (h * 0.025) so a divider caught inside
+    # the margin band is scrolled safely into view rather than dead-zoned.
+    return marker[3] >= cur_view[3] - current.physical_size[1] * .025
 
 
-def _reveal_covered_divider(engine, task, baseline):
+def _reveal_covered_divider(engine, task, baseline, initial=None):
     """Scroll the chat viewport up when an expanded composer hides the already-verified divider."""
+    current = initial
     for attempt in range(1, 3):
-        current = _require_chat(engine)
+        if current is None:
+            current = _require_chat(engine)
         chat = chat_state(current)
         field = chat["input"] if chat else None
         if not field or field.get("text") != task["text"]:
-            return
+            return current
         if draft_session_verdict(current, task["text"], baseline)[0]:
-            return
-        if not _divider_covered_by_composer(current, baseline):
-            return
+            return current
+        if not _divider_covered_by_composer(current, baseline, task["text"]):
+            return current
         cur_view = answer_viewport(current)
         logical = map_bounds(cur_view, current.physical_size, current.logical_size)
         width = current.logical_size[0]
@@ -1067,7 +1166,7 @@ def _reveal_covered_divider(engine, task, baseline):
         after = _require_chat(engine)
         after_field = chat_state(after)["input"]
         if after_field and after_field.get("text") == task["text"] and not after_field.get("focused"):
-            engine.perform(
+            after = engine.perform(
                 ID + ".focus_input",
                 "重新聚焦小荷小程序唯一的问题输入框",
                 PACKAGE,
@@ -1075,25 +1174,43 @@ def _reveal_covered_divider(engine, task, baseline):
                 defaults=focus_defaults(),
                 hints=INPUT_HINTS,
             )
-            after = _require_chat(engine)
         engine.log(
             "douyin_direct_draft_divider_revealed",
             attempt=attempt,
             divider_visible=session_boundary(after) is not None,
         )
+        current = after
         if session_boundary(after) is not None:
-            return
+            return after
+    return current
 
 
-def _verified_draft(engine, task):
+def _verified_draft(engine, task, initial=None):
     baseline = engine.run_dir / "调试产物" / ID / f"{task['index']:03d}" / "new-session"
-    _reveal_covered_divider(engine, task, baseline)
-    first = _require_chat(engine)
+    first = _reveal_covered_divider(engine, task, baseline, initial=initial)
+    if first is None or not chat_state(first):
+        first = _require_chat(engine)
     field = chat_state(first)["input"]
     if not field or not field.get("focused") or field.get("text") != task["text"]:
         raise DeviceError("输入后无法精确回读原题，未发送")
     first_target = send_target(first)
-    time.sleep(.25)
+    first_verdict = draft_session_verdict(first, task["text"], baseline)[0] if first_target else None
+    probe_fn = getattr(engine.device, "probe_image", None)
+    if first_target and first_verdict and callable(probe_fn):
+        time.sleep(.25)
+        try:
+            probe = probe_fn()
+            send_box = map_bounds(first_target["bounds"], first.logical_size, first.physical_size)
+            view_box = answer_viewport(first)
+            if stable(first.png, probe, bounds=send_box) and stable(first.png, probe, bounds=view_box):
+                engine.resolve_capture_request(BEFORE_SEND)
+                return first, first_target
+        except DeviceError:
+            raise
+        except Exception:
+            pass
+    else:
+        time.sleep(.25)
     current = _require_chat(engine)
     field, target = chat_state(current)["input"], send_target(current)
     if (not target or not first_target or field.get("text") != task["text"]
@@ -1117,10 +1234,11 @@ def _verified_draft(engine, task):
 
 def submit(engine, task):
     from ..workflow import _phase, _uncertain
+    initial = None
     if not engine.goal_pending(BEFORE_SEND):
-        _prepare_draft(engine, task)
-    while not (ready := _verified_draft(engine, task)):
-        pass  # Each accepted perception response requires a fresh read and the same checks.
+        initial = _prepare_draft(engine, task)
+    while not (ready := _verified_draft(engine, task, initial=initial)):
+        initial = None  # Each accepted perception response requires a fresh read and the same checks.
     current, target = ready
     save_observation(engine.run_dir / "调试产物" / ID / f"{task['index']:03d}" / "before-send", current)
     engine.log("question_input_verified", characters=len(task["text"]), entry_id=ID, send_method=target["method"])
@@ -1160,6 +1278,49 @@ def enter_answer(engine, task, evidence_dir=None):
 
 def answer_ready(observation):
     return chat_state(observation) is not None and dialog_target(observation) is None
+
+
+def capture_viewport_adjust(observation, base):
+    """Trim the MiniApp's translucent top fade mask below the sticky disclaimer banner."""
+    if observation.package != PACKAGE or "miniapp" not in (observation.activity or "").lower():
+        return base[1], base[3], []
+    _, ph = observation.physical_size
+    top, bottom = base[1], base[3]
+    has_sticky_disclaimer = any(
+        re.match(r"^AI生成非医疗诊断", item["label"])
+        and 0 <= base[1] - map_bounds(item["bounds"], observation.logical_size, observation.physical_size)[3] <= ph * .035
+        for item in _labels(observation)
+    )
+    if has_sticky_disclaimer and base[1] <= ph * .22:
+        fade_bottom = base[1] + round(ph * .036)
+        if fade_bottom < bottom - ph * .25:
+            bubble = latest_user_bubble(observation, base)
+            if bubble is not None and bubble["bounds"][1] < fade_bottom:
+                fade_bottom = max(base[1], bubble["bounds"][1] - round(ph * .006))
+            top = max(top, fade_bottom)
+    return top, bottom, []
+
+
+def completion_check(observation, viewport_physical, base_loading: bool) -> tuple[bool, bool, bool]:
+    """Shorten quiet_seconds once the MiniApp's post-generation disclaimer or follow-up card appears."""
+    if base_loading:
+        return True, True, False
+    explicit = False
+    followup_hits = 0
+    for item in _labels(observation):
+        box = map_bounds(item["bounds"], observation.logical_size, observation.physical_size)
+        if not (viewport_physical[1] <= box[1] < box[3] <= viewport_physical[3]):
+            continue
+        label = item["label"]
+        if _COMPLETION_MARKER_RE.fullmatch(label):
+            explicit = True
+            break
+        if _COMPLETION_FOLLOWUP_RE.fullmatch(label):
+            followup_hits += 1
+            if followup_hits >= 2:
+                explicit = True
+                break
+    return False, True, explicit
 
 
 def goal_check(step, task):

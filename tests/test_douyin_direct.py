@@ -698,3 +698,200 @@ def test_douyin_direct_accepts_new_session_divider_and_shortcut_strip_in_40_5():
     assert b is not None and b["marker"] == (270, 541, 811, 582)
     assert direct.session_evidence(obs) == "welcome"
     assert direct.clean_session(obs) is True
+
+
+def test_composer_margin_dead_zone_and_retry_with_own_draft(tmp_path, monkeypatch):
+    monkeypatch.setattr(workflow, "AnswerCapture", Capture)
+    monkeypatch.setattr("geo_collector.recovery.time.sleep", lambda _: None)
+    monkeypatch.setattr("geo_collector.platforms.douyin_direct.time.sleep", lambda _: None)
+
+    class MarginDeadZonePhone(DirectPhone):
+        def __init__(self):
+            super().__init__(stage="clean")
+            self.revealed = False
+            self.reveal_swipes = 0
+
+        def observe(self, ocr=False):
+            obs = super().observe(ocr=ocr)
+            if self.stage != "clean":
+                return obs
+            # Divider bottom at y=1168: visible inside collapsed viewport (bottom=1380),
+            # but inside the 2.5% margin band (40px on 1600px height -> threshold 1140)
+            # once the expanded composer shrinks viewport bottom to 1180!
+            if not self.focused:
+                for t in obs.texts:
+                    if t["text"] == "已开始新会话":
+                        t["bounds"] = (260, 1138, 460, 1168)
+                return obs
+            for n in obs.nodes:
+                if n.get("class_name") == "android.widget.ScrollView":
+                    n["bounds"] = (0, 170, 720, 1180)
+                elif n.get("class_name") == "android.widget.EditText":
+                    n["bounds"] = (134, 1240, 586, 1340)
+                elif n.get("text") == "发送":
+                    n["bounds"] = (620, 1260, 690, 1330)
+                elif n["bounds"] == (20, 1400, 700, 1530):
+                    n["bounds"] = (20, 1200, 700, 1530)
+            for t in obs.texts:
+                if t["text"] == "已开始新会话":
+                    t["bounds"] = (260, 940, 460, 970) if self.revealed else (260, 1138, 460, 1168)
+            return obs
+
+        def swipe(self, start, end, duration, expected_package):
+            assert expected_package == direct.PACKAGE
+            self.calls.append(("swipe", start, end))
+            if self.stage == "clean" and self.draft and end[1] < start[1]:
+                self.reveal_swipes += 1
+                self.revealed = True
+
+    phone = MarginDeadZonePhone()
+    # Simulate retry where the task's own draft is ALREADY sitting in EditText when new-session is saved.
+    run = state(direct.ID)
+    q = run["tasks"][0]["text"]
+    phone.draft = q
+    run["tasks"][0]["direct_open"] = {"stage": "session_boundary"}
+    workflow.run_questions(phone, RuleStore(tmp_path / "rules"), tmp_path / "run", run)
+    assert run["status"] == "complete"
+    assert phone.reveal_swipes == 1
+    assert len([c for c in phone.calls if c[0] == "send"]) == 1
+    # Verify saved new-session (containing q's own draft) passes submission_evidence for q,
+    # and strictly fails if checked against a different question.
+    proof = direct.submission_evidence(run["tasks"][0], tmp_path / "run")
+    assert proof is not None and proof["session_evidence"] == "blank"
+    wrong = {**run["tasks"][0], "text": "另一道完全不同的问题"}
+    assert direct.submission_evidence(wrong, tmp_path / "run") is None
+
+
+def test_stale_batch_draft_cleared_at_session_boundary_only_for_batch_tasks(tmp_path, monkeypatch):
+    monkeypatch.setattr(workflow, "AnswerCapture", Capture)
+    monkeypatch.setattr("geo_collector.recovery.time.sleep", lambda _: None)
+    monkeypatch.setattr("geo_collector.platforms.douyin_direct.time.sleep", lambda _: None)
+
+    class ClearablePhone(DirectPhone):
+        def __init__(self, **kw):
+            super().__init__(**kw)
+            self.cleared = 0
+
+        def clear_text(self, expected_package):
+            assert expected_package == direct.PACKAGE
+            self.cleared += 1
+            self.draft = ""
+
+    # Case 1: Leftover draft matches an earlier task in the SAME batch -> cleared safely.
+    phone = ClearablePhone(stage="clean")
+    phone.draft = "上一题残留草稿"
+    run = state(direct.ID, "当前新题怎么处理？", phase="open")
+    run["tasks"] = [
+        {"entry": direct.ID, "index": 1, "text": "上一题残留草稿", "status": "complete", "phase": "done"},
+        {"entry": direct.ID, "index": 2, "text": "当前新题怎么处理？", "status": "pending", "phase": "open",
+         "direct_open": {"stage": "session_boundary"}},
+    ]
+    run["cursor"] = 1
+    workflow.run_questions(phone, RuleStore(tmp_path / "rules1"), tmp_path / "run1", run)
+    assert phone.cleared == 1
+    assert run["tasks"][1]["status"] == "complete"
+
+    # Case 2: Unrelated personal draft NOT in batch tasks -> NEVER cleared.
+    phone2 = ClearablePhone(stage="clean")
+    phone2.draft = "用户自己的私人草稿"
+    run2 = state(direct.ID, "当前新题怎么处理？", phase="open")
+    run2["tasks"][0]["direct_open"] = {"stage": "session_boundary"}
+    with pytest.raises(NeedsRepair):
+        workflow.run_questions(phone2, RuleStore(tmp_path / "rules2"), tmp_path / "run2", run2)
+    assert phone2.cleared == 0
+
+
+def test_brand_ocr_confidence_0_835_and_empty_direct_open_dict(tmp_path, monkeypatch):
+    monkeypatch.setattr(workflow, "AnswerCapture", Capture)
+    monkeypatch.setattr("geo_collector.recovery.time.sleep", lambda _: None)
+    monkeypatch.setattr("geo_collector.platforms.douyin_direct.time.sleep", lambda _: None)
+
+    phone = DirectPhone(stage="clean")
+    obs = phone.observe()
+    for t in obs.texts:
+        if t["text"] == "小荷AI医生":
+            t["text"] = "<  小荷AI医生"
+            t["confidence"] = 0.835
+    assert direct.chat_state(obs) is not None
+    for t in obs.texts:
+        if "小荷AI医生" in t["text"]:
+            t["confidence"] = 0.70
+    assert direct.chat_state(obs) is None
+
+    # Empty direct_open={} without 'stage' key must default to 'discover' without KeyError.
+    phone2 = DirectPhone(stage="chat")
+    run = state(direct.ID)
+    run["tasks"][0]["direct_open"] = {}
+    workflow.run_questions(phone2, RuleStore(tmp_path / "rules"), tmp_path / "run", run)
+    assert run["status"] == "complete"
+
+
+def test_douyin_direct_completion_check_and_probe_reuse(tmp_path, monkeypatch):
+    phone = DirectPhone(stage="answer")
+    phone.question = "烫伤怎么办？"
+    obs = phone.observe()
+    vp = (0, 170, 720, 1380)
+    # Without completion markers, explicit is False.
+    assert direct.completion_check(obs, vp, False) == (False, True, False)
+    # With AI生成仅供参考 inside viewport, explicit is True (unless loading).
+    obs.texts.append({"text": "AI生成仅供参考", "confidence": 0.99, "bounds": (40, 1100, 260, 1140)})
+    assert direct.completion_check(obs, vp, False) == (False, True, True)
+    assert direct.completion_check(obs, vp, True) == (True, True, False)
+    # Follow-up upload card pair also signals completion.
+    obs2 = phone.observe()
+    obs2.texts.extend([
+        {"text": "资料补充", "confidence": 0.99, "bounds": (40, 1020, 200, 1060)},
+        {"text": "立即上传", "confidence": 0.99, "bounds": (480, 1100, 660, 1145)},
+    ])
+    assert direct.completion_check(obs2, vp, False) == (False, True, True)
+
+    # _SubmissionProbe._swipe reuses freshly verified _last instead of re-calling observe(ocr=True).
+    p_scroll = ScrolledSubmissionPhone()
+    run, store = interrupted_submission(tmp_path, p_scroll)
+    obs_calls = []
+    orig_observe = p_scroll.observe
+    def counted_observe(ocr=False):
+        obs_calls.append(ocr)
+        return orig_observe(ocr=ocr)
+    p_scroll.observe = counted_observe
+    workflow.run_questions(p_scroll, store, tmp_path / "run", run)
+    assert run["status"] == "complete"
+    # Verify submission_evidence cache returns proof quickly and still rejects disk tampering.
+    task = run["tasks"][0]
+    p1 = direct.submission_evidence(task, tmp_path / "run")
+    p2 = direct.submission_evidence(task, tmp_path / "run")
+    assert p1 is not None and p2 is not None
+    tamper = Path(p1["before_send"]) / "observation.json"
+    tamper.write_text(tamper.read_text() + " ", encoding="utf-8")
+    assert direct.submission_evidence(task, tmp_path / "run") is None
+
+
+def test_douyin_direct_capture_viewport_adjust_trims_top_fade_without_clipping_question():
+    from io import BytesIO
+    from PIL import Image, ImageDraw
+    from geo_collector.device import Observation
+
+    w, h = 1080, 2400
+    base = (0, 317, w, 1958)
+    img = Image.new("RGB", (w, h), (245, 246, 248))
+    buf = BytesIO()
+    img.save(buf, format="PNG")
+    texts = [
+        {"text": "AI生成非医疗诊断可能有误仅供参考，不适请就医", "confidence": 0.99, "bounds": [144, 250, 935, 287]},
+    ]
+    obs = Observation(buf.getvalue(), "<hierarchy/>", direct.PACKAGE,
+                      "com.tt.miniapphost.placeholder.MiniAppHostActivity0", (w, h), (w, h), "40.5.0", [], texts)
+    # Without a user bubble at top, trims the ~3.6% translucent fade band below y=317.
+    top, bottom, blockers = direct.capture_viewport_adjust(obs, base)
+    assert top == 317 + round(h * 0.036)
+    assert bottom == 1958 and blockers == []
+
+    # When a teal user question bubble sits at y=350..460, top stays above the bubble so verify never clips it.
+    img_q = img.copy()
+    ImageDraw.Draw(img_q).rectangle((500, 350, 1045, 460), fill=(40, 200, 160))
+    buf_q = BytesIO()
+    img_q.save(buf_q, format="PNG")
+    obs_q = Observation(buf_q.getvalue(), "<hierarchy/>", direct.PACKAGE,
+                        "com.tt.miniapphost.placeholder.MiniAppHostActivity0", (w, h), (w, h), "40.5.0", [], texts)
+    top_q, _, _ = direct.capture_viewport_adjust(obs_q, base)
+    assert 317 <= top_q <= 350

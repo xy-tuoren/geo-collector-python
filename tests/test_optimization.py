@@ -696,3 +696,88 @@ def test_top_fast_seek_is_disabled_for_douyin_direct(tmp_path):
     assert target is not None
     assert not any(n == "top_fast_seek" for n, _ in engine.events)
     assert len(capture._direct_backtrack) >= 2
+
+
+def test_top_checks_final_settled_frame_at_deadline_and_uses_180s_budget(tmp_path):
+    phone = FakeDevice(references=False)
+    phone.height = 1400
+    phone.offset = 700
+    now = [0.0]
+
+    def fake_clock():
+        return now[0]
+
+    capture, _ = fast_capture(phone)
+    capture._clock = fake_clock
+    capture._sleep = lambda _: None
+    capture.package = PACKAGE
+    capture.viewport = (0, 80, 360, 680)
+    capture.geometry = ((360, 800), (360, 800))
+    capture.counter = 0
+    capture.attempt = tmp_path / "top-deadline"
+    capture.attempt.mkdir()
+
+    orig_settled = capture._settled
+    def slow_settled(*args, **kwargs):
+        # Advance clock past the 180s budget on the exact scroll that reveals the bubble!
+        phone.offset = 0
+        now[0] += 200.0
+        return orig_settled(*args, **kwargs)
+
+    capture._settled = slow_settled
+    top_obs, target = capture._top(phone.observe(), phone.question)
+    assert target is not None
+    assert top_obs is not None
+
+
+def test_rapidocr_params_and_device_clear_text(monkeypatch):
+    from types import SimpleNamespace
+    from geo_collector.device import Device, rapidocr_params
+
+    params = rapidocr_params()
+    assert params["Global.use_cls"] is False
+    assert params["Global.max_side_len"] == 1600
+    assert params["EngineConfig.onnxruntime.enable_cpu_mem_arena"] is True
+    assert 1 <= int(params["EngineConfig.onnxruntime.intra_op_num_threads"]) <= 4
+    assert params["EngineConfig.onnxruntime.inter_op_num_threads"] == 1
+
+    # Device.clear_text uses accessibility fast path when EditText clears directly.
+    d = Device.__new__(Device)
+    d._closed = False
+    d._guard = lambda pkg: (1080, 2400)
+    set_calls = []
+
+    class FakeTarget:
+        exists = True
+        info = {"text": ""}
+        def set_text(self, value):
+            set_calls.append(value)
+
+    d._device = lambda **kw: FakeTarget()
+    d.clear_text("com.ss.android.ugc.aweme")
+    assert set_calls == [""]
+
+    # Falls back to AdbKeyboard clear_text and restores original IME when accessibility leaves text.
+    ime_events = []
+    class StickyTarget:
+        exists = True
+        info = {"text": "still there"}
+        def set_text(self, value):
+            pass
+
+    class FakeU2:
+        def __call__(self, **kw):
+            return StickyTarget()
+        def current_ime(self):
+            return "com.sohu.ime/.SogouIME"
+        def set_input_ime(self, enabled):
+            ime_events.append(("set_input_ime", enabled))
+        def clear_text(self):
+            ime_events.append(("clear_text", True))
+
+    d._device = FakeU2()
+    d.foreground = lambda: ("com.ss.android.ugc.aweme", ".MiniApp")
+    d._shell = lambda *args: (ime_events.append(("shell", args)), "")[1]
+    d.clear_text("com.ss.android.ugc.aweme")
+    assert ("set_input_ime", True) in ime_events
+    assert ("clear_text", True) in ime_events

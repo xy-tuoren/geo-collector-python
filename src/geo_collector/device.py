@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import base64
+import ctypes
 import io
 from collections import OrderedDict
 from copy import deepcopy
@@ -13,6 +14,7 @@ from pathlib import Path
 import re
 import shutil
 import subprocess
+import sys
 import time
 import xml.etree.ElementTree as ET
 from dataclasses import dataclass, field
@@ -226,6 +228,30 @@ def _resolve_adb(adb):
         raise DeviceError("找不到 ADB。请安装 Android Platform-Tools 并把 adb 加入 PATH，或用 --adb 指定路径。") from error
 
 
+def rapidocr_params() -> dict[str, object]:
+    """Return CPU-friendly ONNXRuntime/RapidOCR settings that avoid Windows hybrid-core stalls."""
+    threads = min(4, max(1, (os.cpu_count() or 4) // 2))
+    return {
+        "Global.use_cls": False,
+        "Global.max_side_len": 1600,
+        "EngineConfig.onnxruntime.enable_cpu_mem_arena": True,
+        "EngineConfig.onnxruntime.intra_op_num_threads": threads,
+        "EngineConfig.onnxruntime.inter_op_num_threads": 1,
+    }
+
+
+def _set_windows_active_state(active: bool) -> None:
+    """Prevent Windows idle/EcoQoS throttling while a batch is actively running."""
+    if sys.platform != "win32":
+        return
+    try:
+        # ES_CONTINUOUS (0x80000000) | ES_SYSTEM_REQUIRED (0x00000001)
+        flags = 0x80000001 if active else 0x80000000
+        ctypes.windll.kernel32.SetThreadExecutionState(flags)
+    except Exception:
+        pass
+
+
 class Device:
     def __init__(self, serial=None, adb=None):
         self.adb = _resolve_adb(adb)
@@ -252,6 +278,7 @@ class Device:
         self._fast_probe = self._adb_device is not None
         self._compound_state = self._adb_device is not None
         self._closed = False
+        _set_windows_active_state(True)
 
     def _adb(self, *args):
         try:
@@ -302,7 +329,7 @@ class Device:
             try:
                 take = getattr(getattr(self._device, "jsonrpc", None), "takeScreenshot", None)
                 if callable(take):
-                    raw_b64 = take(1, 95)
+                    raw_b64 = take(1, 90)
                     if isinstance(raw_b64, str) and raw_b64:
                         with Image.open(io.BytesIO(base64.b64decode(raw_b64))) as image:
                             rgb = np.asarray(image.convert("RGB"), dtype=np.uint8)
@@ -455,7 +482,10 @@ class Device:
             logger.setLevel(logging.WARNING)
             for handler in logger.handlers:
                 handler.setLevel(logging.WARNING)
-            self._ocr = RapidOCR()
+            try:
+                self._ocr = RapidOCR(params=rapidocr_params())
+            except TypeError:
+                self._ocr = RapidOCR()
         is_rapidocr = getattr(type(self._ocr), "__module__", "").startswith("rapidocr")
         if is_rapidocr and rgb_arr is None:
             with Image.open(io.BytesIO(observation.png)) as image:
@@ -595,6 +625,39 @@ class Device:
                 else:
                     raise DeviceError("文本输入已执行，但恢复原输入法失败；不要重复输入。") from exc
 
+    def clear_text(self, expected_package):
+        """Clear an EditText in-place without submitting or switching apps."""
+        self._guard(expected_package)
+        try:
+            target = self._device(packageName=expected_package, className="android.widget.EditText", focused=True)
+            if not getattr(target, "exists", False):
+                target = self._device(packageName=expected_package, className="android.widget.EditText")
+            if getattr(target, "exists", False):
+                target.set_text("")
+                if not str((target.info or {}).get("text") or ""):
+                    return
+        except Exception:
+            pass
+        original_ime = self._device.current_ime()
+        primary_error = None
+        try:
+            self._device.set_input_ime(True)
+            if self.foreground()[0] != expected_package:
+                raise DeviceError("清空文本准备后前台应用发生变化，未清空。")
+            self._device.clear_text()
+        except Exception as exc:
+            primary_error = exc
+            raise
+        finally:
+            try:
+                if original_ime and self._device.current_ime() != original_ime:
+                    self._shell("ime", "set", original_ime)
+            except Exception as exc:
+                if primary_error:
+                    primary_error.add_note("恢复原输入法失败；清空操作没有重放。")
+                else:
+                    raise DeviceError("清空文本已执行，但恢复原输入法失败。") from exc
+
     def press(self, key, expected_package):
         if key not in {"back", "enter", "home", "recent", "search", "delete", "menu"}:
             raise DeviceError("不支持此导航按键。")
@@ -636,3 +699,4 @@ class Device:
         self._closed = True
         self._ocr = None
         self._ocr_cache.clear()
+        _set_windows_active_state(False)
