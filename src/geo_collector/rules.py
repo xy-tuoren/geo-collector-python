@@ -68,6 +68,9 @@ def validate_recipe(recipe):
                     if target["kind"] != "node":
                         raise ValueError("路径结构证据必须为节点")
         return recipe
+    if isinstance(recipe, dict) and set(recipe) == {"profile"}:
+        from .profiles import validate_profile
+        return {"profile": validate_profile(recipe["profile"])}
     if isinstance(recipe, dict) and set(recipe) == {"interrupt"}:
         interrupt = recipe["interrupt"]
         if not isinstance(interrupt, dict) or set(interrupt) != {"detect", "actions"}:
@@ -631,6 +634,31 @@ class RuleStore:
                                "last_error": rule.get("last_error") or rule.get("reason"),
                                "invalidated_version": rule.get("invalidated_version")})
         return report
+
+    def set_profile(self, entry: str, profile: dict, *, app_version: str = "profile-override") -> dict:
+        from types import SimpleNamespace
+        from .platforms import PACKAGES
+        from .profiles import validate_profile
+        if entry not in PACKAGES:
+            raise ValueError(f"未知平台入口：{entry}")
+        package = PACKAGES[entry]
+        cleaned = validate_profile({**profile, "entry": entry})
+        step = f"profile.{entry}"
+        obs_stub = SimpleNamespace(version=app_version, activity="", logical_size=[1080, 2400])
+        self.promote(package, step, {"profile": cleaned}, obs_stub, "profile")
+        return {"entry": entry, "package": package, "step": step, "profile": cleaned}
+
+    def get_profile(self, entry: str, observation=None) -> dict:
+        from .platforms import PACKAGES
+        from .profiles import merge_profiles
+        if entry not in PACKAGES:
+            raise ValueError(f"未知平台入口：{entry}")
+        package = PACKAGES[entry]
+        default_rule = self.get(package, "profile.default", observation)
+        entry_rule = self.get(package, f"profile.{entry}", observation)
+        p_def = (default_rule or {}).get("recipe", {}).get("profile")
+        p_ent = (entry_rule or {}).get("recipe", {}).get("profile")
+        return merge_profiles(p_def, p_ent)
 
     def export_bundle(self, destination: Path, *, include_lessons: bool = True, packages: set[str] | None = None) -> dict:
         """Export active, validated rules, referenced templates, and optional active lessons to a portable ZIP."""

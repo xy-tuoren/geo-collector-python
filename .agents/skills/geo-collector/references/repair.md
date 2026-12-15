@@ -11,13 +11,15 @@
 - **`*.results_ready`**（搜索结果未就绪）：看 `screenshot` 若有网络重试按钮，单轮执行 `geo-collect teach <批次> tap --ocr '^重试$' --transient && geo-collect resume <批次>`；若仅加载慢，直接 `resume`。
 - **`douyin-direct.session_boundary`**：在 `candidates` 找到欢迎卡内稳定的示例标题（如 `你可以这样问我`），单轮绑定 `session_welcome` 并恢复（见下方模板 A）。
 - **`*.focus_input` / `*.open_*` / `*.return_to_chat` / `*.new_session`**（单步控件漂移）：
-  - 若 `candidates` 中已有唯一目标 `nX` / `oX` 且单步即可达成当前 `step`，直接用模板 A 或 B 单轮完成 `preview && repair && resume`；
-  - 若需要多跳未知导航（如折叠菜单），用 `geo-collect teach <批次> tap ...` 每次观察推进 1 步（无文案纯图标用 `teach <批次> tap --point X Y` 自动提取局部视觉模板），达成后 `resume`。
+  - 若 `candidates` 中已有唯一目标 `nX`（节点）、`oX`（文字）或 **`icX`（OpenCV 自动检测的无文字纯图标，如画布 `×`、`+`、新建会话图标）** 且单步即可达成当前 `step`，直接用模板 A 或 B 单轮完成 `preview && repair && resume`（选 `icX` 会自动提取带区域约束的 SHA256 视觉模板）；
+  - 若需要多跳未知导航（如折叠菜单），用 `geo-collect teach <批次> tap ...` 每次观察推进 1 步，达成后 `resume`。
 - **可复用版本更新/广告弹窗**：单轮注册并恢复 `geo-collect teach <批次> interrupt --name <名> --detect-ocr '<特征词>' --node text=<关闭词> && geo-collect resume <批次>`。
 - **`layout.*` / `capture.review` / `products.images_wait`**：严格按 `allowed_resolutions` 选择 `--candidate <id> --role <role>`、布局方案或列出的 `recover` 命令，绝不移动已采集视口或调低像素接缝/到底验收标准。
   - 若 `capture.review` 因**悬浮按钮、底部快捷条、跳动倒计时角标或顶部/底部半透明渐变带**导致接缝或视口不通过：
     - 悬浮按钮 / 快捷条 / 倒计时角标 / 生成完成标志：绑定角色 `floating_control`、`shortcut_strip`、`dynamic_region` 或 `completion_marker`；
     - 顶部/底部半透明渐变遮罩：直接提交 `layout.exclude_band`（支持 `node`/`ocr` 锚点，`margin_fraction` 限 `0.005～0.08`，见模板 C），整题通过后自动晋升复用。
+    - 平台改版换了**提问气泡底色、生成中/完成词表、引用标题文案、底部活动快捷词或固定视口边距**：直接提交声明式 `profile` 热更新（见模板 D），无需修改源码发版，验证通过后自动存入规则库并支持跨机导出同步。
+- **单题死磕熔断（`recover.skip-current`）**：若同一道题已连续修复 ≥2 轮仍失败（非 `uncertain_send` 且非用户登录阻塞），立即执行 `geo-collect recover <批次目录> --action skip-current --reason '<原因>'` 干净隔离该题并自动继续采集后续题目。
 
 ## 2. 单回合 `&&` 链式闭环模板（把 3 轮合并为 1 轮）
 
@@ -46,7 +48,15 @@ geo-collect repair <request.json> --sha256 <sha256> --plan "$BAND" --preview \
   && geo-collect repair <request.json> --sha256 <sha256> --plan "$BAND" \
   && geo-collect resume <批次目录>
 
-# 多机共享已验证规则与排障经验（离线，带模板 SHA256 与合法性校验）：
+# 模板 D：声明式平台画像热更新（支持 bubble_rgb / loading_patterns / completion_markers / citation_title_patterns / shortcut_labels / viewport_trim / swipe_duration）
+PROF='{"profile":{"shortcut_labels":["春节问文心"],"loading_patterns":["^信息整理中$"],"viewport_trim":{"bottom":0.04}}}'
+geo-collect repair <request.json> --sha256 <sha256> --plan "$PROF" --preview \
+  && geo-collect repair <request.json> --sha256 <sha256> --plan "$PROF" \
+  && geo-collect resume <批次目录>
+
+# 离线查看/预设平台画像 & 多机共享规则包（含规则、纯图标模板、平台画像与排障经验）：
+geo-collect rules profile-show --entry baidu-wenxin
+geo-collect rules profile-set --entry baidu-wenxin --json '{"shortcut_labels":["春节问文心"]}'
 geo-collect rules export shared-rules.zip && geo-collect rules import shared-rules.zip
 ```
 

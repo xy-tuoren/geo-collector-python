@@ -97,7 +97,7 @@ def repair_context(state, step, reason):
     resolutions = ["resume"]
     if step != "products.images_wait" and not step.endswith(".results_ready"):
         if step == "capture.review":
-            resolutions.extend(["repair.perception", "repair.layout"])
+            resolutions.extend(["repair.perception", "repair.layout", "repair.profile"])
         else:
             resolutions.append("repair.layout" if step.startswith("layout.") else "repair.perception")
     if not readonly and step != "page.perception" and not step.endswith(".send"):
@@ -118,6 +118,15 @@ def repair_context(state, step, reason):
                 resolutions.append("recover.reenter-answer")
             if state.get("mode") != "current":
                 resolutions.append("recover.restart-app")
+    inflight = state.get("inflight")
+    send_inflight = isinstance(inflight, dict) and inflight.get("risk") == "send"
+    if (state.get("mode") != "current"
+            and len(state.get("tasks", [])) > 1
+            and task is not None
+            and task.get("phase") != "submitting"
+            and not send_inflight
+            and not step.endswith(".send")):
+        resolutions.append("recover.skip-current")
     checkpoint = {"preparation": state.get("capture_preparation", {}).get("stage"),
                   "body_frames": len(state.get("body_resume", {}).get("frame_files", [])),
                   "products_phase": state.get("products_resume", {}).get("phase")}

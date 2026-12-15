@@ -74,7 +74,13 @@ def _bubble_mask_for(package: str, r, g, b, observation=None):
         if pkg_mask_fn is not None:
             return pkg_mask_fn(r, g, b)
     mask_fn = _platform_hook(platform, "question_bubble_mask")
-    return mask_fn(r, g, b) if mask_fn is not None else _default_question_bubble_mask(r, g, b)
+    base_mask = mask_fn(r, g, b) if mask_fn is not None else _default_question_bubble_mask(r, g, b)
+    if observation is not None:
+        from .profiles import profile_bubble_mask
+        extra = profile_bubble_mask(observation, r, g, b)
+        if extra is not None:
+            return base_mask | extra
+    return base_mask
 
 
 def guide_visible(observation):
@@ -505,7 +511,33 @@ def capture_viewport(observation, base):
         if bbox[1] < bottom and bbox[1] > top + ph * .25:
             blockers.append((base[0], int(bbox[1]), base[2], int(bottom)))
             bottom = bbox[1]
-    bounds = (base[0], int(top), base[2], int(bottom))
+    from .profiles import get_profile, profile_shortcut_bottom_physical
+    prof_shortcut_bot = profile_shortcut_bottom_physical(observation, base)
+    if prof_shortcut_bot is not None and prof_shortcut_bot < bottom and prof_shortcut_bot > top + ph * .25:
+        blockers.append((base[0], int(prof_shortcut_bot), base[2], int(bottom)))
+        bottom = prof_shortcut_bot
+    left, right = int(base[0]), int(base[2])
+    trim = get_profile(observation).get("viewport_trim")
+    if isinstance(trim, dict) and trim:
+        pw = observation.physical_size[0]
+        if trim.get("top", 0) > 0:
+            cand_top = int(base[1] + round(ph * float(trim["top"])))
+            bubble = latest_user_bubble(observation, base)
+            if bubble is not None and bubble["bounds"][1] < cand_top:
+                cand_top = max(int(top), bubble["bounds"][1] - round(ph * .006))
+            if cand_top > top and cand_top < bottom - ph * .25:
+                blockers.append((left, int(top), right, cand_top))
+                top = cand_top
+        if trim.get("bottom", 0) > 0:
+            cand_bot = int(base[3] - round(ph * float(trim["bottom"])))
+            if cand_bot < bottom and cand_bot > top + ph * .25:
+                blockers.append((left, cand_bot, right, int(bottom)))
+                bottom = cand_bot
+        if trim.get("left", 0) > 0:
+            left = max(left, int(base[0] + round(pw * float(trim["left"]))))
+        if trim.get("right", 0) > 0:
+            right = min(right, int(base[2] - round(pw * float(trim["right"]))))
+    bounds = (left, int(top), right, int(bottom))
     if bounds[3] - bounds[1] < ph * .30:
         raise CaptureError("浮动控件使正式正文视口过小，无法可靠采集")
     return bounds, {"occlusion_checked": True, "viewport_physical": list(bounds), "excluded_controls": [list(box) for box in blockers]}
@@ -754,7 +786,16 @@ def citation_state(observation, viewport, expected=None):
     platform = _platform_for(observation.package, observation)
     custom_citation = _platform_hook(platform, "citation_state")
     if custom_citation is not None:
-        return custom_citation(observation, viewport, expected)
+        state = custom_citation(observation, viewport, expected)
+        if state.get("present"):
+            return state
+        from .profiles import profile_citation_state
+        prof_cit = profile_citation_state(observation, viewport, expected)
+        return prof_cit if prof_cit is not None else state
+    from .profiles import profile_citation_state
+    prof_cit = profile_citation_state(observation, viewport, expected)
+    if prof_cit is not None:
+        return prof_cit
     headers = []
     for line in lines:
         box = line["bounds"]

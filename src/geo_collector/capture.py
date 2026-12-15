@@ -403,7 +403,9 @@ class AnswerCapture:
         height = bottom - top
         platform = self._platform()
         if duration is None:
-            duration = float(getattr(platform, "DEFAULT_SWIPE_DURATION", .32))
+            from .profiles import get_profile
+            prof_dur = get_profile(self._last).get("swipe_duration")
+            duration = float(prof_dur) if prof_dur is not None else float(getattr(platform, "DEFAULT_SWIPE_DURATION", .32))
         x_primary, x_alt = getattr(platform, "SWIPE_X_FRACTIONS", (.86, .90))
         # Stay in the right margin away from centered links/cards/long-press text,
         # while staying safely inside Android's edge back-gesture zone (<= 0.90).
@@ -500,12 +502,18 @@ class AnswerCapture:
             after = self._settled(deadline=settle_deadline, navigation=use_nav)
             if network_error_visible(after):
                 after = self._recover_network(after)
-            loading = any(re.search(r"停止生成|停止回答|正在思考|思考中|生成中|正在生成|加载中|加载失败|重新加载|联网搜索中", _label(line)) for line in _physical_labels(after))
+            from .profiles import profile_completion_visible, profile_loading_visible
+            phys_labels = _physical_labels(after)
+            loading = any(re.search(r"停止生成|停止回答|正在思考|思考中|生成中|正在生成|加载中|加载失败|重新加载|联网搜索中", _label(line)) for line in phys_labels)
             loading = loading or any(node.get("class_name", "").endswith("ProgressBar") for node in after.nodes)
+            loading = loading or profile_loading_visible(after, phys_labels)
             platform_complete = True
             explicit_complete = False
             if callable(completion_fn):
                 loading, platform_complete, explicit_complete = completion_fn(after, self.viewport, loading)
+            if not loading and profile_completion_visible(after, self.viewport):
+                platform_complete = True
+                explicit_complete = True
             if not loading and not explicit_complete:
                 for item in role_labels(after, "completion_marker"):
                     box = item["bounds"]

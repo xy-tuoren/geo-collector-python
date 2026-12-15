@@ -41,14 +41,14 @@ LATEST_BUBBLE_FIRST = True
 HAS_CITATION_SHEET = True
 CITATION_SHEET_NEEDS_OCR = True
 CITATION_SHEET_FIXED_VIEWPORT = True
-COMPOSER_PLACEHOLDER_PATTERNS = ("发消息或按住说话",)
+COMPOSER_PLACEHOLDER_PATTERNS = ("发消息或按住说话", "可以问我任何问题")
 PREFER_ACCESSIBILITY_INPUT = True
 ALLOW_UNFOCUSED_SEND_READBACK = True
-INPUT_HINTS = ("发消息或按住说话",)
+INPUT_HINTS = ("发消息或按住说话", "可以问我任何问题")
 SEND_HINTS = ("发送",)
 ANSWER_PAGE_ERROR = "百度健康（文心健康管家）当前不是可验证的对话页面，不能继续滚动"
 
-_PLACEHOLDER_RE = re.compile(r"^(?:发消息或按住说话|发消息|发送消息|输入问题)[…\.]*$")
+_PLACEHOLDER_RE = re.compile(r"^(?:发消息或按住说话|可以问我任何问题|有什么健康问题尽管问我|发消息|发送消息|输入问题)[…\.]*$")
 _LOADING_RE = re.compile(r"^(?:停止回答|停止生成|正在思考|思考中|正在生成|生成中|加载中|联网搜索中|搜索中)$")
 _REF_TITLE_RE = re.compile(r"^参考\s*(\d+)\s*篇(?:权威)?(?:文献|资料|指南|共识|医学文献|临床指南|药品说明书?)$")
 _SHEET_HEADER_RE = re.compile(r"^参考(?:资料|来源|文献)(?:\s*[（(]\s*(\d+)\s*[)）])?$")
@@ -93,15 +93,18 @@ def bottom_bar_top_logical(observation) -> int:
     return min(tops) if tops else int(lh * 0.84)
 
 
+_HEALTH_CHAT_ENTRY_RE = re.compile(r"(?:有(?:什么)?健康问题|问管家|问文心健康管家)")
+
+
 def health_tab_ready(observation) -> bool:
-    """True when Baidu MainActivity is on the 百度健康 tab with the '问管家' search entry visible."""
+    """True when Baidu MainActivity is on the 百度健康 / 我的健康中心 tab with the '问管家' search entry visible."""
     if observation.package != PACKAGE:
         return False
     lw, lh = observation.logical_size
     for node in nodes(observation):
         txt = str(node.get("text") or "").strip()
         b = node["bounds"]
-        if "有健康问题" in txt and lh * 0.25 <= b[1] <= lh * 0.65:
+        if txt and _HEALTH_CHAT_ENTRY_RE.search(txt) and lh * 0.18 <= b[1] <= lh * 0.88:
             return True
     return False
 
@@ -109,20 +112,28 @@ def health_tab_ready(observation) -> bool:
 def _open_health_chat_defaults(observation) -> list[dict]:
     lw, lh = observation.logical_size
     defaults = []
+    input_like = []
+    other_like = []
     for node in nodes(observation):
         txt = str(node.get("text") or "").strip()
         b = node["bounds"]
-        if "有健康问题" in txt and lh * 0.25 <= b[1] <= lh * 0.65:
-            defaults.append({
-                "actions": [{
-                    "type": "tap",
-                    "target": {"kind": "node", "attr": "text", "value": txt, "region": tight_region(b, (lw, lh), pad=0.02)},
-                }]
-            })
+        if not txt or not (lh * 0.18 <= b[1] <= lh * 0.88):
+            continue
+        if "健康问题" in txt or txt == "问管家":
+            input_like.append((txt, b))
+        elif _HEALTH_CHAT_ENTRY_RE.search(txt):
+            other_like.append((txt, b))
+    for txt, b in [*input_like, *other_like]:
+        defaults.append({
+            "actions": [{
+                "type": "tap",
+                "target": {"kind": "node", "attr": "text", "value": txt, "region": tight_region(b, (lw, lh), pad=0.02)},
+            }]
+        })
     defaults.append({
         "actions": [{
             "type": "tap",
-            "target": {"kind": "ocr", "pattern": "问管家|有健康问题", "region": [0.0, 0.25, 1.0, 0.65]},
+            "target": {"kind": "ocr", "pattern": "问管家|有(?:什么)?健康问题", "region": [0.0, 0.18, 1.0, 0.88]},
         }]
     })
     return defaults
@@ -195,25 +206,67 @@ def _send_text_button_visible(observation) -> bool:
     return False
 
 
+def _send_button_node(observation):
+    """Locate 文心健康管家's circular send icon button on 2-row composers when draft text is present."""
+    if observation.package != PACKAGE:
+        return None
+    editor = baidu_edit_node(observation)
+    if editor is None or is_placeholder_text(editor.get("text", "")):
+        return None
+    lw, lh = observation.logical_size
+    eb = editor["bounds"]
+    min_size = lw * 0.055
+    max_size = lw * 0.15
+    candidates = []
+    for node in nodes(observation):
+        if not node.get("clickable") or node.get("class_name") != "android.widget.ImageView":
+            continue
+        b = node["bounds"]
+        w, h = b[2] - b[0], b[3] - b[1]
+        if not (min_size <= w <= max_size and min_size <= h <= max_size):
+            continue
+        if b[0] < lw * 0.80:
+            continue
+        if eb[1] - lh * 0.03 <= b[1] <= eb[3] + lh * 0.10:
+            candidates.append(node)
+    if not candidates:
+        return None
+    return max(candidates, key=lambda n: (n["bounds"][0], n["bounds"][1]))
+
+
 def loading_visible(observation) -> bool:
     """Detect active streaming via the single teal stop button replacing voice+camera, or explicit loading text."""
     if observation.package != PACKAGE:
         return False
     lw, lh = observation.logical_size
     editor = baidu_edit_node(observation)
-    if editor is not None and editor["bounds"][1] >= lh * 0.80 and not _send_text_button_visible(observation):
+    if editor is not None and editor["bounds"][1] >= lh * 0.78 and not _send_text_button_visible(observation):
         eb = editor["bounds"]
-        right_icons = [
-            n for n in nodes(observation)
+        same_row_bounds = {
+            tuple(n["bounds"])
+            for n in nodes(observation)
             if n.get("clickable")
             and n.get("class_name") == "android.widget.ImageView"
             and n["bounds"][0] >= eb[2] - lw * 0.02
-            and abs(((n["bounds"][1] + n["bounds"][3]) / 2) - ((eb[1] + eb[3]) / 2)) <= lh * 0.035
-        ]
-        # Idle bottom dock has 2 icons (voice + camera) with EditText ending around 77% width;
+            and abs(((n["bounds"][1] + n["bounds"][3]) / 2) - ((eb[1] + eb[3]) / 2)) <= lh * 0.025
+        }
+        # Legacy 1-row idle dock has 2 icons (voice + camera) with EditText ending around 77% width;
         # active generation replaces them with 1 single teal stop circle and EditText widens to ~86%.
-        if len(right_icons) == 1 and eb[2] >= lw * 0.82:
+        if len(same_row_bounds) == 1 and eb[2] >= lw * 0.82:
             return True
+        # Dec-15 2-row composer places action icons directly below EditText: idle has 2 right icons (voice + camera),
+        # active generation replaces them with 1 stop icon while draft is empty/placeholder.
+        if is_placeholder_text(editor.get("text", "")):
+            below_row_bounds = {
+                tuple(n["bounds"])
+                for n in nodes(observation)
+                if n.get("clickable")
+                and n.get("class_name") == "android.widget.ImageView"
+                and n["bounds"][0] >= lw * 0.74
+                and eb[3] <= n["bounds"][1] <= eb[3] + lh * 0.06
+            }
+            if len(below_row_bounds) == 1:
+                return True
     top_y = header_bottom_logical(observation)
     bot_y = bottom_bar_top_logical(observation)
     for node in nodes(observation):
@@ -378,6 +431,8 @@ def _has_existing_messages(observation) -> bool:
         b = node["bounds"]
         if not (top_y <= b[1] < b[3] <= bot_y):
             continue
+        if str(node.get("resource_id") or "").startswith("imWelcomeModule_"):
+            has_welcome = True
         txt = str(node.get("text") or "").strip()
         if not txt:
             continue
@@ -476,6 +531,7 @@ def focus_defaults():
                 }]
             })
         items.append(tap("text", "发消息或按住说话..."))
+        items.append(tap("text", "可以问我任何问题"))
         items.append(tap("class_name", "android.widget.EditText", [0.0, 0.40, 1.0, 1.0]))
         return items
 
@@ -483,10 +539,27 @@ def focus_defaults():
 
 
 def send_defaults():
-    return [
-        tap("text", "发送", [0.70, 0.35, 1.0, 0.98]),
-        *label_taps(["发送"]),
-    ]
+    def _defaults(obs):
+        items = [
+            tap("text", "发送", [0.70, 0.35, 1.0, 0.98]),
+            *label_taps(["发送"]),
+        ]
+        btn = _send_button_node(obs)
+        if btn is not None:
+            items.append({
+                "actions": [{
+                    "type": "tap",
+                    "target": {
+                        "kind": "node",
+                        "attr": "class_name",
+                        "value": "android.widget.ImageView",
+                        "region": tight_region(btn["bounds"], obs.logical_size, pad=0.008),
+                    },
+                }]
+            })
+        return items
+
+    return _defaults
 
 
 def sent(observation, task) -> bool:

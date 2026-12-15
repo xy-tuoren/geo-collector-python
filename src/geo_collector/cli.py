@@ -44,6 +44,8 @@ def parser():
             if name in {"run", "resume", "retry-failed"}:
                 command.add_argument("--continue-on-error", action="store_true",
                                      help="大批量防单题卡死：单题非发送不确定/非人工阻塞异常时保存现场并标记 failed 后继续跑后续题，连续失败 3 题自动停机；跑完后用 retry-failed 补跑")
+                command.add_argument("--max-repairs-per-task", type=int, default=None,
+                                     help="单题最大自愈暂停熔断次数（如 3）：同一题修复暂停达到上限且非发送不确定/人工阻塞时自动隔离跳过本题继续跑批")
             if name == "run":
                 command.add_argument("--serials", help="多机并行采集：逗号分隔手机序列号，自动分摊题目")
                 command.add_argument("--all-devices", action="store_true", help="多机并行采集：自动使用所有已授权手机分摊题目")
@@ -65,7 +67,7 @@ def parser():
                     command.add_argument("--window-width", type=int, default=360, help="多机 --screen 平铺单窗宽度（默认 360）")
                     command.add_argument("--columns", type=int, help="多机 --screen 平铺每行窗口数（默认最多 4 列）")
                 if name == "recover":
-                    command.add_argument("--action", choices=["retry-current", "reenter-answer", "restart-app", "recapture-body"], required=True)
+                    command.add_argument("--action", choices=["retry-current", "reenter-answer", "restart-app", "recapture-body", "skip-current"], required=True)
                     command.add_argument("--reason", required=True)
     repair = commands.add_parser("repair", help="当前Agent查看request截图后提交定位；验证成功后保存为规则")
     repair.add_argument("request", type=Path)
@@ -92,6 +94,14 @@ def parser():
     rule_import.add_argument("--rule-dir", dest="sub_rule_dir", type=Path, default=None)
     rule_import.add_argument("--replace", action="store_true", help="同键不同方案时将导入规则设为主规则（原本地规则保留至 variants/history）")
     rule_import.add_argument("--no-lessons", action="store_true", help="不导入 lessons.json 排障经验")
+    rule_prof_show = rule_actions.add_parser("profile-show", help="查看平台声明式热更新画像覆盖参数")
+    rule_prof_show.add_argument("--entry", choices=list(PLATFORMS), help="指定单个平台入口；省略则列出全部入口")
+    rule_prof_show.add_argument("--rule-dir", dest="sub_rule_dir", type=Path, default=None)
+    rule_prof_set = rule_actions.add_parser("profile-set", help="写入或热更新平台声明式画像参数（气泡色、加载/完成词、引用正则、视口裁剪等，支持 rules export/import 跨机同步）")
+    rule_prof_set.add_argument("--entry", choices=list(PLATFORMS), required=True)
+    rule_prof_set.add_argument("--json", dest="profile_json", required=True, help="JSON 字符串或文件路径")
+    rule_prof_set.add_argument("--app-version", default="profile-override")
+    rule_prof_set.add_argument("--rule-dir", dest="sub_rule_dir", type=Path, default=None)
     lessons = commands.add_parser("lessons", help="管理本地排障经验库 lessons.json（离线，不连接手机）")
     lessons.add_argument("--rule-dir", type=Path, default=None)
     lessons.add_argument("--all", dest="include_inactive", action="store_true", help="包含已停用的历史经验")
@@ -335,10 +345,14 @@ def new_run(args):
             )
     from .platforms import qianwen as _qianwen
     qianwen_mode = _qianwen.normalize_mode(getattr(args, "qianwen_mode", "fast"))
+    max_repairs = getattr(args, "max_repairs_per_task", None)
+    if max_repairs is not None and max_repairs < 1:
+        raise ValueError("max-repairs-per-task 必须大于等于 1")
     state = {"artifact_layout_version": 1, "goal_contract_version": CONTRACT["version"], "business_flow_version": 4,
              "status": "running", "created_at": time.time(),
              "mode": "current" if args.capture_current_answer else "batch", "serial": args.serial,
              "continue_on_error": bool(getattr(args, "continue_on_error", False)),
+             **({"max_repairs_per_task": int(max_repairs)} if max_repairs is not None else {}),
              **({"qianwen_mode": qianwen_mode} if "qianwen" in args.entry else {}),
              "entries": list(dict.fromkeys(args.entry)), "questions": items, "cursor": 0,
              "rule_root": str(rule_root), "agent_requests": 0, "teach": teach,
@@ -761,6 +775,13 @@ def execute(args):
             return store.export_bundle(args.bundle, include_lessons=not args.no_lessons, packages=pkgs)
         if sub == "import":
             return store.import_bundle(args.bundle, include_lessons=not args.no_lessons, replace=args.replace)
+        if sub == "profile-show":
+            entries = [args.entry] if args.entry else list(PLATFORMS)
+            return {"profiles": {ent: store.get_profile(ent) for ent in entries}}
+        if sub == "profile-set":
+            parsed = _parse_plan_arg(args.profile_json)
+            payload = parsed.get("profile") if set(parsed) == {"profile"} and isinstance(parsed.get("profile"), dict) else parsed
+            return store.set_profile(args.entry, payload, app_version=args.app_version)
         raise ValueError(f"未知规则操作 {sub}")
     if args.command == "lessons":
         from .lessons import LessonStore
@@ -945,7 +966,8 @@ def execute(args):
                               wait=args.wait_timeout if args.repair == "wait" else 0,
                               teach=sorted(set(args.teach) | set(state.get("teach", []))),
                               continue_on_error=(True if getattr(args, "continue_on_error", False)
-                                                 else (False if args.command == "retry-failed" else None)))
+                                                 else (False if args.command == "retry-failed" else None)),
+                              max_repairs_per_task=getattr(args, "max_repairs_per_task", None))
                 verified = verify_run(directory)
                 return {**verified, "retried": retried_tasks} if retried_tasks is not None else verified
         finally:

@@ -2,9 +2,13 @@
 from __future__ import annotations
 
 import hashlib
+import io
 import json
 from pathlib import Path
 import re
+
+import numpy as np
+from PIL import Image
 
 from .storage import read_json
 
@@ -167,7 +171,90 @@ def _rank_nodes(nodes, size, request):
     return ranked
 
 
-def scene_candidates(request, observation, limit=24):
+def detect_pure_icons(png_bytes: bytes | None, logical_size, physical_size, covered_boxes: list[tuple[float, float, float, float]], *, max_icons: int = 6) -> list[dict]:
+    """Detect unlabeled pure graphical icons (e.g. canvas '×', '+', menu, arrow) via OpenCV contours."""
+    if not png_bytes or len(physical_size) != 2 or not all(physical_size):
+        return []
+    pw, ph = int(physical_size[0]), int(physical_size[1])
+    if pw < 120 or ph < 160:
+        return []
+    try:
+        import cv2
+        rgb = np.asarray(Image.open(io.BytesIO(png_bytes)).convert("RGB"), dtype=np.uint8)
+    except Exception:
+        return []
+    if rgb.shape[0] != ph or rgb.shape[1] != pw:
+        return []
+    gray = cv2.cvtColor(rgb, cv2.COLOR_RGB2GRAY)
+    edges = cv2.Canny(gray, 50, 150)
+    ksize = max(3, min(15, round(pw * 0.012)))
+    closed = cv2.morphologyEx(edges, cv2.MORPH_CLOSE, np.ones((ksize, ksize), dtype=np.uint8))
+    num, _, stats, _ = cv2.connectedComponentsWithStats(closed, connectivity=8)
+
+    min_side = max(10, round(pw * 0.020))
+    max_side = max(26, round(pw * 0.135))
+    raw_boxes: list[tuple[int, int, int, int]] = []
+    for idx in range(1, num):
+        x, y, w, h, area = (int(stats[idx, j]) for j in range(5))
+        if not (min_side <= w <= max_side and min_side <= h <= max_side):
+            continue
+        if area < max(16, round(w * h * 0.06)):
+            continue
+        ratio = w / max(h, 1)
+        if not (0.50 <= ratio <= 1.95):
+            continue
+        if y < ph * 0.042 or (y + h) > ph * 0.965:
+            continue
+        raw_boxes.append((x, y, x + w, y + h))
+
+    # Merge nearby multi-stroke fragments of the same icon.
+    pad = max(4, round(pw * 0.008))
+    merged: list[tuple[int, int, int, int]] = []
+    for box in sorted(raw_boxes, key=lambda b: (b[1], b[0])):
+        placed = False
+        for i, cur in enumerate(merged):
+            if (box[0] <= cur[2] + pad and box[2] >= cur[0] - pad
+                    and box[1] <= cur[3] + pad and box[3] >= cur[1] - pad):
+                cand = (min(cur[0], box[0]), min(cur[1], box[1]), max(cur[2], box[2]), max(cur[3], box[3]))
+                cw, ch = cand[2] - cand[0], cand[3] - cand[1]
+                if cw <= max_side and ch <= max_side and 0.45 <= cw / max(ch, 1) <= 2.1:
+                    merged[i] = cand
+                    placed = True
+                    break
+        if not placed:
+            merged.append(box)
+
+    half_w, half_h = pw * 0.04, ph * 0.022
+    icons: list[tuple[tuple[int, float], dict]] = []
+    for x1, y1, x2, y2 in merged:
+        box_area = max(1.0, float((x2 - x1) * (y2 - y1)))
+        skip = False
+        for cx1, cy1, cx2, cy2, thresh in covered_boxes:
+            inter_w = max(0.0, min(float(x2), cx2) - max(float(x1), cx1))
+            inter_h = max(0.0, min(float(y2), cy2) - max(float(y1), cy1))
+            if (inter_w * inter_h) / box_area >= thresh:
+                skip = True
+                break
+        if skip:
+            continue
+        cx, cy = (x1 + x2) / 2.0, (y1 + y2) / 2.0
+        px1, py1 = max(0, int(cx - half_w)), max(0, int(cy - half_h))
+        px2, py2 = min(pw, int(cx + half_w)), min(ph, int(cy + half_h))
+        patch = rgb[py1:py2, px1:px2]
+        if patch.size == 0 or float(patch.std()) < 12.5:
+            continue
+        in_chrome = (y2 <= ph * 0.18) or (y1 >= ph * 0.78) or (cx >= pw * 0.78)
+        zone_rank = 0 if in_chrome else 1
+        icons.append(((zone_rank, y1 / max(ph, 1)), {
+            "bounds": [int(x1), int(y1), int(x2), int(y2)],
+            "point": [round(cx, 1), round(cy, 1)],
+            "at": [round(cx / pw * 50), round(cy / ph * 50)],
+        }))
+    icons.sort(key=lambda item: item[0])
+    return [item[1] for item in icons[:max_icons]]
+
+
+def scene_candidates(request, observation, limit=24, *, png_bytes: bytes | None = None):
     """Stable IDs within one saved scene, shared by the host CLI and observer."""
     from .goals import BEFORE_SEND, CAPTURE_OBJECTIVES, SESSION_HINTS, SESSION_STEP
     from .rules import generalize_region
@@ -182,6 +269,10 @@ def scene_candidates(request, observation, limit=24):
     # Never truncate a raw hierarchy before this pass.
     nodes = _rank_nodes(nodes, size, request)
     targets, candidates = {}, []
+    physical = observation.get("physical_size", [0, 0])
+    covered_physical: list[tuple[float, float, float, float, float]] = []
+    sx = (physical[0] / size[0]) if (len(size) == 2 and all(size) and len(physical) == 2 and all(physical)) else 1.0
+    sy = (physical[1] / size[1]) if (len(size) == 2 and all(size) and len(physical) == 2 and all(physical)) else 1.0
     for index, node in enumerate(nodes[:limit]):
         key = f"n{index + 1}"
         targets[key] = _target(node, size, observation)
@@ -198,8 +289,17 @@ def scene_candidates(request, observation, limit=24):
         if node.get("class_name", "").endswith("EditText"):
             candidate["input"] = True
         candidates.append(candidate)
-    ocr = [line for line in observation.get("texts", []) if line.get("confidence", 0) >= .78]
-    physical = observation.get("physical_size", [0, 0])
+        nb = node["bounds"]
+        if len(nb) == 4 and len(physical) == 2 and all(physical):
+            pb = (nb[0] * sx, nb[1] * sy, nb[2] * sx, nb[3] * sy)
+            if (pb[2] - pb[0]) <= physical[0] * 0.22 and (pb[3] - pb[1]) <= physical[1] * 0.12:
+                covered_physical.append((*pb, 0.45))
+    all_texts = observation.get("texts", [])
+    for line in all_texts:
+        tb = line.get("bounds", [])
+        if line.get("confidence", 0) >= 0.45 and len(tb) == 4:
+            covered_physical.append((float(tb[0]), float(tb[1]), float(tb[2]), float(tb[3]), 0.18))
+    ocr = [line for line in all_texts if line.get("confidence", 0) >= .78]
     ocr.sort(key=lambda line: -_relevance(line.get("text", ""), request))
     for index, line in enumerate(ocr[:12]):
         key = f"o{index + 1}"
@@ -213,6 +313,12 @@ def scene_candidates(request, observation, limit=24):
         candidates.append({"id": key, "label": _text(line["text"], 100),
                            "at": [round((bounds[0] + bounds[2]) / physical[0] * 50),
                                   round((bounds[1] + bounds[3]) / physical[1] * 50)], "ocr": True})
+    raw_png = png_bytes if png_bytes is not None else (observation.get("png") if isinstance(observation.get("png"), (bytes, bytearray)) else None)
+    icons = detect_pure_icons(raw_png, size, physical, covered_physical, max_icons=6)
+    for index, icon in enumerate(icons, 1):
+        key = f"ic{index}"
+        targets[key] = {"kind": "icon_point", "point": icon["point"], "bounds": icon["bounds"]}
+        candidates.append({"id": key, "icon": True, "at": icon["at"], "bounds": icon["bounds"]})
     return targets, candidates, len(nodes) > limit or len(ocr) > 12
 
 
@@ -246,10 +352,11 @@ def build_handoff(run_directory, status=None, *, limit=24):
         observation_file = _inside(scene if scene.name == "observation.json" else scene / "observation.json", root)
         observation = read_json(observation_file)
         screenshot = _inside(observation_file.parent / "screen.png", root)
-        digest = hashlib.sha256(screenshot.read_bytes()).hexdigest()
+        png_bytes = screenshot.read_bytes()
+        digest = hashlib.sha256(png_bytes).hexdigest()
     else:
-        observation, screenshot, digest = {}, None, None
-    targets, candidates, truncated = scene_candidates(request, observation, limit)
+        observation, screenshot, png_bytes, digest = {}, None, None, None
+    targets, candidates, truncated = scene_candidates(request, observation, limit, png_bytes=png_bytes)
     objective = request.get("objective") or {}
     step = request.get("step") or state.get("exploration", {}).get("step")
     uncertain = bool(state.get("inflight") or state.get("exploration", {}).get("dispatched")
@@ -276,6 +383,7 @@ def build_handoff(run_directory, status=None, *, limit=24):
                 limit=3,
             )
     prompt = {"task": {**{key: task.get(key) for key in ("entry", "index", "phase")},
+                       "repair_attempts": int(task.get("repair_requests", 0)),
                        "text": _text(task.get("text"), 500), "text_truncated": len(task.get("text", "")) > 500},
               "step": step,
               "objective": {"description": _text(objective.get("description") or request.get("goal")),
@@ -367,6 +475,12 @@ def handoff_summary(run_directory, *, limit=24, query=None):
         result["warning"] = (
             f"同一未变化现场已连续暂停 {repeat_count} 次，严禁继续盲目空转 resume；"
             "请查看 screenshot 并按 allowed_resolutions 执行修复、恢复或询问用户"
+        )
+    task_repairs = int((context["prompt"].get("task") or {}).get("repair_attempts", 0))
+    if task_repairs >= 3 and "recover.skip-current" in (context["prompt"].get("allowed_resolutions") or []):
+        result["circuit_breaker_hint"] = (
+            f"本题已累计暂停 {task_repairs} 次；若非人工登录/风控阻塞且单轮无法闭环，请执行 "
+            f"`geo-collect recover {root} --action skip-current --reason '<原因>'` 隔离跳过本题继续跑批，切勿死磕单题"
         )
     if query:
         scene_path = _inside(context["scene"], root) if context.get("scene") else None

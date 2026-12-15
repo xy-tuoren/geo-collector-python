@@ -138,6 +138,14 @@ def _is_review_layout(request, plan) -> bool:
     )
 
 
+def _is_profile_plan(request, plan) -> bool:
+    return (
+        isinstance(plan, dict)
+        and set(plan) == {"profile"}
+        and request.get("step") in {"capture.review", "capture.generation", "capture.question_top", "citation.expand", "page.perception"}
+    )
+
+
 def validate_repair_plan(request, observation, plan, *, skip_locate=False):
     validate_recipe(plan)
     if "interrupt" in plan:
@@ -145,23 +153,32 @@ def validate_repair_plan(request, observation, plan, *, skip_locate=False):
     if request.get("package") and observation.package != request["package"]:
         raise ValueError("原始现场前台应用与请求不匹配")
     review_layout = _is_review_layout(request, plan)
-    if request.get("readonly") and ((not ("perception" in plan or review_layout)) or request.get("step", "").endswith(".results_ready")):
-        raise ValueError("完整性复查仅接受页面角色或排除条带布局；等待后resume或使用请求列出的recover命令，不能直接移动已采集位置")
+    profile_plan = _is_profile_plan(request, plan)
+    if "profile" in plan and not profile_plan:
+        raise ValueError("profile 平台画像修复仅支持 capture.review / generation / question_top / citation.expand")
+    if request.get("readonly") and ((not ("perception" in plan or review_layout or profile_plan)) or request.get("step", "").endswith(".results_ready")):
+        raise ValueError("完整性复查仅接受页面角色、排除条带布局或平台画像覆盖；等待后resume或使用请求列出的recover命令，不能直接移动已采集位置")
     if "route" in plan:
         raise ValueError("完整路径只能由实际逐步探索生成，不能直接提交未执行的路线")
     if "perception" in plan:
         if request.get("uncertain_send"):
             raise ValueError("操作结果不确定，必须先只读确认")
         bind_roles(plan, observation, require=True)
-    elif request.get("step") == "page.perception":
+    elif request.get("step") == "page.perception" and not profile_plan:
         raise ValueError("页面识别请求需要perception角色方案")
+    if profile_plan:
+        if request.get("uncertain_send"):
+            raise ValueError("操作结果不确定，必须先只读确认")
+        prof_entry = plan["profile"].get("entry")
+        if prof_entry and request.get("entry") and prof_entry != request["entry"]:
+            raise ValueError("profile.entry 与当前请求入口不一致")
     if review_layout:
         if request.get("uncertain_send") or request.get("uncertain_action"):
             raise ValueError("操作结果不确定，必须先只读确认")
         apply_layout(plan, observation)
     elif ("layout" in plan) != request.get("step", "").startswith("layout."):
         raise ValueError("布局方案只能用于布局请求，操作请求必须使用动作方案")
-    if request.get("uncertain_send") or (request.get("uncertain_action") and "perception" not in plan):
+    if request.get("uncertain_send") or (request.get("uncertain_action") and not ("perception" in plan or profile_plan)):
         raise ValueError("操作结果不确定，不能用修复动作重放；先只读检查当前状态")
     if (plan.get("explore") or plan.get("transient")) and (request.get("step", "").endswith(".send") or request.get("readonly")):
         raise ValueError("发送和只读完整性检查不允许探索动作")
@@ -181,16 +198,26 @@ def submit_repair(request_file, *, point=None, plan=None, sha256=None, candidate
         raise ValueError("--role 需要 --candidate")
     if sum(x is not None for x in (point, plan, candidate)) > 1:
         raise ValueError("point 和 plan 只能提供一个，或使用 candidate")
+    point_override = None
     if candidate is not None:
         try:
-            plan = candidate_plan(request, observation, candidate, role)
+            plan = candidate_plan(request, observation, candidate, role, save_assets=not preview)
+            if (preview and isinstance(plan, dict) and "actions" in plan
+                    and plan["actions"][0].get("target", {}).get("kind") == "template"):
+                from .handoff import scene_candidates
+                inv = {k: getattr(observation, k) for k in ("package", "logical_size", "physical_size", "nodes", "texts")}
+                tmap, _, _ = scene_candidates(request, inv, limit=48, png_bytes=observation.png)
+                raw = tmap.get(candidate) or {}
+                if raw.get("kind") == "icon_point":
+                    px, py = raw["point"]
+                    point_override = (px * observation.logical_size[0] / observation.physical_size[0],
+                                      py * observation.logical_size[1] / observation.physical_size[1])
         except ValueError as error:
             if not preview:
                 raise
             result = preview_plan(request, observation)
             return {**result, "scene_check": "rejected", "missing_evidence": [str(error)],
                     "next": "resume" if result["allowed_resolutions"] == ["resume"] else "revise_or_inspect"}
-    point_override = None
     if point is not None:
         try:
             target = infer_target(observation, point, Path(request["rule_assets"]), request.get("hints", ()), save_assets=not preview)
@@ -232,6 +259,7 @@ class StepEngine:
         self.teach = set(teach)
         self.layout_used = set()
         self.perception_used = set()
+        self.profile_used = set()
         self.saved_rules_used = {}
         self.log_file = self.run_dir / "调试产物" / "events.jsonl"
 
@@ -285,7 +313,9 @@ class StepEngine:
                 return self._accept_perception(recipe, current, file)
             if _is_review_layout(request, recipe):
                 return self._accept_exclude_band(recipe, current, file)
-            raise ValueError("采集复查只能重新识别页面角色或提交 exclude_band 排除条带，不能替代完整性验收")
+            if _is_profile_plan(request, recipe):
+                return self._accept_profile(recipe, current, file)
+            raise ValueError("采集复查只能重新识别页面角色、提交 exclude_band 排除条带或 profile 平台画像，不能替代完整性验收")
         self.resolve_capture_request("capture.review")
         return observation
 
@@ -302,6 +332,25 @@ class StepEngine:
         self.layout_used.add(step_key)
         self._close_request(file, "candidate")
         self.log("layout_exclude_band_learned", step=step_key, edge=edge, margin_fraction=recipe["layout"]["margin_fraction"])
+        return self.decorate(observation)
+
+    def _accept_profile(self, recipe, observation, file):
+        from .profiles import validate_profile
+        try:
+            entry = recipe["profile"].get("entry") or self.state.get("entry")
+            cleaned = validate_profile({**recipe["profile"], **({"entry": entry} if entry else {})})
+        except ValueError as error:
+            self._reject_binding(file, observation, error)
+        step_key = f"profile.{entry}" if entry else "profile.default"
+        self.state.setdefault("profile_candidates", {})[step_key] = {
+            "recipe": {"profile": cleaned},
+            "context": self._context(observation),
+            "request": str(file),
+            "used": True,
+        }
+        self.profile_used.add(step_key)
+        self._close_request(file, "candidate")
+        self.log("platform_profile_learned", step=step_key, keys=sorted(set(cleaned) - {"entry"}), reusable=False)
         return self.decorate(observation)
 
     def decorate(self, observation):
@@ -355,6 +404,30 @@ class StepEngine:
                     break
                 except (ValueError, RuntimeError):
                     continue
+        from .profiles import attach_profile, merge_profiles, profile_needs_ocr
+        entry_id = self.state.get("entry")
+        prof_steps = ["profile.default", *([f"profile.{entry_id}"] if entry_id else [])]
+        merged_prof = {}
+        for pkey in prof_steps:
+            pending_prof = self.state.get("profile_candidates", {}).get(pkey)
+            saved_profs = self.store.candidates(observation.package, pkey, observation)
+            for item in ([pending_prof] if pending_prof and pending_prof["context"] == self._context(observation) else []) + saved_profs:
+                prof_dict = item.get("recipe", {}).get("profile")
+                if isinstance(prof_dict, dict):
+                    merged_prof = merge_profiles(merged_prof, prof_dict)
+                    if item is pending_prof:
+                        self.profile_used.add(pkey)
+                        item["used"] = True
+                    elif item.get("revision") is not None:
+                        self.saved_rules_used[(observation.package, pkey, item["revision"])] = observation
+                    break
+        if merged_prof:
+            if profile_needs_ocr(merged_prof) and not observation.texts and callable(getattr(self.device, "recognize", None)):
+                try:
+                    self.device.recognize(observation)
+                except Exception:
+                    pass
+            observation = attach_profile(observation, merged_prof)
         return observation
 
     def _reject_binding(self, file, observation, error):
@@ -516,8 +589,17 @@ class StepEngine:
                 self.log("layout_rule_promoted", step=step, capture_complete=True)
             value.update(status="verified" if used else "unused", finished_at=time.time())
             write_json(Path(item["request"]), value)
+        for step, item in self.state.pop("profile_candidates", {}).items():
+            context = SimpleNamespace(**item["context"])
+            value = read_json(Path(item["request"]))
+            used = item.get("used") or step in self.profile_used
+            if used:
+                self.store.promote(context.package, step, item["recipe"], context, "agent")
+                self.log("profile_rule_promoted", step=step, capture_complete=True)
+            value.update(status="verified" if used else "unused", finished_at=time.time())
+            write_json(Path(item["request"]), value)
         for (pkg, step, rev), obs in list(self.saved_rules_used.items()):
-            if step.startswith("layout."):
+            if step.startswith(("layout.", "profile.")):
                 self.store.record_success(pkg, step, rev, obs)
                 self.saved_rules_used.pop((pkg, step, rev), None)
         self.save()
@@ -572,6 +654,10 @@ class StepEngine:
             self.state.update(status="needs_repair", pending_request=str(request_file),
                               last_pause={"key": pause_key, "repeats": repeats})
             self.state["agent_requests"] = self.state.get("agent_requests", 0) + 1
+            for item in self.state.get("tasks", []):
+                if (item.get("entry"), item.get("index")) == (self.state.get("entry"), self.state.get("index")):
+                    item["repair_requests"] = int(item.get("repair_requests", 0)) + 1
+                    break
             self.save()
             self.log("repair_requested", request=str(request_file), step=step, reason=str(reason), repeat_count=repeats + 1)
         if hand_back:
@@ -592,9 +678,9 @@ class StepEngine:
         recipe = validate_recipe(response["recipe"])
         if uncertain_send or request.get("uncertain_send"):
             raise NeedsRepair(request_file)
-        if (uncertain_action or request.get("uncertain_action")) and "perception" not in recipe:
+        if (uncertain_action or request.get("uncertain_action")) and not ("perception" in recipe or _is_profile_plan(request, recipe)):
             raise NeedsRepair(request_file)
-        if request.get("readonly") and (not ("perception" in recipe or _is_review_layout(request, recipe)) or request.get("step", "").endswith(".results_ready")):
+        if request.get("readonly") and (not ("perception" in recipe or _is_review_layout(request, recipe) or _is_profile_plan(request, recipe)) or request.get("step", "").endswith(".results_ready")):
             raise ValueError("只读完整性复查不能执行动作")
         original = load_observation(request_file.parent)
         if hashlib.sha256(original.png).hexdigest() != request["sha256"]:
@@ -860,6 +946,33 @@ class StepEngine:
                     self.state.pop("exploration", None)
                     self.save()
 
+    def _supersede_prior_step_request(self, current_step: str) -> None:
+        old = self.state.get("pending_request")
+        if not old:
+            return
+        req_path = Path(old)
+        if not req_path.is_file():
+            return
+        prev = read_json(req_path)
+        if prev.get("status") != "pending":
+            return
+        if (prev.get("entry"), prev.get("question_index")) != (self.state.get("entry"), self.state.get("index")):
+            return
+        prev_step = str(prev.get("step") or "")
+        if not prev_step or prev_step == current_step:
+            return
+        inflight = self.state.get("inflight")
+        inflight_send = isinstance(inflight, dict) and inflight.get("risk") == "send"
+        if prev.get("uncertain_send") or prev.get("uncertain_action") or prev_step.endswith(".send") or inflight_send:
+            return
+        prev.update(status="superseded_by_progress", finished_at=time.time())
+        write_json(req_path, prev)
+        self.state.pop("pending_request", None)
+        if isinstance(inflight, dict) and inflight.get("step") == prev_step and inflight.get("risk") != "send":
+            self._clear_inflight()
+        self.save()
+        self.log("stale_step_request_superseded", previous_step=prev_step, current_step=current_step)
+
     def perform(self, step, goal, package, postcondition, *, defaults=(), hints=(), force=False, risk="tap", before_action=None, extend_if=None):
         original_check = postcondition
         def postcondition(current):
@@ -867,6 +980,7 @@ class StepEngine:
                 return original_check(current)
             except (ValueError, LocateError):
                 return False
+        self._supersede_prior_step_request(step)
         observation = self.observe()
         if observation.package != package:
             raise RuntimeError(f"步骤 {step} 要求前台 {package}，实际 {observation.package}")
@@ -950,6 +1064,9 @@ class StepEngine:
                 auto_attempts += 1
             if "perception" in recipe:
                 self._accept_perception(recipe, observation, request_file)
+                return self.perform(step, goal, package, postcondition, defaults=defaults, hints=hints, force=force, risk=risk, before_action=before_action, extend_if=extend_if)
+            if "profile" in recipe:
+                self._accept_profile(recipe, observation, request_file)
                 return self.perform(step, goal, package, postcondition, defaults=defaults, hints=hints, force=force, risk=risk, before_action=before_action, extend_if=extend_if)
             if recipe.get("explore") or recipe.get("transient") or (self.state.get("exploration") and "actions" in recipe):
                 if risk == "send":

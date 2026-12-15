@@ -461,3 +461,52 @@ def test_health_dynamic_timer_regions_allows_ticking_promo_badge_and_rejects_ove
     # Oversized dynamic mask must be rejected.
     with pytest.raises(CaptureError):
         match_overlap(b1.getvalue(), b2.getvalue(), dynamic_regions=[(0, 200, 400, 400)])
+
+
+def test_health_dec15_personal_center_and_two_row_composer(tmp_path):
+    # 1) Redesigned '我的健康中心' bottom entry bar at y ~ 82%
+    tab_obs = _obs(
+        [
+            _node("android.widget.TextView", text="我的健康中心", bounds=(395, 118, 685, 175)),
+            _node("android.widget.TextView", text="问文心健康管家", bounds=(64, 1368, 392, 1425)),
+            _node("android.widget.TextView", text="有什么健康问题尽管问我", bounds=(135, 1945, 760, 2005), clickable=True),
+            _node("android.widget.TextView", text="问管家", bounds=(862, 1938, 1020, 2012), clickable=True),
+        ],
+        activity="com.baidu.searchbox.MainActivity",
+    )
+    assert baidu_health.health_tab_ready(tab_obs) is True
+    open_recipes = baidu_health._open_health_chat_defaults(tab_obs)
+    pt_open = locate(open_recipes[0]["actions"][0]["target"], tab_obs, tmp_path)
+    assert 130 <= pt_open[0] <= 1025 and 1935 <= pt_open[1] <= 2015
+
+    # 2) Redesigned 2-row composer ('可以问我任何问题' + '未选择就诊人' + imWelcomeModule_*)
+    two_row_idle = _obs([
+        _node("android.webkit.WebView", text="文心健康管家", bounds=(0, 0, 1080, 2355)),
+        _node("android.widget.TextView", text="文心健康管家", bounds=(125, 117, 389, 175)),
+        _node("android.widget.ImageView", desc="close", bounds=(986, 119, 1039, 172), clickable=True),
+        _node("android.view.View", rid="imWelcomeModule_213269290989", bounds=(30, 244, 1080, 715)),
+        _node("android.widget.EditText", text="可以问我任何问题", bounds=(51, 2046, 977, 2102), clickable=True),
+        _node("android.widget.TextView", text="未选择就诊人", bounds=(151, 2150, 349, 2193)),
+        _node("android.widget.ImageView", bounds=(842, 2136, 914, 2208), clickable=True),
+        _node("android.widget.ImageView", bounds=(940, 2127, 1030, 2217), clickable=True),
+    ])
+    assert baidu_health.is_placeholder_text("可以问我任何问题") is True
+    assert baidu_health.clean_session(two_row_idle) is True
+    assert baidu_health.loading_visible(two_row_idle) is False
+
+    # Active streaming replaces voice+camera below EditText with 1 single stop icon
+    two_row_streaming = _obs([
+        n for n in two_row_idle.nodes if tuple(n["bounds"]) != (842, 2136, 914, 2208)
+    ])
+    assert baidu_health.loading_visible(two_row_streaming) is True
+
+    # Draft typed with circular send icon (no text '发送' pill) resolves via send_defaults fallback
+    two_row_draft = _obs([
+        _node("android.webkit.WebView", text="文心健康管家", bounds=(0, 0, 1080, 2355)),
+        _node("android.widget.TextView", text="文心健康管家", bounds=(125, 117, 389, 175)),
+        _node("android.widget.EditText", text="拉肚子喝水有用吗？", bounds=(51, 1186, 977, 1242), clickable=True, focused=True),
+        _node("android.widget.ImageView", bounds=(940, 1267, 1030, 1357), clickable=True),
+    ])
+    send_recipes = baidu_health.send_defaults()(two_row_draft)
+    pt_send = locate(send_recipes[-1]["actions"][0]["target"], two_row_draft, tmp_path)
+    assert 940 <= pt_send[0] <= 1030 and 1267 <= pt_send[1] <= 1357

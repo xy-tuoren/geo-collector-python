@@ -6,16 +6,16 @@ import re
 
 from .goals import BEFORE_SEND, ROLES, SESSION_STEP, bind_roles, role_matches, validate_perception
 from .handoff import scene_candidates
-from .rules import apply_layout, locate, validate_recipe
+from .rules import LocateError, apply_layout, infer_target, locate, validate_recipe
 
 
 class OfflineRejection(ValueError):
     """Candidate failed on recorded evidence before any dispatch or checkpoint write."""
 
 
-def candidate_plan(request, observation, candidate, role):
+def candidate_plan(request, observation, candidate, role, *, save_assets=False):
     inventory = {key: getattr(observation, key) for key in ('package', 'logical_size', 'physical_size', 'nodes', 'texts')}
-    targets, candidates, _ = scene_candidates(request, inventory, limit=48)
+    targets, candidates, _ = scene_candidates(request, inventory, limit=48, png_bytes=getattr(observation, 'png', None))
     allowed = set(request.get('allowed_resolutions') or [])
     if request.get('uncertain_send') or (request.get('uncertain_action') and not role):
         raise ValueError('未确认动作只允许只读恢复')
@@ -27,6 +27,8 @@ def candidate_plan(request, observation, candidate, role):
         if role not in ROLES:
             raise ValueError('页面角色不受支持')
         target = targets[candidate]
+        if target.get('kind') == 'icon_point':
+            raise ValueError('纯画布无节点图标仅支持点击探索（去掉 --role），页面角色需绑定节点或文字候选')
         if role == 'session_welcome':
             if request.get('step') not in {SESSION_STEP, BEFORE_SEND}:
                 raise ValueError('欢迎卡角色只用于直接提问的新会话核验')
@@ -52,7 +54,21 @@ def candidate_plan(request, observation, candidate, role):
         row = next((item for item in candidates if item['id'] == candidate), {})
         if row.get('input'):
             raise ValueError('接管不能聚焦输入框或自行发送')
-        plan = {'actions': [{'type': 'tap', 'target': targets[candidate]}], 'explore': True}
+        raw_target = targets[candidate]
+        if raw_target.get('kind') == 'icon_point':
+            try:
+                resolved = infer_target(
+                    observation,
+                    raw_target['point'],
+                    Path(request['rule_assets']) if request.get('rule_assets') else None,
+                    request.get('hints', ()),
+                    save_assets=save_assets,
+                )
+            except LocateError as error:
+                raise ValueError(f'纯图标视觉模板定位失败：{error}') from error
+            plan = {'actions': [{'type': 'tap', 'target': resolved}], 'explore': True}
+        else:
+            plan = {'actions': [{'type': 'tap', 'target': raw_target}], 'explore': True}
     validate_recipe(plan)
     return plan
 
@@ -126,6 +142,11 @@ def preview_plan(request, observation, plan=None, *, point_override=None):
             validate_repair_plan(request, observation, plan, skip_locate=point_override is not None)
             if 'perception' in plan:
                 scene = bind_roles(plan, observation, require=True)
+            elif 'profile' in plan:
+                from .profiles import attach_profile, get_profile, merge_profiles, validate_profile
+                cleaned_prof = validate_profile(plan['profile'])
+                scene = attach_profile(observation, merge_profiles(get_profile(observation), cleaned_prof))
+                result['profile'] = cleaned_prof
             elif 'layout' in plan:
                 role_name = plan['layout']['role']
                 if role_name == 'exclude_band' and request['step'] == 'capture.review':

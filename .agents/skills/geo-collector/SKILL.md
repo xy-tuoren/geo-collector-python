@@ -20,9 +20,9 @@ description: 安装、升级并使用 geo-collect CLI 从安卓手机采集小�
    # 千问切换模式（默认 fast=快速；用户要求思考研究/千问Go! 时加 --qianwen-mode）：
    geo-collect run --entry qianwen --qianwen-mode deep --questions-file captures/questions.txt
 
-   # 大批量（如 >50 题或通宵跑批）推荐加 --continue-on-error 防单题偶发异常卡死整批，跑完后用 retry-failed 补跑失败题；
+   # 大批量（如 >50 题或通宵跑批）推荐加 --continue-on-error --max-repairs-per-task 3 防单题偶发异常或顽固改版卡死整批，跑完后用 retry-failed 补跑失败题；
    # 多台空闲手机并行平铺直接用 --all-devices（N 台手机 ≈ N 倍提速）：
-   geo-collect run --all-devices --continue-on-error \
+   geo-collect run --all-devices --continue-on-error --max-repairs-per-task 3 \
      --entry xiaohe doubao qianwen --questions-file captures/questions.txt
    ```
    - **严禁在日常或新设备首次采集时加 `--learn`**：八个入口均内置自动规则，普通 `run` 即可全自动跑通；`--learn` 会强制跳过内置规则故意触发退出码 `20`，仅在用户明确要求强制示教时使用。
@@ -38,11 +38,14 @@ description: 安装、升级并使用 geo-collect CLI 从安卓手机采集小�
 - **被动等待 + 400B 轻量同步**：启动后台 `run/resume` 后利用进程退出回调或 3～5 分钟超时通知（如 `NotificationTimeoutSeconds`）等待，不要高频轮询。需要汇报进度时仅离线执行 **`geo-collect status <批次或fleet目录>`**（内置版本号、单题中位耗时 `median_task_seconds` 与剩余预估 `eta_minutes`）。
 - 已有回答采集用 `--capture-current-answer`（须明确 1 个入口和准确 1 题）。暂停后始终 `resume <原批次目录>`，绝不新开批次绕过发送断点；带 `--continue-on-error` 跑完后若有失败题，用 `geo-collect retry-failed <批次或fleet目录>` 补跑（均默认不弹投屏窗口，仅当用户明确要看画面时再加 `--screen`）。
 
-## 退出码 20 极速接管（目标 1～2 轮闭环）
+## 退出码 20 极速接管与短上下文隔离（目标 1～2 轮闭环）
 
 仅当 `run/resume` 返回退出码 `20` 时介入：
-1. **直接复用内联 `handoff` 且严禁盲目空转 `resume`**：`run/resume` 退出 `20` 的 stdout JSON **已直接内联完整精简 `handoff`**（含 `step`、`triage`、`prior_lessons`、`candidates`、`screenshot`、`sha256`、`repeat_count`、`stop_blind_resume`、`allowed_resolutions`），**禁止再无参数重复跑一遍 `geo-collect handoff`**！一旦 `stop_blind_resume: true`（`repeat_count >= 2`），**严禁再次无修改空跑 `resume`**，必须先读图分析并按 `allowed_resolutions` 修复/恢复或询问用户。仅当 `candidates_truncated: true` 且候选不含目标控件时，才用 `geo-collect handoff <批次> --query <关键词>` 微查询。
-2. **同一轮并行读图与速查卡**：在同一轮内并行读取 `screenshot` 原图与 [references/repair.md](references/repair.md)（同会话读过一次后无需重读），随后按 `repair.md` 的 **单回合 `&&` 链式模板** 一步完成「预演 + 提交 + `resume`」。日常零异常跑批无需读取 `repair.md`。
+1. **直接复用内联 `handoff` 且严禁盲目空转 `resume`**：`run/resume` 退出 `20` 的 stdout JSON **已直接内联完整精简 `handoff`**（含 `step`、`triage`、`prior_lessons`、`candidates`〔含 `nX` 节点、`oX` 文字、`icX` 无文字纯图标〕、`screenshot`、`sha256`、`repeat_count`、`stop_blind_resume`、`circuit_breaker_hint`、`allowed_resolutions`），**禁止再无参数重复跑一遍 `geo-collect handoff`**！一旦 `stop_blind_resume: true`（`repeat_count >= 2`），**严禁再次无修改空跑 `resume`**，必须先读图分析并按 `allowed_resolutions` 修复/恢复或询问用户。仅当 `candidates_truncated: true` 且候选不含目标控件时，才用 `geo-collect handoff <批次> --query <关键词>` 微查询。
+2. **大批量跑批采用「短上下文子 Agent 隔离 + 单题 2 轮熔断」**：
+   - 若宿主环境支持 subagent（如 Claude Code / Codex / Antigravity），大批量（>10 题）遇到非人工登录类 `exit 20` 时，**优先拉起一个全新的短上下文子 Agent**，只把当前这一条内联 `handoff` JSON 与 [references/repair.md](references/repair.md) 路径交给它执行单次闭环修复（不带主会话历史，修完即销毁子上下文）；
+   - **严禁在单道题上死磕超过 2～3 轮**：若同一题修复 2 轮仍未通过（或出现 `circuit_breaker_hint`）且不属于发送不确定/人工登录阻塞，立即执行 `geo-collect recover <批次目录> --action skip-current --reason '<原因>'` 隔离跳过该题继续跑整批，最后统一用 `retry-failed` 复盘。
+3. **同一轮并行读图与速查卡**：在同一轮内并行读取 `screenshot` 原图与 [references/repair.md](references/repair.md)（同会话读过一次后无需重读），随后按 `repair.md` 的 **单回合 `&&` 链式模板** 一步完成「预演 + 提交 + `resume`」。日常零异常跑批无需读取 `repair.md`。
 
 ## 结束、日志查询与报告
 

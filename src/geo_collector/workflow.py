@@ -26,6 +26,7 @@ _TASK_EPHEMERAL_KEYS = (
     "exploration",
     "flow_candidates",
     "layout_candidates",
+    "profile_candidates",
     "entry_scan_resume",
     "last_pause",
     "conservative_scroll",
@@ -229,13 +230,58 @@ def _save_failure(engine, task, directory, error):
 
 def recover_current(device, store, run_dir, state, action, reason):
     """Recorded recovery of the existing question; never reset to an input phase."""
-    task = next((item for item in state["tasks"] if item.get("status") != "complete"), None)
+    task = next((item for item in state["tasks"] if item.get("status") != "complete" and not item.get("skipped")), None)
+    if action not in {"retry-current", "reenter-answer", "restart-app", "recapture-body", "skip-current"}:
+        raise ValueError("未知恢复动作")
+    if action == "skip-current":
+        if not reason.strip() or task is None:
+            raise ValueError("跳过当前题需要原因和未完成题目")
+        if state.get("mode") == "current":
+            raise ValueError("单题当前回答模式不支持 skip-current")
+        if state.get("serial") and state.get("serial") != device.serial:
+            raise ValueError("恢复设备与批次不一致")
+        inflight = state.get("inflight")
+        if task.get("phase") == "submitting" or (isinstance(inflight, dict) and inflight.get("risk") == "send"):
+            raise ValueError("发送结果不确定时不能跳过当前题，必须先只读 resume 确认发送状态")
+        pending = state.get("pending_request")
+        if pending and Path(pending).is_file():
+            req = read_json(Path(pending))
+            if req.get("uncertain_send"):
+                raise ValueError("发送结果不确定时不能跳过当前题，必须先只读 resume 确认发送状态")
+            req.update(status="skipped_by_recovery", finished_at=time.time())
+            write_json(Path(pending), req)
+        engine = StepEngine(device, store, run_dir, state)
+        if state.get("body_resume"):
+            prior = state.pop("body_resume")
+            if isinstance(prior, dict) and prior.get("attempt") and Path(prior["attempt"]).is_dir():
+                write_json(Path(prior["attempt"]) / "superseded-checkpoint.json", prior)
+        debug = Path(run_dir).resolve() / "调试产物" / task["entry"] / f"{task['index']:03d}"
+        debug.mkdir(parents=True, exist_ok=True)
+        failure_file = debug / "failure.json"
+        write_json(failure_file, {
+            "status": "failed",
+            "skipped": True,
+            "entry": task["entry"],
+            "index": task["index"],
+            "question": task["text"],
+            "phase": task.get("phase"),
+            "error": f"已隔离跳过：{reason}",
+            "type": "SkippedByRecovery",
+        })
+        _clear_task_state(state)
+        record = {"action": action, "reason": reason, "entry": task["entry"], "index": task["index"], "at": time.time(), "status": "dispatched"}
+        state.setdefault("recovery_actions", []).append(record)
+        task.update(status="failed", skipped=True, failure=str(failure_file), error=f"已隔离跳过：{reason}")
+        next_idx = next((i for i, item in enumerate(state["tasks"]) if item.get("status") != "complete" and not item.get("skipped")), len(state["tasks"]))
+        state["cursor"] = next_idx
+        state["status"] = "running" if next_idx < len(state["tasks"]) else "incomplete"
+        engine.log("task_skipped_isolated", reason=reason, next_cursor=next_idx)
+        engine.save()
+        return
     if not reason.strip() or task is None or task.get("phase") not in {"submitted", "capture"}:
         raise ValueError("恢复需要原因和已确认发送的未完成题目；发送不确定时只允许 resume 只读确认")
     if state.get("serial") != device.serial:
         raise ValueError("恢复设备与批次不一致")
-    if action not in {"retry-current", "reenter-answer", "restart-app", "recapture-body"}:
-        raise ValueError("未知恢复动作")
     if state.get("products_resume") and action != "retry-current":
         raise ValueError("药品终止阶段只允许原位置继续，不能关闭、重启或重新扫描正文")
     if state.get("mode") == "current" and action == "restart-app":
@@ -309,7 +355,7 @@ def prepare_retry_failed(run_dir, state):
             task["status"] = "pending"
             task["phase"] = "start"
             task["retry_count"] = int(task.get("retry_count", 0)) + 1
-            for stale in ("failure", "failure_request", "error", "direct_open"):
+            for stale in ("failure", "failure_request", "error", "direct_open", "skipped", "circuit_breaker_tripped", "repair_requests"):
                 task.pop(stale, None)
             retried.append(f"{task['entry']}/{task['index']:03d}")
     if retried:
@@ -319,6 +365,33 @@ def prepare_retry_failed(run_dir, state):
         state.pop("finished_at", None)
         write_json(Path(run_dir).resolve() / "调试产物" / "run.json", state)
     return retried
+
+
+def _unskippable_safety_blocker(error, task, state):
+    """Hard safety blockers that must NEVER be silently skipped even when circuit breaker trips."""
+    if task.get("phase") == "submitting":
+        return True
+    inflight = state.get("inflight")
+    if isinstance(inflight, dict) and inflight.get("risk") == "send":
+        return True
+    message = str(error)
+    if any(token in message for token in ("手机仍被锁定", "已断开", "未连接", "ADB命令失败", "分屏或浮窗", "未授权")):
+        return True
+    if isinstance(error, NeedsRepair):
+        req_path = Path(error.request)
+        if not req_path.is_file():
+            return True
+        req = read_json(req_path)
+        if req.get("uncertain_send"):
+            return True
+        try:
+            from .handoff import build_handoff
+            ctx = build_handoff(req["run_directory"], limit=12)
+            if ctx["prompt"].get("triage", {}).get("failure_class") == "user_action_required":
+                return True
+        except Exception:
+            pass
+    return False
 
 
 def _fatal_batch_blocker(error, task, state):
@@ -350,7 +423,7 @@ def _fatal_batch_blocker(error, task, state):
     return False
 
 
-def run_questions(device, store, run_dir, state, wait=0, teach=(), *, continue_on_error=None):
+def run_questions(device, store, run_dir, state, wait=0, teach=(), *, continue_on_error=None, max_repairs_per_task=None):
     run_dir = Path(run_dir).resolve()
     tasks = state.get("tasks", [])
     if continue_on_error is None:
@@ -358,6 +431,13 @@ def run_questions(device, store, run_dir, state, wait=0, teach=(), *, continue_o
     else:
         continue_on_error = bool(continue_on_error)
         state["continue_on_error"] = continue_on_error
+    if max_repairs_per_task is None:
+        max_repairs_per_task = state.get("max_repairs_per_task")
+    else:
+        if int(max_repairs_per_task) < 1:
+            raise ValueError("max_repairs_per_task 必须大于等于 1")
+        max_repairs_per_task = int(max_repairs_per_task)
+        state["max_repairs_per_task"] = max_repairs_per_task
     if not tasks or any(task.get("entry") not in PACKAGES or isinstance(task.get("index"), bool) or not isinstance(task.get("index"), int) or task["index"] < 1
                         or not isinstance(task.get("text"), str) or not task["text"].strip() or task.get("phase", "start") not in PHASES for task in tasks):
         raise ValueError("任务必须包含支持的入口、明确题号、完整题目和有效断点。")
@@ -372,15 +452,15 @@ def run_questions(device, store, run_dir, state, wait=0, teach=(), *, continue_o
     # Older incomplete checkpoints may have advanced past a failed task. Resume
     # that task's existing phase; capture still has to prove its exact question.
     if continue_on_error:
-        unfinished = next((index for index, task in enumerate(tasks) if task.get("status") not in {"complete", "failed"}), len(tasks))
+        unfinished = next((index for index, task in enumerate(tasks) if task.get("status") not in {"complete", "failed"} and not task.get("skipped")), len(tasks))
     else:
-        unfinished = next((index for index, task in enumerate(tasks) if task.get("status") != "complete"), len(tasks))
+        unfinished = next((index for index, task in enumerate(tasks) if task.get("status") != "complete" and not task.get("skipped")), len(tasks))
     state["cursor"] = min(state.get("cursor", 0), unfinished)
     engine = StepEngine(device, store, run_dir, state, wait=wait, teach=teach)
     consecutive_failures = 0
     for cursor in range(state.get("cursor", 0), len(tasks)):
         task = tasks[cursor]
-        if task.get("status") == "complete" or (continue_on_error and task.get("status") == "failed"):
+        if task.get("status") == "complete" or task.get("skipped") or (continue_on_error and task.get("status") == "failed"):
             continue
         state.update(cursor=cursor, status="running")
         task["status"] = "running"
@@ -470,13 +550,36 @@ def run_questions(device, store, run_dir, state, wait=0, teach=(), *, continue_o
                 engine.log("question_complete", answer=task["answer"])
             consecutive_failures = 0
         except NeedsRepair as error:
-            if continue_on_error and state.get("mode") != "current" and not _fatal_batch_blocker(error, task, state):
+            breaker_tripped = (
+                isinstance(max_repairs_per_task, int)
+                and max_repairs_per_task >= 1
+                and state.get("mode") != "current"
+                and int(task.get("repair_requests", 0)) >= max_repairs_per_task
+                and not _unskippable_safety_blocker(error, task, state)
+            )
+            can_skip_continue = (
+                continue_on_error
+                and state.get("mode") != "current"
+                and not _fatal_batch_blocker(error, task, state)
+            )
+            if breaker_tripped or can_skip_continue:
                 _save_failure(engine, task, debug, error)
-                task.update(status="failed", failure=str(debug / "failure.json"),
-                            failure_request=str(error.request), error=str(error))
+                task.update(
+                    status="failed",
+                    **({"skipped": True, "circuit_breaker_tripped": True} if breaker_tripped else {}),
+                    failure=str(debug / "failure.json"),
+                    failure_request=str(error.request),
+                    error=(f"单题自愈熔断跳过（累计暂停 {task.get('repair_requests')} 次）：{error}" if breaker_tripped else str(error)),
+                )
+                if breaker_tripped and Path(error.request).is_file():
+                    req_doc = read_json(Path(error.request))
+                    req_doc.update(status="skipped_by_circuit_breaker", finished_at=time.time())
+                    write_json(Path(error.request), req_doc)
                 _clear_task_state(state)
                 consecutive_failures += 1
-                engine.log("question_failed_continued", error=str(error), phase=task["phase"],
+                engine.log("task_circuit_breaker_skipped" if breaker_tripped else "question_failed_continued",
+                           error=str(error), phase=task["phase"],
+                           repair_requests=task.get("repair_requests", 0),
                            failure=task["failure"], failure_request=task["failure_request"],
                            consecutive_failures=consecutive_failures)
                 if consecutive_failures >= 3:
