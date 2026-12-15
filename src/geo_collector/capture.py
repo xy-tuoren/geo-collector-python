@@ -158,7 +158,20 @@ class AnswerCapture:
             observation = self.engine.decorate(observation)
         self._last = observation
         if observation.package != self.package:
-            raise CaptureError("采集期间前台应用发生变化，已停止操作")
+            # Read-only grace re-check for transient OS banners / IME flickers (never sends actions).
+            first_pkg = observation.package
+            for attempt in range(1, 3):
+                self._sleep(.5)
+                retry_obs = self.device.observe(ocr=ocr)
+                if hasattr(self.engine, "decorate"):
+                    retry_obs = self.engine.decorate(retry_obs)
+                self._last = retry_obs
+                if retry_obs.package == self.package:
+                    observation = retry_obs
+                    self.engine.log("foreground_transient_recovered", previous_package=first_pkg, attempt=attempt)
+                    break
+            else:
+                raise CaptureError("采集期间前台应用发生变化，已停止操作")
         validate_geometry(observation.logical_size, observation.physical_size)
         if hasattr(self, "geometry") and (tuple(observation.logical_size), tuple(observation.physical_size)) != self.geometry:
             raise CaptureError("采集期间窗口尺寸改变，不能拼接不同坐标空间")
@@ -788,11 +801,12 @@ class AnswerCapture:
                 default = {"actions": [{"type": "tap", "target": {"kind": "ocr", "pattern": "^" + re.escape(state["header"]["text"]) + "$"}}]}
             defaults = (default,)
             hints = (TITLE_HINT,)
+        has_sheet = bool(getattr(platform, "HAS_CITATION_SHEET", False))
         self.engine.log("citation_expansion_requested", risk="toggle")
+        extend_sheet = (lambda obs: _citation_sheet_state(obs, require_ocr=False) is not None) if has_sheet else None
         result = self.engine.perform("citation.expand", "保留当前回答展开后的真实引用资料；可逐步导航或重新识别，完成条件是同一引用标题及独立资料行", self.package,
                                      lambda observation: observation.package == self.package and citation_state(observation, self.viewport, canonical)["expanded"],
-                                     defaults=defaults, hints=hints, risk="toggle")
-        has_sheet = bool(getattr(platform, "HAS_CITATION_SHEET", False))
+                                     defaults=defaults, hints=hints, risk="toggle", extend_if=extend_sheet)
         in_sheet = has_sheet and _citation_sheet_state(result, require_ocr=False) is not None
         sheet_needs_ocr = bool(getattr(platform, "CITATION_SHEET_NEEDS_OCR", False))
         use_nav = bool(getattr(platform, "USE_NAVIGATION_SETTLE", False))
@@ -871,11 +885,13 @@ class AnswerCapture:
                 frame_viewports = [{"viewport_physical": list(sheet_vp)}]
                 self._save("citation-sheet-first", current)
                 deadline, unchanged = self._clock() + self.timeout_seconds, 0
+                conservative_sheet = False
                 while unchanged < 2:
                     if self._clock() >= deadline:
                         raise CaptureError("参考资料底栏滚动采集超时且未证明到底")
-                    stride = self._stride(seams)
-                    distance = self._swipe_in(sheet_vp, "down", stride, alternate=unchanged > 0, duration=.34)
+                    stride = .30 if conservative_sheet else self._stride(seams)
+                    swipe_dur = .48 if conservative_sheet else .34
+                    distance = self._swipe_in(sheet_vp, "down", stride, alternate=unchanged > 0, duration=swipe_dur)
                     after = self._settled(navigation=True, need_ocr=False)
                     after_sheet = _citation_sheet_state(after, require_ocr=False)
                     if after_sheet is None:
@@ -911,7 +927,35 @@ class AnswerCapture:
                             raise CaptureError("参考资料底栏在重试接缝期间意外关闭")
                         after_vp = sheet_vp if (fixed_sheet_vp and abs(after_sheet["sheet_bounds"][1] - sheet_top_ref) <= after.physical_size[1] * .05) else tuple(after_sheet["viewport"])
                         frame = crop(after.png, after_vp)
-                        seam = match_overlap(frames[-1], frame, expected_shift=distance)
+                        try:
+                            seam = match_overlap(frames[-1], frame, expected_shift=distance)
+                        except CaptureError as seam_err:
+                            if "No matching overlap supported by multiple informative content bands" not in str(seam_err):
+                                raise
+                            recovered = None
+                            for back_step in range(1, 3):
+                                self._swipe_in(sheet_vp, "up", .20, alternate=back_step % 2 == 1, duration=.48)
+                                cand_obs = self._settled(navigation=True, need_ocr=False)
+                                cand_sheet = _citation_sheet_state(cand_obs, require_ocr=False)
+                                if cand_sheet is None:
+                                    raise CaptureError("参考资料底栏在回撤接缝期间意外关闭") from seam_err
+                                cand_vp = sheet_vp if (fixed_sheet_vp and abs(cand_sheet["sheet_bounds"][1] - sheet_top_ref) <= cand_obs.physical_size[1] * .05) else tuple(cand_sheet["viewport"])
+                                cand_frame = crop(cand_obs.png, cand_vp)
+                                if stable(frames[-1], cand_frame):
+                                    break
+                                try:
+                                    cand_seam = match_overlap(frames[-1], cand_frame)
+                                except CaptureError:
+                                    continue
+                                if cand_seam["verified"] and cand_seam["shift"] > 0 and image_size(cand_frame)[1] > cand_seam["overlap"]:
+                                    recovered = (cand_obs, cand_vp, cand_frame, cand_seam, back_step)
+                                    break
+                            if recovered is None:
+                                raise
+                            after, after_vp, frame, seam, back_step = recovered
+                            conservative_sheet = True
+                            self.engine.log("citation_sheet_seam_backtrack_recovered", frame=len(frames) + 1,
+                                            backtrack_steps=back_step, seam=seam)
                     if not seam["verified"] or seam["shift"] < 0 or image_size(frame)[1] <= seam["overlap"]:
                         raise CaptureError("参考资料底栏接缝未证明连续新增内容")
                     sheet_vp = after_vp
@@ -1016,6 +1060,87 @@ class AnswerCapture:
             raise CaptureError(f"点击参考文献第{row['index']}篇后未能进入详情页")
         raise CaptureError(f"参考文献第{row['index']}篇详情页超时未完成加载或标题不匹配")
 
+    def _detail_needs_bottom_scroll(self, detail_obs) -> bool:
+        """Return False only when the detail WebView explicitly reports non-scrollable with nothing clipped."""
+        pkg_nodes = [n for n in detail_obs.nodes if n.get("package") == self.package]
+        page_wrap = next((n for n in pkg_nodes if n.get("resource_id") == "pageWrap"), None)
+        any_scrollable = any(n.get("scrollable") for n in pkg_nodes)
+        if page_wrap is not None and not page_wrap.get("scrollable") and not any_scrollable:
+            lh = detail_obs.logical_size[1]
+            btn = next((n for n in pkg_nodes if str(n.get("text") or "").strip() == "查看资料原文"), None)
+            bar_top = btn["bounds"][1] if btn else lh * .84
+            has_clipped = any(
+                n.get("class_name") == "android.widget.TextView"
+                and str(n.get("text") or "").strip() not in ("", "以上资料由相关企业上传")
+                and n["bounds"][3] > bar_top + 4
+                for n in pkg_nodes
+            )
+            if not has_clipped:
+                return False
+        return True
+
+    def _scroll_citation_detail_to_bottom(self, source_obs, detail_obs, row):
+        """Scroll a long citation detail page down to the very bottom so company attribution is captured."""
+        if not self._detail_needs_bottom_scroll(detail_obs):
+            return None
+        lw, lh = detail_obs.logical_size
+        pw, ph = detail_obs.physical_size
+        # Check region excludes status bar/header (<13%) and fixed '查看资料原文' bottom bar (>83%).
+        check_bounds = (0, int(ph * .13), pw, int(ph * .83))
+        swipe_x = lw * .50
+        start_y, end_y = lh * .74, lh * .20
+        prev_obs = detail_obs
+        moved = False
+        probe_fn = getattr(self.device, "probe_image", None)
+        for _ in range(8):
+            self.device.swipe((swipe_x, start_y), (swipe_x, end_y), duration=.25, expected_package=self.package)
+            self._sleep(.30)
+            cand = self.device.observe(ocr=False)
+            self._last = cand
+            if cand.package != self.package:
+                raise CaptureError(f"滚动参考文献第{row['index']}篇详情页期间前台应用发生变化，已停止采集")
+            validate_geometry(cand.logical_size, cand.physical_size)
+            if (tuple(cand.logical_size), tuple(cand.physical_size)) != self.geometry:
+                raise CaptureError(f"滚动参考文献第{row['index']}篇详情页期间窗口尺寸变化，停止采集")
+            if cand.activity == source_obs.activity and answer_page_ready(cand):
+                break
+            if cand.activity != detail_obs.activity:
+                break
+            if stable(prev_obs.png, cand.png, bounds=check_bounds):
+                break
+            # Wait briefly for inertial deceleration / overscroll bounce to settle before accepting.
+            for _ in range(4):
+                self._sleep(.18)
+                probe = None
+                if callable(probe_fn):
+                    try:
+                        probe = probe_fn()
+                    except DeviceError:
+                        raise
+                    except Exception:
+                        probe = None
+                if probe is None:
+                    probe = self.device.screenshot()
+                if stable(cand.png, probe, bounds=check_bounds):
+                    break
+                cand = self.device.observe(ocr=False)
+                self._last = cand
+                if cand.package != self.package:
+                    raise CaptureError(f"滚动参考文献第{row['index']}篇详情页期间前台应用发生变化，已停止采集")
+            if stable(prev_obs.png, cand.png, bounds=check_bounds):
+                break
+            moved = True
+            prev_obs = cand
+        if not moved or stable(detail_obs.png, prev_obs.png, bounds=check_bounds):
+            return None
+        self.device.recognize(prev_obs)
+        if hasattr(self.engine, "decorate"):
+            prev_obs = self.engine.decorate(prev_obs)
+        self._last = prev_obs
+        if _citation_detail_error(prev_obs):
+            raise CaptureError(f"参考文献第{row['index']}篇详情页滚到底部后出现加载异常")
+        return prev_obs
+
     def _return_from_citation_detail(self, detail_obs):
         timeout = max(self.settle_seconds, 1.0)
         started = self._clock()
@@ -1085,8 +1210,16 @@ class AnswerCapture:
                     if not obs_path.is_relative_to(debug_root):
                         continue
                     saved_obs = load_observation(obs_path)
-                    if _citation_detail_valid(saved_obs, item.get("list_title", ""), self.package):
-                        captured_by_index[int(item["index"])] = dict(item)
+                    if not _citation_detail_valid(saved_obs, item.get("list_title", ""), self.package):
+                        continue
+                    if item.get("bottom_observation"):
+                        b_path = Path(item["bottom_observation"]).resolve()
+                        if not b_path.is_relative_to(debug_root):
+                            continue
+                        b_obs = load_observation(b_path)
+                        if _citation_detail_error(b_obs):
+                            continue
+                    captured_by_index[int(item["index"])] = dict(item)
                 except (OSError, KeyError, TypeError, ValueError):
                     continue
 
@@ -1132,18 +1265,26 @@ class AnswerCapture:
                 self.device.tap(tap_logical, expected_package=self.package)
                 detail_obs = self._wait_citation_detail(current, row, tap_logical)
                 obs_dir = self._save(f"citation-detail-{row['index']:02d}", detail_obs)
+                bottom_obs = self._scroll_citation_detail_to_bottom(current, detail_obs, row)
+                bottom_obs_dir = (
+                    self._save(f"citation-detail-{row['index']:02d}-bottom", bottom_obs)
+                    if bottom_obs is not None else None
+                )
                 item = {
                     "index": row["index"],
                     "list_title": row["title"],
                     "detail_title": _extract_citation_detail_title(detail_obs, row["title"]),
                     "observation": obs_dir,
+                    **({"bottom_observation": bottom_obs_dir} if bottom_obs_dir is not None else {}),
+                    "scrolled_to_bottom": True,
                     "activity": detail_obs.activity,
                 }
                 captured_by_index[row["index"]] = item
                 persist_progress()
                 self.engine.log("citation_detail_captured", index=row["index"], title=row["title"],
-                                detail_title=item["detail_title"], activity=detail_obs.activity, observation=obs_dir)
-                current = self._return_from_citation_detail(detail_obs)
+                                detail_title=item["detail_title"], activity=detail_obs.activity,
+                                observation=obs_dir, bottom_observation=bottom_obs_dir)
+                current = self._return_from_citation_detail(bottom_obs if bottom_obs is not None else detail_obs)
                 current = self._refresh_answer_viewport(current)
 
             if expected_lit is not None and len(captured_by_index) >= expected_lit:
@@ -1672,6 +1813,12 @@ class AnswerCapture:
             current = load_observation(checkpoint["last_observation"])
             self.engine.log("answer_body_resumed", verified_frames=len(frames), top_rescan=False, generation_rescan=False)
         deadline, unchanged = self._clock() + self.timeout_seconds, 0
+        cs_hint = self.engine.state.get("conservative_scroll")
+        conservative_body = bool(
+            isinstance(cs_hint, dict)
+            and cs_hint.get("entry") == self.engine.state.get("entry")
+            and cs_hint.get("index") == self.engine.state.get("index")
+        )
 
         def inspect_products(observation):
             nonlocal products
@@ -1694,6 +1841,9 @@ class AnswerCapture:
             inspect_products(current)
             if resume_after is not None:
                 after, resume_after, distance = resume_after, None, None
+            elif conservative_body:
+                distance = self._swipe("down", .30, alternate=unchanged > 0, duration=.45)
+                after = self._settled()
             else:
                 distance = self._swipe("down", self._stride(seams), alternate=unchanged > 0)
                 after = self._settled()
@@ -1728,8 +1878,54 @@ class AnswerCapture:
                 after_bounds, frame_info = capture_viewport(after, self.viewport)
                 frame = crop(after.png, after_bounds)
                 dyn_regions = _dyn_regions(after, after_bounds)
-                seam = (match_overlap(frames[-1], frame, expected_shift=distance, dynamic_regions=dyn_regions)
-                        if dyn_regions else match_overlap(frames[-1], frame, expected_shift=distance))
+                try:
+                    seam = (match_overlap(frames[-1], frame, expected_shift=distance, dynamic_regions=dyn_regions)
+                            if dyn_regions else match_overlap(frames[-1], frame, expected_shift=distance))
+                except CaptureError as seam_err:
+                    if distance is None or "No matching overlap supported by multiple informative content bands" not in str(seam_err):
+                        raise
+                    # Swipe inertia overshoot or landing on a low-texture margin: gently backtrack
+                    # into the overlap zone and verify strict original-pixel seam before giving up.
+                    recovered = None
+                    returned_to_prev = False
+                    for back_step in range(1, 3):
+                        self._swipe("up", .20, alternate=back_step % 2 == 1, duration=.48)
+                        cand_obs = self._settled()
+                        cand_bounds, cand_info = capture_viewport(cand_obs, self.viewport)
+                        cand_frame = crop(cand_obs.png, cand_bounds)
+                        if stable(frames[-1], cand_frame):
+                            returned_to_prev = True
+                            break
+                        cand_dyn = _dyn_regions(cand_obs, cand_bounds)
+                        try:
+                            cand_seam = (match_overlap(frames[-1], cand_frame, dynamic_regions=cand_dyn)
+                                         if cand_dyn else match_overlap(frames[-1], cand_frame))
+                        except CaptureError:
+                            continue
+                        if cand_seam["verified"] and cand_seam["shift"] > 0 and image_size(cand_frame)[1] > cand_seam["overlap"]:
+                            recovered = (cand_obs, cand_bounds, cand_info, cand_frame, cand_seam, back_step)
+                            break
+                    if recovered is None and returned_to_prev:
+                        # Re-step gently downward with conservative stride to avoid repeating overshoot.
+                        self._swipe("down", .26, alternate=True, duration=.50)
+                        cand_obs = self._settled()
+                        cand_bounds, cand_info = capture_viewport(cand_obs, self.viewport)
+                        cand_frame = crop(cand_obs.png, cand_bounds)
+                        cand_dyn = _dyn_regions(cand_obs, cand_bounds)
+                        try:
+                            cand_seam = (match_overlap(frames[-1], cand_frame, dynamic_regions=cand_dyn)
+                                         if cand_dyn else match_overlap(frames[-1], cand_frame))
+                        except CaptureError:
+                            cand_seam = None
+                        if cand_seam and cand_seam["verified"] and cand_seam["shift"] > 0 and image_size(cand_frame)[1] > cand_seam["overlap"]:
+                            recovered = (cand_obs, cand_bounds, cand_info, cand_frame, cand_seam, 3)
+                    if recovered is None:
+                        raise
+                    after, after_bounds, frame_info, frame, seam, back_step = recovered
+                    observed_at = self._save("seam-backtrack", after)
+                    conservative_body = True
+                    self.engine.log("body_seam_backtrack_recovered", frame=len(frames) + 1,
+                                    backtrack_steps=back_step, seam=seam, conservative_scroll=True)
             if not seam["verified"] or seam["shift"] < 0 or image_size(frame)[1] <= seam["overlap"]:
                 raise CaptureError("正文接缝未证明连续新增内容")
             frames.append(frame)
@@ -1801,10 +1997,12 @@ class AnswerCapture:
         if existing:
             identity = (question, package, self.engine.state.get("entry"), self.engine.state.get("index"))
             if identity != tuple(existing.get(key) for key in ("question", "package", "entry", "index")):
-                raise CaptureError("药品恢复断点不属于当前题目或入口，已停止")
+                label = "药品" if checkpoint else "正文"
+                raise CaptureError(f"{label}恢复断点不属于当前题目或入口，已停止")
             self.attempt = Path(existing["attempt"]).resolve()
             if not self.attempt.is_relative_to(Path(debug).resolve()):
-                raise CaptureError("药品断点不属于当前调试目录")
+                label = "药品" if checkpoint else "正文"
+                raise CaptureError(f"{label}断点不属于当前调试目录")
             self.counter = existing["counter"]
             geometry = checkpoint["body"]["geometry"] if checkpoint else body_checkpoint["geometry"]
             self.geometry = tuple(geometry["logical_size"]), tuple(geometry["physical_size"])
@@ -1961,6 +2159,12 @@ class AnswerCapture:
                     item["image_path"] = str(destination)
                     citation_detail_paths.append(str(destination))
                     paths.append(str(destination))
+                    if item.get("bottom_observation"):
+                        bottom_dest = delivery / f"回答_参考文献_{seq:03d}_底部.png"
+                        bottom_dest.write_bytes((Path(item["bottom_observation"]) / "screen.png").read_bytes())
+                        item["bottom_image_path"] = str(bottom_dest)
+                        citation_detail_paths.append(str(bottom_dest))
+                        paths.append(str(bottom_dest))
                 citation_details["image_paths"] = citation_detail_paths
             source = self._search_source(question)
             if source:
@@ -1982,6 +2186,7 @@ class AnswerCapture:
             self.engine.state.pop("products_resume", None)
             self.engine.state.pop("body_resume", None)
             self.engine.state.pop("capture_objective", None)
+            self.engine.state.pop("conservative_scroll", None)
             self.engine.commit_layouts()
             self.engine.save()
             self.engine.log("answer_capture_complete", frames=len(frames), seams=len(metadata["seams"]), images=paths)

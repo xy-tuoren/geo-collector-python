@@ -68,7 +68,7 @@ CAPTURE_OBJECTIVES = {
     "capture.generation": ("确认本题回答已生成完毕", ["真实回答正文", "生成结束证据；页面静止本身不足以验收"]),
     "capture.question_top": ("取得实际回答首屏", ["完整原题，或原题已核对的搜索入口截图", "回答从真实顶部开始；App不展示原题时不要求问题气泡"]),
     "citation.expand": ("保留完整展开的引用资料", ["本题引用标题", "独立可见的真实资料行"]),
-    "citation.details": ("逐篇点击展开的非说明书文献并截取详情首屏", ["每篇非说明书文献的详情页完整加载截图", "截完后安全返回原回答页且不离开小程序"]),
+    "citation.details": ("逐篇点击展开的非说明书文献并截取顶部与底部详情图", ["每篇非说明书文献的顶部截图及长页滚到底部的公司归属截图", "截完后安全返回原回答页且不离开小程序"]),
     "capture.body": ("连续采集实际回答到末尾", ["原始PNG像素接缝", "没有遗漏或遮挡", "真实末尾或App明确的下载/打开限制提示"]),
     " products.open".strip(): ("打开完整参考药品抽屉列表", ["出现参考/推荐药品标题与可滚动列表", "确认列表首项药品"]),
     "products.expand": ("将参考药品抽屉向上展开至全屏", ["面板顶部到达全屏位置且保留初始首项药品"]),
@@ -104,11 +104,14 @@ def repair_context(state, step, reason):
         resolutions.extend(["teach.explore", "repair.explore"])
     task = next((task for task in state.get("tasks", []) if (task["entry"], task["index"]) == (state.get("entry"), state.get("index"))), None)
     recoverable = (state.get("phase") in {"submitted", "capture"}
-                   and step.startswith(("capture.", "layout.", "network.", "products.images_wait")))
+                   and step.startswith(("capture.", "citation.", "layout.", "network.", "products.images_wait")))
     if recoverable:
         resolutions.append("recover.retry-current")
         if not state.get("products_resume"):
-            if state.get("entry") == "douyin-direct" and state.get("body_resume") and task and task.get("direct_submission"):
+            can_recapture = bool(state.get("body_resume")) and (
+                state.get("entry") != "douyin-direct" or (task and task.get("direct_submission"))
+            )
+            if can_recapture:
                 resolutions.append("recover.recapture-body")
             from .platforms import PLATFORMS
             if getattr(PLATFORMS.get(state.get("entry")), "REENTER_SUPPORTED", False):

@@ -40,14 +40,21 @@ def _make_document(scale=1.0, height=2600):
     return img
 
 
-def _make_detail_png(seed, scale=1.0, blank=False):
+def _make_detail_png(seed, scale=1.0, blank=False, scroll_offset=0):
     w, h = round(720 * scale), round(1600 * scale)
     img = Image.new("RGB", (w, h), "white")
     if not blank:
         draw, rng = ImageDraw.Draw(img), random.Random(seed)
-        draw.rectangle((round(30 * scale), round(180 * scale), round(680 * scale), round(280 * scale)), fill=(30, 30, 30))
-        for y in range(360, 1100, 40):
-            draw.rectangle((round(40 * scale), round(y * scale), round(rng.randrange(320, 660) * scale), round((y + 18) * scale)), fill=(80, 80, 80))
+        if scroll_offset == 0:
+            draw.rectangle((round(30 * scale), round(180 * scale), round(680 * scale), round(280 * scale)), fill=(30, 30, 30))
+        for y in range(360, 1800, 40):
+            ry = y - scroll_offset
+            x2 = rng.randrange(320, 660)
+            if 220 <= ry <= 1300:
+                draw.rectangle((round(40 * scale), round(ry * scale), round(x2 * scale), round((ry + 18) * scale)), fill=(80, 80, 80))
+        if scroll_offset > 0:
+            # Distinct bottom attribution band visible only after scrolling to the bottom.
+            draw.rectangle((round(40 * scale), round(1180 * scale), round(560 * scale), round(1220 * scale)), fill=(20, 120, 110))
     buf = io.BytesIO()
     img.save(buf, "PNG")
     return buf.getvalue()
@@ -58,7 +65,7 @@ class FakeDirectCitationPhone:
 
     serial = "test-direct-citations"
 
-    def __init__(self, *, scale=1.0, header="参考2篇医学文献和2篇药品说明", items=None, fail_index=None):
+    def __init__(self, *, scale=1.0, header="参考2篇医学文献和2篇药品说明", items=None, fail_index=None, long_indices=()):
         self.scale = scale
         self.header = header
         self.question = "头痛吃什么药"
@@ -70,8 +77,11 @@ class FakeDirectCitationPhone:
         ]
         self.fail_index = fail_index
         self.failed_once = False
+        self.long_indices = set(long_indices)
         self.scroll = 0
         self.max_scroll = 500
+        self.detail_scroll = 0
+        self.detail_max_scroll = 700
         self.open_detail = None
         self.calls = []
         self._doc = _make_document(scale=scale)
@@ -85,16 +95,24 @@ class FakeDirectCitationPhone:
         if self.open_detail is not None:
             idx, list_title, full_title, _ = self.open_detail
             is_error = self.fail_index == idx and not self.failed_once
-            png = _make_detail_png(seed=100 + idx, scale=self.scale, blank=False)
+            is_long = idx in self.long_indices
+            d_scroll = self.detail_scroll if is_long else 0
+            png = _make_detail_png(seed=100 + idx, scale=self.scale, blank=False, scroll_offset=d_scroll)
             nodes = [
+                {"text": "", "description": "", "resource_id": "pageWrap", "bounds": (0, 0, 720, 1560),
+                 "class_name": "android.view.View", "enabled": True, "clickable": False,
+                 "focused": False, "scrollable": is_long, "package": PACKAGE},
                 {"text": "小荷AI医生", "description": "", "resource_id": "", "bounds": (260, 90, 460, 130),
                  "class_name": "android.widget.TextView", "enabled": True, "clickable": False,
+                 "focused": False, "scrollable": False, "package": PACKAGE},
+                {"text": "查看资料原文", "description": "", "resource_id": "", "bounds": (30, 1390, 690, 1475),
+                 "class_name": "android.widget.Button", "enabled": True, "clickable": True,
                  "focused": False, "scrollable": False, "package": PACKAGE},
             ]
             texts = [{"text": "小荷AI医生", "bounds": self._scaled((260, 90, 460, 130)), "confidence": .99}]
             if is_error:
                 texts.append({"text": "内容加载失败", "bounds": self._scaled((220, 600, 500, 660)), "confidence": .99})
-            else:
+            elif d_scroll == 0:
                 nodes.extend([
                     {"text": full_title, "description": "", "resource_id": "", "bounds": (40, 200, 680, 320),
                      "class_name": "android.widget.TextView", "enabled": True, "clickable": False,
@@ -105,14 +123,30 @@ class FakeDirectCitationPhone:
                     {"text": "发布期刊：医疗装备", "description": "", "resource_id": "", "bounds": (40, 430, 320, 470),
                      "class_name": "android.widget.TextView", "enabled": True, "clickable": False,
                      "focused": False, "scrollable": False, "package": PACKAGE},
-                    {"text": "天士力医药集团股份有限公司·上传", "description": "", "resource_id": "", "bounds": (40, 960, 520, 1000),
-                     "class_name": "android.widget.TextView", "enabled": True, "clickable": False,
-                     "focused": False, "scrollable": False, "package": PACKAGE},
                 ])
+                if not is_long:
+                    nodes.append(
+                        {"text": "天士力医药集团股份有限公司·上传", "description": "", "resource_id": "", "bounds": (40, 960, 520, 1000),
+                         "class_name": "android.widget.TextView", "enabled": True, "clickable": False,
+                         "focused": False, "scrollable": False, "package": PACKAGE}
+                    )
                 texts.extend([
                     {"text": full_title, "bounds": self._scaled((40, 200, 680, 320)), "confidence": .99},
                     {"text": "医学文献", "bounds": self._scaled((40, 360, 180, 400)), "confidence": .99},
                     {"text": "内容摘要：", "bounds": self._scaled((40, 520, 220, 560)), "confidence": .99},
+                ])
+            else:
+                nodes.extend([
+                    {"text": "AI生成，仅供参考", "description": "", "resource_id": "", "bounds": (40, 1100, 300, 1140),
+                     "class_name": "android.widget.TextView", "enabled": True, "clickable": False,
+                     "focused": False, "scrollable": False, "package": PACKAGE},
+                    {"text": "广东莲藕健康科技有限公司·上传", "description": "", "resource_id": "", "bounds": (40, 1180, 560, 1220),
+                     "class_name": "android.widget.TextView", "enabled": True, "clickable": False,
+                     "focused": False, "scrollable": False, "package": PACKAGE},
+                ])
+                texts.extend([
+                    {"text": "AI生成，仅供参考", "bounds": self._scaled((40, 1100, 300, 1140)), "confidence": .99},
+                    {"text": "广东莲藕健康科技有限公司·上传", "bounds": self._scaled((40, 1180, 560, 1220)), "confidence": .99},
                 ])
             return Observation(png, "<hierarchy/>", PACKAGE, DETAIL_ACTIVITY, size, physical, self.serial, nodes, texts)
 
@@ -176,6 +210,7 @@ class FakeDirectCitationPhone:
         for idx, list_title, full_title, is_monograph in self.items:
             if row_start - 10 <= doc_y <= row_start + 44:
                 self.open_detail = (idx, list_title, full_title, is_monograph)
+                self.detail_scroll = 0
                 self.calls.append(("open_detail", idx, is_monograph))
                 return
             row_start += 54
@@ -187,9 +222,17 @@ class FakeDirectCitationPhone:
             if self.fail_index == self.open_detail[0]:
                 self.failed_once = True
             self.open_detail = None
+            self.detail_scroll = 0
 
     def swipe(self, start, end, duration=.4, *, expected_package):
         assert expected_package == PACKAGE
+        if self.open_detail is not None:
+            idx = self.open_detail[0]
+            self.calls.append(("detail_swipe", idx, "down" if end[1] < start[1] else "up"))
+            if idx in self.long_indices:
+                delta = round(start[1] - end[1])
+                self.detail_scroll = max(0, min(self.detail_max_scroll, self.detail_scroll + delta))
+            return
         self.calls.append(("swipe", "down" if end[1] < start[1] else "up"))
         delta = round(start[1] - end[1])
         self.scroll = max(0, min(self.max_scroll, self.scroll + delta))
@@ -443,3 +486,57 @@ def test_citation_detail_settle_ignores_status_bar_clock_tick(tmp_path, monkeypa
 
     result = capture.run(phone.question, PACKAGE, delivery, debug)
     assert result["citation_details"]["complete"] is True and ticks[0] >= 1
+
+
+def test_long_citation_detail_captures_both_top_and_bottom_company_and_verifies(tmp_path, monkeypatch):
+    """Long scrollable citation detail pages capture both top (回答_参考文献_001.png) and bottom
+    (回答_参考文献_001_底部.png with company attribution), while short pages deliver 1 PNG without swiping."""
+    phone = FakeDirectCitationPhone(scale=1.5, long_indices={1})
+    engine = FakeEngine(tmp_path / "run", entry="douyin-direct")
+    debug, proof = _seed_direct_submission(tmp_path, phone, engine)
+    proof["latest_tail"] = proof["question_observation"]
+    monkeypatch.setattr(direct, "submission_evidence", lambda task, run_dir: proof)
+    delivery = tmp_path / "run/交付图片/douyin-direct/001"
+
+    capture = AnswerCapture(phone, engine, answer_page_check=direct.answer_ready, answer_page_error=direct.ANSWER_PAGE_ERROR)
+    capture._sleep = lambda _: None
+    capture.quiet_seconds = 0
+    capture.settle_seconds = 2.0
+
+    result = capture.run(phone.question, PACKAGE, delivery, debug)
+    cd = result["citation_details"]
+    assert cd["present"] is True and cd["complete"] is True and len(cd["items"]) == 2
+    item1, item2 = cd["items"]
+
+    # Long item #1 captured both top and bottom screenshots.
+    assert item1.get("bottom_observation") is not None
+    assert (delivery / "回答_参考文献_001.png").is_file()
+    assert (delivery / "回答_参考文献_001_底部.png").is_file()
+    assert (delivery / "回答_参考文献_001.png").read_bytes() != (delivery / "回答_参考文献_001_底部.png").read_bytes()
+    assert any(c[0] == "detail_swipe" and c[1] == 1 for c in phone.calls)
+
+    # Short non-scrollable item #2 skipped swiping and delivered only top screenshot.
+    assert item2.get("bottom_observation") is None
+    assert (delivery / "回答_参考文献_002.png").is_file()
+    assert not (delivery / "回答_参考文献_002_底部.png").exists()
+    assert not any(c[0] == "detail_swipe" and c[1] == 2 for c in phone.calls)
+
+    assert cd["image_paths"] == [
+        str(delivery / "回答_参考文献_001.png"),
+        str(delivery / "回答_参考文献_001_底部.png"),
+        str(delivery / "回答_参考文献_002.png"),
+    ]
+
+    # Full offline verify_run passes.
+    result.update(entry="douyin-direct", index=1, question=phone.question, status="complete", outcome="captured")
+    write_json(debug / "answer.json", result)
+    engine.state.update(status="complete", entries=["douyin-direct"], questions=[{"index": 1, "text": phone.question}])
+    engine.state["tasks"][0].update(status="complete", outcome="captured", answer=str(debug / "answer.json"))
+    write_json(tmp_path / "run/调试产物/run.json", engine.state)
+    verified = verify_run(tmp_path / "run")
+    assert verified["complete"] is True, verified["problems"]
+
+    # Tampering with bottom PNG fails verification.
+    (delivery / "回答_参考文献_001_底部.png").write_bytes(_make_detail_png(999, scale=1.5))
+    with pytest.raises(CaptureError, match="参考文献详情底部交付截图与原始观察不一致"):
+        verify_capture_images(result, debug, delivery)

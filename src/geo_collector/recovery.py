@@ -150,7 +150,7 @@ def validate_repair_plan(request, observation, plan, *, skip_locate=False):
     if "route" in plan:
         raise ValueError("完整路径只能由实际逐步探索生成，不能直接提交未执行的路线")
     if "perception" in plan:
-        if request.get("uncertain_send") or request.get("uncertain_action"):
+        if request.get("uncertain_send"):
             raise ValueError("操作结果不确定，必须先只读确认")
         bind_roles(plan, observation, require=True)
     elif request.get("step") == "page.perception":
@@ -161,7 +161,7 @@ def validate_repair_plan(request, observation, plan, *, skip_locate=False):
         apply_layout(plan, observation)
     elif ("layout" in plan) != request.get("step", "").startswith("layout."):
         raise ValueError("布局方案只能用于布局请求，操作请求必须使用动作方案")
-    if request.get("uncertain_send") or request.get("uncertain_action"):
+    if request.get("uncertain_send") or (request.get("uncertain_action") and "perception" not in plan):
         raise ValueError("操作结果不确定，不能用修复动作重放；先只读检查当前状态")
     if (plan.get("explore") or plan.get("transient")) and (request.get("step", "").endswith(".send") or request.get("readonly")):
         raise ValueError("发送和只读完整性检查不允许探索动作")
@@ -564,8 +564,10 @@ class StepEngine:
                        "instructions": "退出码20输出已内联精简handoff（无需重复执行handoff；严禁直接读取observation.json或screen.xml，需补查控件用handoff --query）。按triage与allowed_resolutions在单轮内用 `teach ... && resume` 或 `repair --preview && repair && resume` 闭环推进；只读复查不移动位置，不确定发送仅允许resume。",
                        "teach": f"geo-collect teach {self.run_dir} status",
                        **repair_context(self.state, step, reason)}
-            if uncertain_send or uncertain_action:
+            if uncertain_send:
                 request["allowed_resolutions"] = ["resume"]
+            elif uncertain_action:
+                request["allowed_resolutions"] = ["resume", "repair.perception"]
             write_json(request_file, request)
             self.state.update(status="needs_repair", pending_request=str(request_file),
                               last_pause={"key": pause_key, "repeats": repeats})
@@ -588,7 +590,9 @@ class StepEngine:
         if response.get("request_id") != request["request_id"] or response.get("sha256") != request["sha256"]:
             raise ValueError("修复响应属于另一份现场，已拒绝")
         recipe = validate_recipe(response["recipe"])
-        if uncertain_send or uncertain_action or request.get("uncertain_send") or request.get("uncertain_action"):
+        if uncertain_send or request.get("uncertain_send"):
+            raise NeedsRepair(request_file)
+        if (uncertain_action or request.get("uncertain_action")) and "perception" not in recipe:
             raise NeedsRepair(request_file)
         if request.get("readonly") and (not ("perception" in recipe or _is_review_layout(request, recipe)) or request.get("step", "").endswith(".results_ready")):
             raise ValueError("只读完整性复查不能执行动作")
@@ -661,8 +665,64 @@ class StepEngine:
             self.log("interrupt_dismissed", step=step)
         return observation
 
+    def _clear_inflight(self):
+        inflight = self.state.pop("inflight", None)
+        if isinstance(inflight, dict) and inflight.get("before_snapshot"):
+            try:
+                Path(inflight["before_snapshot"]).unlink(missing_ok=True)
+            except OSError:
+                pass
+        return inflight
+
+    def _save_toggle_before_snapshot(self, observation) -> str | None:
+        try:
+            path = self.run_dir / "调试产物" / "inflight-before.png"
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(observation.png)
+            return str(path.resolve())
+        except OSError:
+            return None
+
+    def _toggle_reverted_to_before(self, step, observation) -> bool:
+        inflight = self.state.get("inflight")
+        if not isinstance(inflight, dict) or inflight.get("step") != step or inflight.get("risk") != "toggle":
+            return False
+        snapshot = inflight.get("before_snapshot")
+        if not snapshot or inflight.get("package") != observation.package:
+            return False
+        if list(observation.physical_size) != list(inflight.get("physical_size") or ()):
+            return False
+        path = Path(snapshot)
+        if not path.is_file():
+            return False
+        try:
+            before_png = path.read_bytes()
+            w, h = observation.physical_size
+            region = [0, h * .10, w, h * .88]
+            reverted = stable(crop(before_png, region), crop(observation.png, region))
+        except (OSError, ValueError):
+            return False
+        if not reverted:
+            return False
+        self._clear_inflight()
+        pending = self.state.get("pending_request")
+        if pending and Path(pending).is_file():
+            try:
+                req = read_json(Path(pending))
+                if (req.get("step") == step and req.get("uncertain_action")
+                        and req.get("entry") == self.state.get("entry")
+                        and req.get("question_index") == self.state.get("index")):
+                    req.update(status="reverted_to_before", finished_at=time.time())
+                    write_json(Path(pending), req)
+                    self.state.pop("pending_request", None)
+            except (OSError, ValueError, KeyError):
+                pass
+        self.save()
+        self.log("toggle_reverted_to_before_confirmed", step=step)
+        return True
+
     def _already_satisfied(self, step, observation):
-        self.state.pop("inflight", None)
+        self._clear_inflight()
         pending = self.state.get("pending_request")
         if pending:
             request = read_json(Path(pending))
@@ -800,7 +860,7 @@ class StepEngine:
                     self.state.pop("exploration", None)
                     self.save()
 
-    def perform(self, step, goal, package, postcondition, *, defaults=(), hints=(), force=False, risk="tap", before_action=None):
+    def perform(self, step, goal, package, postcondition, *, defaults=(), hints=(), force=False, risk="tap", before_action=None, extend_if=None):
         original_check = postcondition
         def postcondition(current):
             try:
@@ -813,6 +873,8 @@ class StepEngine:
         if not force and postcondition(observation):
             return self._finish_exploration(step, observation)
         uncertain = self.state.get("inflight", {}).get("step") == step and risk in {"send", "toggle"}
+        if uncertain and risk == "toggle" and self._toggle_reverted_to_before(step, observation):
+            uncertain = False
         if not uncertain and not self.state.get("exploration", {}).get("dispatched"):
             cleared = self.clear_interrupts(observation, package)
             if cleared is not observation:
@@ -858,18 +920,37 @@ class StepEngine:
             return None, "builtin", None, None
 
         recipe, source, learned, request_file = pick_candidate(observation)
-        for attempt in range(3):
+        max_auto_attempts = 3
+        auto_attempts, agent_attempts = 0, 0
+        while True:
             action_before = None
             action_dispatched = False
             if recipe is None:
+                if agent_attempts >= 3:
+                    break
+                uncertain_reason = (
+                    "上次发送结果不确定，仅允许只读确认，不重放"
+                    if uncertain and risk == "send"
+                    else "上次切换动作结果不确定，仅允许只读确认或重新识别页面，不自动重放"
+                    if uncertain and risk == "toggle"
+                    else "当前规则不能唯一定位或后置检查失败"
+                )
                 try:
-                    recipe, observation, request_file = self._request(step, goal, observation, hints, "当前规则不能唯一定位或后置检查失败", uncertain_send=uncertain and risk == "send", uncertain_action=uncertain and risk == "toggle", postcondition=None if force else postcondition)
+                    recipe, observation, request_file = self._request(
+                        step, goal, observation, hints, uncertain_reason,
+                        uncertain_send=uncertain and risk == "send",
+                        uncertain_action=uncertain and risk == "toggle",
+                        postcondition=None if force else postcondition,
+                    )
                 except StepSatisfied as done:
                     return self._finish_exploration(step, done.observation)
                 source = "agent"
+                agent_attempts += 1
+            else:
+                auto_attempts += 1
             if "perception" in recipe:
                 self._accept_perception(recipe, observation, request_file)
-                return self.perform(step, goal, package, postcondition, defaults=defaults, hints=hints, force=force, risk=risk, before_action=before_action)
+                return self.perform(step, goal, package, postcondition, defaults=defaults, hints=hints, force=force, risk=risk, before_action=before_action, extend_if=extend_if)
             if recipe.get("explore") or recipe.get("transient") or (self.state.get("exploration") and "actions" in recipe):
                 if risk == "send":
                     raise LocateError("发送步骤不允许探索")
@@ -894,7 +975,16 @@ class StepEngine:
                     if action["type"] == "tap" or "target" in action:
                         point = locate(action["target"], observation, self.store.assets)
                     action_before = observation
-                    self.state["inflight"] = {"step": step, "risk": risk, "before": time.time()}
+                    inflight_info = {"step": step, "risk": risk, "before": time.time()}
+                    if risk == "toggle":
+                        snap = self._save_toggle_before_snapshot(observation)
+                        if snap:
+                            inflight_info.update(
+                                before_snapshot=snap,
+                                package=observation.package,
+                                physical_size=list(observation.physical_size),
+                            )
+                    self.state["inflight"] = inflight_info
                     self.save()
                     if before_action is not None and action_index == 0:
                         before_action()
@@ -902,11 +992,23 @@ class StepEngine:
                     self._act(action, observation, package, exploration=source in {"agent", "saved", "candidate"} and risk != "send")
                     time.sleep(.35)
                 deadline = time.monotonic() + 12
+                deadline_extended = False
                 while True:
                     observation = self.observe()
                     if observation.package == package and postcondition(observation):
                         break
                     if time.monotonic() >= deadline:
+                        if not deadline_extended and callable(extend_if) and observation.package == package:
+                            try:
+                                should_extend = bool(extend_if(observation))
+                            except Exception:
+                                should_extend = False
+                            if should_extend:
+                                deadline_extended = True
+                                deadline = time.monotonic() + 12
+                                self.log("step_wait_extended", step=step)
+                                time.sleep(.25)
+                                continue
                         raise LocateError("动作后目标页面/状态未通过验证")
                     time.sleep(.25)
                 deferred = source not in {"saved", "builtin"} and step.startswith("capture.")
@@ -923,7 +1025,7 @@ class StepEngine:
                     request = read_json(request_file)
                     request.update(status="candidate" if deferred else "verified", finished_at=time.time())
                     write_json(request_file, request)
-                self.state.pop("inflight", None)
+                self._clear_inflight()
                 self.state.pop("pending_request", None)
                 if source == "candidate" and not deferred:
                     self.state.get("flow_candidates", {}).pop(step, None)
@@ -936,7 +1038,7 @@ class StepEngine:
                 raise
             except (LocateError, RuntimeError, OSError) as error:
                 if not action_dispatched or risk == "tap":
-                    self.state.pop("inflight", None)
+                    self._clear_inflight()
                 self.log("step_failed", step=step, source=source, error=str(error))
                 if source == "saved":
                     self.store.invalidate(package, step, str(error), learned["revision"], rule_context.version)
@@ -950,15 +1052,30 @@ class StepEngine:
                 if risk == "toggle" and action_before is not None:
                     w, h = action_before.physical_size
                     region = [0, h * .10, w, h * .88]
-                    if (observation.package == action_before.package and observation.physical_size == action_before.physical_size
-                            and stable(crop(action_before.png, region), crop(observation.png, region))):
+                    same_frame = (
+                        observation.package == action_before.package
+                        and observation.physical_size == action_before.physical_size
+                    )
+                    inert = same_frame and stable(crop(action_before.png, region), crop(observation.png, region))
+                    if not inert and same_frame and callable(getattr(self.device, "_observe_once", None)):
+                        # Allow transient tap ripples / toasts to settle before locking uncertain_action.
+                        time.sleep(.35)
+                        observation = self.observe()
+                        same_frame = (
+                            observation.package == action_before.package
+                            and observation.physical_size == action_before.physical_size
+                        )
+                        inert = same_frame and stable(crop(action_before.png, region), crop(observation.png, region))
+                    if inert:
                         # A full verification timeout with an unchanged panel proves this target was inert.
-                        self.state.pop("inflight", None)
+                        self._clear_inflight()
                         self.save()
                         self.log("toggle_no_effect_confirmed", step=step)
                 if risk in {"send", "toggle"} and self.state.get("inflight", {}).get("step") == step:
                     self._request(step, goal, observation, hints, "动作可能已执行，仅允许只读确认，不重放", uncertain_send=risk == "send", uncertain_action=risk == "toggle")
-                if source in {"saved", "candidate"} and observation.package == package and not self.state.get("inflight") and not self.state.get("exploration"):
+                if (source in {"saved", "candidate", "builtin"} and auto_attempts < max_auto_attempts
+                        and risk != "send" and observation.package == package
+                        and not self.state.get("inflight") and not self.state.get("exploration")):
                     recipe, source, learned, request_file = pick_candidate(observation)
                 else:
                     recipe = None

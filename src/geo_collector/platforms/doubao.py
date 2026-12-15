@@ -238,11 +238,21 @@ def reference_title_node(observation):
     if observation.package != PACKAGE:
         return None
     node = _by_id(observation, "tv_reference_title")
-    if node is None:
-        return None
-    text = str(node.get("text") or "").strip()
-    if _REF_TITLE_RE.fullmatch(text):
-        return node
+    if node is not None:
+        text = str(node.get("text") or "").strip()
+        if _REF_TITLE_RE.fullmatch(text):
+            return node
+    # Fallback when Doubao renames tv_reference_title: scan visible TextViews inside message_list.
+    msg_list = message_list_node(observation)
+    bounds_guard = msg_list["bounds"] if msg_list is not None else None
+    for cand in nodes(observation):
+        if cand.get("class_name", "").endswith("EditText"):
+            continue
+        if bounds_guard is not None and not _inside_vertical(bounds_guard, cand["bounds"]):
+            continue
+        text = str(cand.get("text") or "").strip()
+        if text and _REF_TITLE_RE.fullmatch(text):
+            return cand
     return None
 
 
@@ -578,6 +588,13 @@ def citation_state(observation, viewport, expected=None):
         return {"present": False, "expanded": False, "header": None}
     header_text = str(title_node.get("text") or "").strip()
     canonical = exact(header_text)
+    pw, ph = observation.physical_size
+    region = [
+        round(max(0.0, box[0] / pw - 0.04), 4),
+        round(max(0.0, box[1] / ph - 0.02), 4),
+        round(min(1.0, box[2] / pw + 0.04), 4),
+        round(min(1.0, box[3] / ph + 0.02), 4),
+    ] if pw > 0 and ph > 0 else None
     rows = reference_rows_visible(observation, viewport)
     expanded = (
         bool(rows)
@@ -588,7 +605,12 @@ def citation_state(observation, viewport, expected=None):
         "present": True,
         "expanded": bool(expanded),
         "mode": "inline",
-        "header": {"text": header_text, "bounds": tuple(box), "canonical": canonical},
+        "header": {
+            "text": header_text,
+            "bounds": tuple(box),
+            "canonical": canonical,
+            **({"region": region} if region is not None else {}),
+        },
         "method": "doubao_reference_nodes",
     }
 
@@ -596,11 +618,21 @@ def citation_state(observation, viewport, expected=None):
 def citation_expand_spec(state):
     if state.get("method") != "doubao_reference_nodes":
         return None
-    defaults = (
-        {"actions": [{"type": "tap", "target": {"kind": "node", "attr": "resource_id", "value": f"{PACKAGE}:id/ll_reference_title"}}]},
-        {"actions": [{"type": "tap", "target": {"kind": "node", "attr": "resource_id", "value": f"{PACKAGE}:id/tv_reference_title"}}]},
-    )
-    return defaults, (r"参考\s*\d+\s*篇资料",)
+    header = state.get("header") or {}
+    region = header.get("region")
+    text = str(header.get("text") or "").strip()
+    defaults = []
+    if region is not None:
+        defaults.append({"actions": [{"type": "tap", "target": {"kind": "node", "attr": "resource_id", "value": f"{PACKAGE}:id/ll_reference_title", "region": region}}]})
+        defaults.append({"actions": [{"type": "tap", "target": {"kind": "node", "attr": "resource_id", "value": f"{PACKAGE}:id/tv_reference_title", "region": region}}]})
+        if text:
+            defaults.append({"actions": [{"type": "tap", "target": {"kind": "node", "attr": "text", "value": text, "region": region}}]})
+        defaults.append({"actions": [{"type": "tap", "target": {"kind": "ocr", "pattern": r"参考\s*\d+\s*篇资料", "region": region}}]})
+    defaults.append({"actions": [{"type": "tap", "target": {"kind": "node", "attr": "resource_id", "value": f"{PACKAGE}:id/ll_reference_title"}}]})
+    defaults.append({"actions": [{"type": "tap", "target": {"kind": "node", "attr": "resource_id", "value": f"{PACKAGE}:id/tv_reference_title"}}]})
+    if text:
+        defaults.append({"actions": [{"type": "tap", "target": {"kind": "node", "attr": "text", "value": text}}]})
+    return tuple(defaults), (r"参考\s*\d+\s*篇资料",)
 
 
 def citation_sheet_close_spec():

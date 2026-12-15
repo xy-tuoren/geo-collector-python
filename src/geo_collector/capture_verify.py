@@ -5,7 +5,7 @@ from pathlib import Path
 
 from PIL import Image
 
-from .capture_state import _citation_detail_valid, answer_viewport, direct_question_bubble
+from .capture_state import _citation_detail_error, _citation_detail_loading, _citation_detail_valid, answer_viewport, direct_question_bubble
 from .carousels import verify_carousels
 from .images import CaptureError, _image, compose_images, crop, image_size, match_overlap, match_product_overlap, stable
 from .recovery import load_observation
@@ -112,7 +112,7 @@ def verify_capture_images(result, debug, delivery, *, match_overlap_fn=None, mat
             items = citation_details.get("items")
             cd_paths = citation_details.get("image_paths")
             if (not isinstance(items, list) or not items or not isinstance(cd_paths, list)
-                    or len(items) != len(cd_paths) or len(set(cd_paths)) != len(cd_paths)):
+                    or len(cd_paths) < len(items) or len(set(cd_paths)) != len(cd_paths)):
                 raise CaptureError("参考文献详情图片清单不完整或重复")
             expected_count = citation_details.get("expected_count", 0)
             if type(expected_count) is not int or (expected_count > 0 and len(items) < expected_count):
@@ -121,19 +121,36 @@ def verify_capture_images(result, debug, delivery, *, match_overlap_fn=None, mat
                 raise CaptureError("参考文献详情图片清单不属于本题或与其他图片重复")
             from .platforms import douyin_direct
             expected_pkg = douyin_direct.PACKAGE if (debug.parent.name == "douyin-direct" or result.get("entry") == "douyin-direct") else None
-            for seq, (item, out_path) in enumerate(zip(items, cd_paths), 1):
+            expected_cd_paths = []
+            for seq, item in enumerate(items, 1):
                 if not isinstance(item, dict) or not isinstance(item.get("observation"), str):
                     raise CaptureError("参考文献详情观察路径缺失")
                 obs_dir = Path(item["observation"]).resolve()
-                output = Path(out_path).resolve()
-                if (not obs_dir.is_relative_to(debug) or output != delivery / f"回答_参考文献_{seq:03d}.png"
-                        or item.get("image_path") != str(output)):
+                output = delivery / f"回答_参考文献_{seq:03d}.png"
+                if not obs_dir.is_relative_to(debug) or item.get("image_path") != str(output):
                     raise CaptureError("参考文献详情证据或交付路径无效")
                 detail_obs = load_observation(obs_dir)
-                if output.read_bytes() != detail_obs.png:
+                if not output.is_file() or output.read_bytes() != detail_obs.png:
                     raise CaptureError("参考文献详情交付截图与原始观察不一致")
                 if not _citation_detail_valid(detail_obs, item.get("list_title", ""), expected_pkg or detail_obs.package):
                     raise CaptureError("参考文献详情原始观察未通过有效内容检查")
+                expected_cd_paths.append(str(output))
+                if item.get("bottom_observation") is not None:
+                    if not isinstance(item["bottom_observation"], str):
+                        raise CaptureError("参考文献详情底部观察路径无效")
+                    bottom_dir = Path(item["bottom_observation"]).resolve()
+                    bottom_out = delivery / f"回答_参考文献_{seq:03d}_底部.png"
+                    if not bottom_dir.is_relative_to(debug) or item.get("bottom_image_path") != str(bottom_out):
+                        raise CaptureError("参考文献详情底部证据或交付路径无效")
+                    bottom_obs = load_observation(bottom_dir)
+                    if not bottom_out.is_file() or bottom_out.read_bytes() != bottom_obs.png:
+                        raise CaptureError("参考文献详情底部交付截图与原始观察不一致")
+                    if (bottom_obs.package != (expected_pkg or detail_obs.package)
+                            or _citation_detail_error(bottom_obs) or _citation_detail_loading(bottom_obs)):
+                        raise CaptureError("参考文献详情底部原始观察未通过有效内容检查")
+                    expected_cd_paths.append(str(bottom_out))
+            if cd_paths != expected_cd_paths:
+                raise CaptureError("参考文献详情图片清单与已验证条目不匹配")
             citation_detail_paths = list(cd_paths)
     if result.get("question_visible") is False:
         target = result.get("answer_start", {})

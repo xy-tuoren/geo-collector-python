@@ -17,7 +17,7 @@ def candidate_plan(request, observation, candidate, role):
     inventory = {key: getattr(observation, key) for key in ('package', 'logical_size', 'physical_size', 'nodes', 'texts')}
     targets, candidates, _ = scene_candidates(request, inventory, limit=48)
     allowed = set(request.get('allowed_resolutions') or [])
-    if request.get('uncertain_send') or request.get('uncertain_action'):
+    if request.get('uncertain_send') or (request.get('uncertain_action') and not role):
         raise ValueError('未确认动作只允许只读恢复')
     if role:
         if 'repair.perception' not in allowed:
