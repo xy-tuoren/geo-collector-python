@@ -80,37 +80,46 @@ def center_ai_tab_defaults(observation) -> list[dict]:
     """Semantic defaults targeting the bottom-center 文心助手 tab inside android:id/tabs."""
     if observation.package != PACKAGE:
         return []
+    if not is_main_tabs_visible(observation):
+        return [{"actions": [{"type": "back"}]}]
     lw, lh = observation.logical_size
     vis = nodes(observation)
-    # Primary: clickable FrameLayout in the center slot of bottom TabWidget (between 视频 and 健康).
+    tabs_box = next(
+        (n["bounds"] for n in vis if n.get("resource_id") == "android:id/tabs" and n["bounds"][1] >= lh * 0.85),
+        None,
+    )
+    # Primary: clickable FrameLayout strictly in the center slot (44%..56% width, never touching 视频 20..40% or 健康 60..80%).
     candidates = []
     for node in vis:
         b = node["bounds"]
         if b[1] < lh * 0.88 or b[3] > lh:
             continue
+        if tabs_box is not None and (b[0] < tabs_box[0] or b[2] > tabs_box[2] or b[1] < tabs_box[1]):
+            continue
+        w = b[2] - b[0]
+        if w > lw * 0.26:
+            continue
         cx = (b[0] + b[2]) / 2
-        if not (lw * 0.36 <= cx <= lw * 0.64):
+        if not (lw * 0.44 <= cx <= lw * 0.56):
             continue
         cls = str(node.get("class_name") or "")
         if cls == "android.widget.FrameLayout" and node.get("clickable"):
-            candidates.append((b[2] - b[0], cls, b))
-        elif cls == "android.widget.ImageView":
-            candidates.append((b[2] - b[0], cls, b))
-    defaults = []
-    for _, cls, b in sorted(candidates, key=lambda item: item[0]):
+            candidates.append((0, abs(cx - lw * 0.5), cls, b))
+        elif cls == "android.widget.ImageView" and w >= lw * 0.05:
+            candidates.append((1, abs(cx - lw * 0.5), cls, b))
+    defaults = [{
+        "actions": [{
+            "type": "tap",
+            "target": {"kind": "node", "attr": "resource_id", "value": "android:id/tabs", "offset": [0.5, 0.5]},
+        }]
+    }]
+    for _, _, cls, b in sorted(candidates, key=lambda item: (item[0], item[1])):
         defaults.append({
             "actions": [{
                 "type": "tap",
                 "target": {"kind": "node", "attr": "class_name", "value": cls, "region": tight_region(b, (lw, lh), pad=0.005)},
             }]
         })
-    # Fallback: fixed semantic region centered on TabWidget
-    defaults.append({
-        "actions": [{
-            "type": "tap",
-            "target": {"kind": "node", "attr": "resource_id", "value": "android:id/tabs", "offset": [0.5, 0.5]},
-        }]
-    })
     return defaults
 
 
@@ -195,14 +204,21 @@ def reuse_foreground(engine, package: str = PACKAGE) -> bool:
 
 def ensure_main_tabs(engine, package: str = PACKAGE) -> None:
     """Close any open chat/subpage until Baidu MainActivity bottom tabs are visible."""
+    import time
     from ..device import DeviceError
-    current = engine.observe()
+    current = dismiss_update_installer(engine, engine.observe(), package)
     if current.package != package or is_main_tabs_visible(current):
         return
+    if "MainActivity" in str(current.activity or ""):
+        for _ in range(4):
+            time.sleep(0.5)
+            current = dismiss_update_installer(engine, engine.observe(), package)
+            if is_main_tabs_visible(current):
+                return
     for _ in range(5):
         if current.package != package:
             engine.device.launch(package, restart=False)
-            current = engine.observe()
+            current = dismiss_update_installer(engine, engine.observe(), package)
             if is_main_tabs_visible(current):
                 return
         try:
@@ -222,10 +238,15 @@ def ensure_main_tabs(engine, package: str = PACKAGE) -> None:
                 engine.device.press("back", expected_package=package)
         except DeviceError:
             pass
-        current = engine.observe()
+        current = dismiss_update_installer(engine, engine.observe(), package)
         if is_main_tabs_visible(current):
             return
     engine.device.launch(package, restart=True)
+    for _ in range(6):
+        time.sleep(0.5)
+        current = dismiss_update_installer(engine, engine.observe(), package)
+        if is_main_tabs_visible(current):
+            return
 
 
 def match_question_node(observation, expected, viewport, content_top, mask, bubble_ocr_fn, method_prefix: str):

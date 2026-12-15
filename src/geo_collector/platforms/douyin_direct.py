@@ -122,13 +122,13 @@ def _host(observation):
 
 
 def _shell(observation):
-    if (not _host(observation) or ("MiniAppHostActivity" not in observation.activity and not role_nodes(observation, "answer_page"))
+    if (not _host(observation) or (not douyin.is_miniapp_activity(observation.activity) and not role_nodes(observation, "answer_page"))
             or edit(observation, "douyin")):
         return None
     w, h = observation.logical_size
     closes = [item for item in _labels(observation) if item["label"].casefold() in {"关闭", "close"}
               and item["bounds"][0] > w * .8 and 0 < item["bounds"][1] < item["bounds"][3] < h * .13
-              and w * .04 <= item["bounds"][2] - item["bounds"][0] <= w * .16]
+              and w * .025 <= item["bounds"][2] - item["bounds"][0] <= w * .16]
     return closes[0] if len(closes) == 1 else None
 
 
@@ -452,7 +452,19 @@ def _new_session_defaults(observation):
         return [_target(labels[0], observation.logical_size)]
     close, brand = chat["close"]["bounds"], chat["brand"]["bounds"]
     button_width = close[2] - close[0]
-    point = (close[0] - button_width * 3.125, (close[1] + close[3]) / 2)
+    if button_width >= w * .065:
+        point_x = close[0] - button_width * 3.125
+    else:
+        close_cx = (close[0] + close[2]) / 2
+        mores = [
+            v for v in _labels(observation)
+            if v["label"].casefold() in {"更多", "morebutton"}
+            and w * .72 < v["bounds"][0] < close[0]
+            and 0 < v["bounds"][1] < v["bounds"][3] < h * .13
+        ]
+        slot = (close_cx - (mores[0]["bounds"][0] + mores[0]["bounds"][2]) / 2) if len(mores) == 1 else w * .097
+        point_x = close_cx - slot * 3.625
+    point = (point_x, (close[1] + close[3]) / 2)
     if not max(brand[2], w * .48) < point[0] < w * .69:
         return []
     candidate = _target(chat["brand"], observation.logical_size, point)

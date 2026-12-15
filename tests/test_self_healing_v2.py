@@ -482,3 +482,111 @@ def test_conditional_step_request_superseded_by_progress(tmp_path):
     assert read_json(req_uncertain)["status"] == "pending"
 
 
+def test_real_device_stress_fixes_kmp_miniapp_reading_order_baidu_tabs_and_home_recover(tmp_path):
+    """Regression tests for the 4 production edge cases caught during the 20-task real-device stress run."""
+    from geo_collector.capture_state import _sort_reading_order
+    from geo_collector.platforms import baidu_common, douyin, douyin_direct, toutiao
+
+    # 1) ByteDance KMP MiniApp activity + 39px inner 'close' glyph + new_session offset
+    kmp_act = "com.bytedance.kmp.open_platform.kmp_miniapp_business_impl.process.container.MiniAppChildProcessMultiInsActivity0"
+    assert douyin.is_miniapp_activity(kmp_act) is True
+    kmp_nodes = [
+        {"package": douyin.PACKAGE, "class_name": "android.widget.FrameLayout", "bounds": [0, 0, 1080, 2400], "text": "", "description": ""},
+        {"package": douyin.PACKAGE, "class_name": "android.view.View", "bounds": [876, 163, 926, 174], "text": "", "description": "more button"},
+        {"package": douyin.PACKAGE, "class_name": "android.view.View", "bounds": [986, 149, 1025, 188], "text": "", "description": "close"},
+        {"package": douyin.PACKAGE, "class_name": "android.widget.EditText", "bounds": [40, 2120, 1040, 2240], "text": "发送消息", "description": ""},
+    ]
+    kmp_texts = [
+        {"text": "小荷AI医生", "confidence": 0.99, "bounds": [127, 140, 364, 192]},
+    ]
+    kmp_obs = Observation(
+        _png(Image.new("RGB", (1080, 2400), "white")),
+        '<hierarchy><node class="android.widget.EditText" bounds="[40,2120][1040,2240]" hint="发送消息" password="false"/></hierarchy>',
+        douyin.PACKAGE,
+        kmp_act,
+        (1080, 2400),
+        (1080, 2400),
+        "32.9.0",
+        nodes=kmp_nodes,
+        texts=kmp_texts,
+    )
+    assert douyin.miniapp_ready(kmp_obs) is True
+    assert douyin_direct._shell(kmp_obs) is not None
+    ns_defs = douyin_direct._new_session_defaults(kmp_obs)
+    assert len(ns_defs) == 1
+    assert toutiao.search_results_ready(kmp_obs, "测试") is False
+
+    # 2) 2D reading-order grouping when '(III)' y1 sits 5px lower than surrounding Chinese text on the same line
+    split_row = [
+        {"text": "口服补液盐散", "confidence": 0.99, "bounds": (183, 502, 471, 566)},
+        {"text": "能和蒙脱石散一起吃", "confidence": 0.95, "bounds": (583, 502, 1012, 565)},
+        {"text": "(III)", "confidence": 0.89, "bounds": (487, 507, 564, 560)},
+        {"text": "吗？", "confidence": 0.85, "bounds": (184, 580, 260, 632)},
+    ]
+    ordered = _sort_reading_order(split_row)
+    assert "".join(x["text"] for x in ordered) == "口服补液盐散(III)能和蒙脱石散一起吃吗？"
+
+    # 3) Baidu center_ai_tab_defaults returns back on VideoTabActivity and dead-center TabWidget first on MainActivity
+    video_obs = Observation(
+        _png(Image.new("RGB", (1080, 2400), "white")),
+        "<hierarchy/>",
+        baidu_common.PACKAGE,
+        "com.baidu.searchbox.video.feedflow.tab.VideoTabActivity",
+        (1080, 2400),
+        (1080, 2400),
+        "15.87.0",
+        nodes=[{"package": baidu_common.PACKAGE, "class_name": "android.widget.TextView", "text": "选集", "description": "", "bounds": [200, 2200, 500, 2320]}],
+        texts=[],
+    )
+    assert baidu_common.center_ai_tab_defaults(video_obs) == [{"actions": [{"type": "back"}]}]
+
+    main_obs = Observation(
+        _png(Image.new("RGB", (1080, 2400), "white")),
+        "<hierarchy/>",
+        baidu_common.PACKAGE,
+        "com.baidu.searchbox.MainActivity",
+        (1080, 2400),
+        (1080, 2400),
+        "15.87.0",
+        nodes=[
+            {"package": baidu_common.PACKAGE, "resource_id": "android:id/tabs", "class_name": "android.widget.TabWidget", "text": "", "description": "", "bounds": [0, 2200, 1080, 2360]},
+            {"package": baidu_common.PACKAGE, "class_name": "android.widget.ImageView", "text": "", "description": "", "bounds": [390, 2205, 425, 2235]},
+        ],
+        texts=[],
+    )
+    first_tab_def = baidu_common.center_ai_tab_defaults(main_obs)[0]
+    assert first_tab_def["actions"][0]["target"]["value"] == "android:id/tabs"
+    assert first_tab_def["actions"][0]["target"]["offset"] == [0.5, 0.5]
+
+    # 4) recover_current('retry-current') warm-launches target package when phone fell back to launcher
+    run_dir = tmp_path / "home_recover"
+    (run_dir / "调试产物").mkdir(parents=True)
+    req_file = run_dir / "调试产物" / "repairs" / "r_home" / "request.json"
+    write_json(req_file, {"step": "capture.review", "entry": "baidu-wenxin", "question_index": 2, "status": "pending"})
+    rec_state = {
+        "serial": "dev-1",
+        "mode": "batch",
+        "entry": "baidu-wenxin",
+        "index": 2,
+        "phase": "capture",
+        "pending_request": str(req_file),
+        "tasks": [{"entry": "baidu-wenxin", "index": 2, "text": "肝性脑病", "status": "needs_repair", "phase": "capture"}],
+    }
+    launched = []
+
+    class LauncherPhone:
+        serial = "dev-1"
+        pkg = "com.miui.home"
+
+        def launch(self, package, restart=False):
+            launched.append((package, restart))
+            self.pkg = package
+
+        def observe(self, ocr=True):
+            return Observation(_png(Image.new("RGB", (540, 1200), "white")), "<hierarchy/>", self.pkg, "Act", (540, 1200), (540, 1200), "1.0", [], [])
+
+    recover_current(LauncherPhone(), RuleStore(tmp_path / "rules"), run_dir, rec_state, "retry-current", "桌面热唤醒")
+    assert launched == [(baidu_common.PACKAGE, False)]
+    assert rec_state["status"] == "running"
+
+

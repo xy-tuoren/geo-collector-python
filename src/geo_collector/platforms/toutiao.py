@@ -56,7 +56,7 @@ def _overlap(a, b):
 
 def search_results_ready(observation, question):
     editor = edit(observation, ID)
-    if observation.package != PACKAGE or not editor or editor.get("text", "") != question or "MiniAppHostActivity" in observation.activity:
+    if observation.package != PACKAGE or not editor or editor.get("text", "") != question or "miniapp" in (observation.activity or "").lower():
         return False
     if editor.get("focused"):
         return False
@@ -146,7 +146,7 @@ def answer_ready(observation):
               and any(re.fullmatch(r"返回(?:[，,]按钮)?", node.get("description") or node.get("text") or "") and node.get("clickable")
                       and node["bounds"][2] <= width * .2 and node["bounds"][3] <= height * .12 for node in visible)
               and any(row["text"].startswith("AI生成非医疗诊断") and row["bounds"][3] <= height * .2 for row in _labels(observation)))
-    if not ("MiniAppHostActivity" in observation.activity or role_nodes(observation, "answer_page") or legacy):
+    if not ("miniapp" in (observation.activity or "").lower() or role_nodes(observation, "answer_page") or legacy):
         return False
     if drawer_state(observation) is not None:
         return True

@@ -293,7 +293,11 @@ def recover_current(device, store, run_dir, state, action, reason):
     engine = StepEngine(device, store, run_dir, state)
     observation = engine.observe()
     if observation.package != package:
-        raise DeviceError("恢复前前台应用不匹配")
+        if action in {"retry-current", "restart-app"}:
+            device.launch(package, restart=False)
+            observation = engine.observe()
+        if action != "restart-app" and observation.package != package:
+            raise DeviceError("恢复前前台应用不匹配")
     if action == "recapture-body":
         body = state.get("body_resume") or {}
         is_direct = task["entry"] == "douyin-direct"

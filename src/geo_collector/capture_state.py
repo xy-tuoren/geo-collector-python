@@ -1,7 +1,10 @@
 """Stateless capture scene detectors, viewport resolvers, and platform hook dispatch."""
 from __future__ import annotations
 
+from collections import OrderedDict
 from difflib import SequenceMatcher
+import hashlib
+import logging
 import re
 import unicodedata
 import xml.etree.ElementTree as ET
@@ -131,6 +134,32 @@ def _ocr(observation):
     return [line for line in observation.texts if line.get("confidence", 0) >= .78]
 
 
+def _sort_reading_order(lines: list[dict]) -> list[dict]:
+    """Group OCR boxes into visual text rows before sorting left-to-right within each row."""
+    if len(lines) <= 1:
+        return lines
+    by_cy = sorted(lines, key=lambda item: ((item["bounds"][1] + item["bounds"][3]) / 2, item["bounds"][0]))
+    rows: list[list[dict]] = []
+    for item in by_cy:
+        b = item["bounds"]
+        cy = (b[1] + b[3]) / 2
+        ih = max(1, b[3] - b[1])
+        if rows:
+            prev_top = min(x["bounds"][1] for x in rows[-1])
+            prev_bot = max(x["bounds"][3] for x in rows[-1])
+            prev_cy = (prev_top + prev_bot) / 2
+            prev_h = max(1, prev_bot - prev_top)
+            if abs(cy - prev_cy) <= min(ih, prev_h) * 0.60:
+                rows[-1].append(item)
+                continue
+        rows.append([item])
+    ordered: list[dict] = []
+    for row in rows:
+        row.sort(key=lambda item: item["bounds"][0])
+        ordered.extend(row)
+    return ordered
+
+
 def _bubble_ocr(observation, box):
     """Lines inside a verified coloured bubble; include wrapped tails lowered by dashed entity underlines."""
     lines = [
@@ -141,8 +170,84 @@ def _bubble_ocr(observation, box):
     ]
     if not any(line.get("confidence", 0) >= .78 for line in lines):
         return []
-    lines.sort(key=lambda line: (line["bounds"][1], line["bounds"][0]))
-    return lines
+    return _sort_reading_order(lines)
+
+
+_ROI_OCR_ENGINE = None
+_ROI_OCR_CACHE: OrderedDict[tuple, list[dict]] = OrderedDict()
+
+
+def _roi_bubble_ocr(observation, box, expected: str) -> list[dict]:
+    """Re-run RapidOCR at native 1:1 pixel resolution on a verified bubble ROI when
+    full-screen downscaled OCR near-missed fine glyphs (e.g. 'Ⅲ' aliased to 'II')."""
+    global _ROI_OCR_ENGINE
+    if not observation.png or not expected:
+        return []
+    coarse_lines = _bubble_ocr(observation, box)
+    coarse_text = _exact_question("".join(_label(line) for line in coarse_lines))
+    if not coarse_text or SequenceMatcher(None, coarse_text, expected).ratio() < 0.55:
+        return []
+    pw, ph = observation.physical_size
+    key = (hashlib.blake2b(observation.png, digest_size=16).digest(), tuple(map(int, box)), expected)
+    if key in _ROI_OCR_CACHE:
+        _ROI_OCR_CACHE.move_to_end(key)
+        return _ROI_OCR_CACHE[key]
+    best_lines: list[dict] = []
+    try:
+        from PIL import Image
+        if _ROI_OCR_ENGINE is None:
+            from rapidocr import RapidOCR
+            from rapidocr.utils.log import logger
+            from .device import rapidocr_params
+            logger.setLevel(logging.WARNING)
+            for handler in logger.handlers:
+                handler.setLevel(logging.WARNING)
+            try:
+                _ROI_OCR_ENGINE = RapidOCR(params=rapidocr_params())
+            except TypeError:
+                _ROI_OCR_ENGINE = RapidOCR()
+        src_img = _image(observation.png)
+        for pad, scale in ((8, 1), (20, 1), (8, 3)):
+            cl = max(0, int(box[0]) - pad)
+            ct = max(0, int(box[1]) - pad)
+            cr = min(pw, int(box[2]) + pad)
+            cb = min(ph, int(box[3]) + pad)
+            rw, rh = cr - cl, cb - ct
+            if rw < 24 or rh < 16:
+                continue
+            cropped = src_img.crop((cl, ct, cr, cb))
+            if scale > 1:
+                cropped = cropped.resize((rw * scale, rh * scale), Image.Resampling.BICUBIC)
+            roi_arr = np.asarray(cropped, dtype=np.uint8)
+            result = _ROI_OCR_ENGINE(roi_arr, use_det=True, use_cls=False, use_rec=True, text_score=0.5)
+            boxes, texts, scores = (getattr(result, k, None) for k in ("boxes", "txts", "scores"))
+            lines: list[dict] = []
+            if boxes is not None and texts is not None and scores is not None and len(boxes) == len(texts) == len(scores):
+                for rbox, text, score in zip(boxes, texts, scores):
+                    conf = float(score)
+                    if conf < 0.65:
+                        continue
+                    coords = [(float(pt[0]) / scale, float(pt[1]) / scale) for pt in rbox]
+                    xs, ys = zip(*coords)
+                    lb = (
+                        cl + max(0, int(min(xs))),
+                        ct + max(0, int(min(ys))),
+                        cl + min(rw, int(np.ceil(max(xs)))),
+                        ct + min(rh, int(np.ceil(max(ys)))),
+                    )
+                    if lb[0] < lb[2] and lb[1] < lb[3]:
+                        lines.append({"text": str(text), "confidence": conf, "bounds": lb})
+            if any(line.get("confidence", 0) >= 0.78 for line in lines):
+                lines = _sort_reading_order(lines)
+                best_lines = lines
+                if _exact_question("".join(_label(line) for line in lines)) == expected:
+                    break
+    except Exception:
+        best_lines = []
+    _ROI_OCR_CACHE[key] = best_lines
+    while len(_ROI_OCR_CACHE) > 32:
+        _ROI_OCR_CACHE.popitem(last=False)
+    return best_lines
 
 
 def answer_viewport(observation):
@@ -286,6 +391,9 @@ def question_bubble(observation, question, viewport):
             continue
         lines = _bubble_ocr(observation, box)
         text = "".join(_label(line) for line in lines)
+        if _exact_question(text) != expected:
+            lines = _roi_bubble_ocr(observation, box, expected) or lines
+            text = "".join(_label(line) for line in lines)
         if _exact_question(text) == expected:
             return {"bounds": tuple(map(int, box)), "text_bounds": tuple(map(int, box)), "method": "learned_question_role_and_exact_ocr"}
     rgb = np.asarray(_image(observation.png), dtype=np.int16)
@@ -312,6 +420,8 @@ def question_bubble(observation, question, viewport):
         if area[start:end, xx.min():xx.max() + 1].mean() < .58:
             continue
         lines = _bubble_ocr(observation, box)
+        if _exact_question("".join(_label(line) for line in lines)) != expected:
+            lines = _roi_bubble_ocr(observation, box, expected) or lines
         if _exact_question("".join(_label(line) for line in lines)) == expected:
             return {"bounds": box, "text_bounds": (min(line["bounds"][0] for line in lines), min(line["bounds"][1] for line in lines), max(line["bounds"][2] for line in lines), max(line["bounds"][3] for line in lines)), "method": "exact_ocr_and_coloured_bubble"}
     return None
@@ -388,7 +498,21 @@ def direct_question_bubble(observation, question, viewport):
         raise CaptureError("最新新会话分界之后没有本题气泡，不能继续进入旧会话")
     if not candidate or not candidate["complete"]:
         return None
-    if _exact_question(candidate["text"]) != _exact_question(question):
+    expected = _exact_question(question)
+    if _exact_question(candidate["text"]) != expected:
+        roi_lines = _roi_bubble_ocr(observation, candidate["bounds"], expected)
+        if roi_lines and _exact_question("".join(_label(line) for line in roi_lines)) == expected:
+            candidate = {
+                **candidate,
+                "text": "".join(_label(line) for line in roi_lines),
+                "text_bounds": (
+                    min(line["bounds"][0] for line in roi_lines),
+                    min(line["bounds"][1] for line in roi_lines),
+                    max(line["bounds"][2] for line in roi_lines),
+                    max(line["bounds"][3] for line in roi_lines),
+                ),
+            }
+    if _exact_question(candidate["text"]) != expected:
         raise CaptureError("从最新回答末尾遇到的第一条用户问题不匹配或无法完整识别，不能跳过它查找旧同题")
     return candidate
 

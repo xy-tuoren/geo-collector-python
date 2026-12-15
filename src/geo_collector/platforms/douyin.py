@@ -23,12 +23,16 @@ ENTRY_HINTS = ["小荷AI医生", "查看全文|免费咨询|立即咨询|进入�
 ENTRY_TAGLINE = "字节跳动旗下医疗大模型应用"
 
 
+def is_miniapp_activity(activity: str | None) -> bool:
+    return "miniapp" in (activity or "").lower()
+
+
 def search_results_ready(observation, question):
     editor = edit(observation, ID)
     tabs = labels(observation) & {"综合", "视频", "用户", "直播", "图文", "商品"}
     return bool(observation.package == PACKAGE and editor
                 and exact(editor.get("text", "")) == exact(question) and len(tabs) >= 2
-                and "MiniAppHostActivity" not in observation.activity)
+                and not is_miniapp_activity(observation.activity))
 
 
 def results_loaded(observation, question):
@@ -49,7 +53,7 @@ def results_loaded(observation, question):
 def miniapp_ready(observation):
     branded = any("小荷AI医生" in value for value in labels(observation))
     return observation.package == PACKAGE and branded and (
-        "MiniAppHostActivity" in observation.activity or bool(role_nodes(observation, "answer_page")))
+        is_miniapp_activity(observation.activity) or bool(role_nodes(observation, "answer_page")))
 
 
 def _label_boxes(observation):
