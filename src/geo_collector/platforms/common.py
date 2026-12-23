@@ -64,6 +64,12 @@ def edits(observation, entry):
             node for node in nodes(observation)
             if node.get("package") == "com.baidu.searchbox" and node.get("class_name", "").endswith("EditText")
         ]
+    if entry == "kimi":
+        return [
+            node for node in nodes(observation)
+            if node.get("package") in ("", "com.moonshot.kimichat")
+            and node.get("class_name", "").endswith("EditText")
+        ]
     return [node for node in nodes(observation) if node.get("class_name", "").endswith("EditText")]
 
 

@@ -50,7 +50,7 @@ def test_entries_query_never_initializes_a_device(monkeypatch):
     monkeypatch.setattr(device, "Device", lambda **kwargs: pytest.fail("entries is offline"))
     result = cli.execute(cli.parser().parse_args(["entries"]))
     assert {item["id"] for item in result["entries"]} == {
-        "xiaohe", "doubao", "qianwen", "douyin", "toutiao", "douyin-direct", "baidu-wenxin", "baidu-health",
+        "xiaohe", "doubao", "qianwen", "kimi", "douyin", "toutiao", "douyin-direct", "baidu-wenxin", "baidu-health",
     }
     assert sum(item["default_selected"] for item in result["entries"]) == 2
 

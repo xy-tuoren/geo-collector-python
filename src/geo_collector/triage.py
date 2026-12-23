@@ -33,6 +33,7 @@ _SYSTEM_PACKAGES = {
 }
 _TRANSIENT_ENV = re.compile(
     r"-10009|网络(?:错误|异常|不给力|连接失败|不可用)|加载失败|请稍后重试|暂无网络|服务器开小差|请求超时|连接超时"
+    r"|和\s*Kimi\s*聊天的人太多了|订阅会员可进入优先队列|当前(?:排队|访问|使用)人数过多"
 )
 _RETRY_BUTTON = re.compile(r"^(?:点击|请|重新|刷新)?重试$|^重新加载$|^点击刷新$")
 _DETECTOR_HINT = re.compile(r"接缝|原图像素|药图|药品图片|初始首项|视口|布局容器|缺页|未通过完整性")
@@ -92,6 +93,8 @@ def classify_failure(request: dict, observation: dict, candidates: list[dict] | 
     transient_signals: list[str] = []
     if step.endswith(".results_ready"):
         transient_signals.append("step:results_ready")
+    if _TRANSIENT_ENV.search(reason):
+        transient_signals.append(f"reason:{reason[:24]}")
     for label in short_labels:
         if _TRANSIENT_ENV.search(label):
             transient_signals.append(f"env:{label[:24]}")

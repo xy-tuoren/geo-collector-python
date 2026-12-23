@@ -582,7 +582,8 @@ class AnswerCapture:
                                      "question_visible": False, "source_observation": str(source),
                                      "top_observations": top_observations[-3:]}
                 raise CaptureError("已到历史会话顶部但未找到本题完整问题气泡")
-            top_observations.append(self._save("top-search", current))
+            if getattr(self, "attempt", None) is not None:
+                top_observations.append(self._save("top-search", current))
             fragment = latest_user_bubble(current, self.viewport) if direct else None
             direction = "down" if fragment and fragment["clipped_bottom"] else "up"
             did_swipe = False
@@ -660,7 +661,8 @@ class AnswerCapture:
                     stride = .12 if fragment else (.55 if unchanged == 0 else .43)
                     self._swipe(direction, stride, unchanged > 0, duration=.42)
                 else:
-                    self._swipe(direction, .12 if fragment else .65, unchanged > 0)
+                    stride = .12 if fragment else (.65 if source else .48)
+                    self._swipe(direction, stride, unchanged > 0, duration=.38)
             after = self._settled(navigation=use_nav)
             if direct:
                 path = self._save("latest-question-backtrack", after)
@@ -743,26 +745,51 @@ class AnswerCapture:
         last_direction = None
         saw_verified_target = False
         overshoot_count = 0
+        missing_streak = 0
+        retop_count = 0
         use_nav = bool(getattr(self._platform(), "USE_NAVIGATION_SETTLE", False))
-        for attempt in range(8):
+        for attempt in range(12):
             target = direct_question_bubble(current, question, self.viewport) if direct else question_bubble(current, question, self.viewport)
             if not target:
                 if direct and not (saw_verified_target and last_direction == "down"):
                     raise CaptureError("已核对的本次问题在首帧定位时丢失，不能继续扫描旧同题")
                 if saw_verified_target and last_direction == "down":
                     overshoot_count += 1
-                step_back = min(.22, max(.06, last_fraction * .48)) if last_direction == "down" else .10
+                missing_streak += 1
+                if (not direct and last_direction == "up" and prev_obs is not None
+                        and stable(prev_obs.png, current.png, bounds=self._stability_bounds(current, navigation=use_nav))):
+                    # Reached the very top ceiling with no bubble (e.g. tall welcome carousel pushed bubble below viewport).
+                    self._swipe("down", .35, attempt > 0, duration=.48)
+                    prev_obs, prev_ratio, last_direction = current, None, "down"
+                    last_fraction = .35
+                    missing_streak = 0
+                    current = self._settled(navigation=use_nav)
+                    continue
+                if not direct and missing_streak >= 2 and retop_count < 2:
+                    # Bubble moved far off-screen (WebView jump or fling overshoot); re-acquire with full controlled _top()
+                    # instead of burning attempts on tiny fixed upward steps.
+                    retop_count += 1
+                    self.engine.log("question_top_reacquire", attempt=attempt, missing_streak=missing_streak, retop_count=retop_count)
+                    current, _ = self._top(current, question)
+                    overshoot_count = max(overshoot_count, 1)
+                    missing_streak = 0
+                    prev_obs, prev_ratio, last_direction = None, None, None
+                    last_fraction = 0.0
+                    continue
+                step_back = min(.30, max(.08, last_fraction * .55)) if last_direction == "down" else .25
                 self._swipe("up", step_back, attempt > 0, duration=.52 if overshoot_count else .38)
                 prev_obs, prev_ratio, last_direction = current, None, "up"
                 last_fraction = step_back
             else:
                 saw_verified_target = True
+                missing_streak = 0
                 ratio = (target["bounds"][1] - self.viewport[1]) / (self.viewport[3] - self.viewport[1])
                 if ratio <= .20:
                     return current, target
                 if (last_direction == "down" and prev_obs is not None
                         and stable(prev_obs.png, current.png, bounds=self._stability_bounds(current, navigation=use_nav))
-                        and ratio <= .65 and _answer_content_visible(current, self.viewport, question)):
+                        and ratio <= .82 and target["bounds"][3] <= self.viewport[3]
+                        and _answer_content_visible(current, self.viewport, question)):
                     self.engine.log("question_top_at_scroll_end", ratio=round(ratio, 3), attempts=attempt)
                     return current, target
                 if (overshoot_count >= 2 and ratio <= .35
@@ -776,10 +803,10 @@ class AnswerCapture:
                     damp = .55 ** overshoot_count if overshoot_count else .90
                     fraction = min(.58, max(.05, needed * gain * damp))
                 elif overshoot_count:
-                    fraction = min(.32, max(.05, needed * (.55 ** overshoot_count)))
+                    fraction = min(.30, max(.05, needed * (.55 ** overshoot_count)))
                 else:
                     fraction = min(.58, max(.07, needed * .90))
-                self._swipe("down", fraction, duration=.60 if overshoot_count else .45)
+                self._swipe("down", fraction, duration=.65 if overshoot_count else .45)
                 prev_obs, prev_ratio, last_direction = current, ratio, "down"
                 last_fraction = fraction
             current = self._settled(navigation=use_nav)
@@ -977,6 +1004,27 @@ class AnswerCapture:
                     self._save("citation-sheet-scroll", after)
                     self.engine.log("citation_sheet_frame_captured", frame=len(frames), seam=seam)
                     current = after
+                # On scroll-end, if the platform exposed a taller fade-free bottom bound (e.g. Kimi removes
+                # its bottom scroll-fade once at the end), extend the final verified frame to include the last row.
+                end_sheet = _citation_sheet_state(current, require_ocr=False)
+                full_bottom = int(end_sheet.get("full_bottom") or 0) if end_sheet else 0
+                if full_bottom > sheet_vp[3] and full_bottom <= current.physical_size[1]:
+                    end_vp = (sheet_vp[0], sheet_vp[1], sheet_vp[2], full_bottom)
+                    full_frame = crop(current.png, end_vp)
+                    if len(frames) == 1:
+                        frames[0] = full_frame
+                        Path(frame_files[0]).write_bytes(full_frame)
+                        frame_viewports[0] = {"viewport_physical": list(end_vp)}
+                    else:
+                        try:
+                            end_seam = match_overlap(frames[-2], full_frame)
+                        except CaptureError:
+                            end_seam = None
+                        if end_seam and end_seam["verified"] and end_seam["shift"] >= 0 and image_size(full_frame)[1] > end_seam["overlap"]:
+                            frames[-1] = full_frame
+                            seams[-1] = end_seam
+                            Path(frame_files[-1]).write_bytes(full_frame)
+                            frame_viewports[-1] = {"viewport_physical": list(end_vp)}
             finally:
                 self.viewport = saved_vp
             current = self._close_citation_sheet(current)
@@ -1671,7 +1719,13 @@ class AnswerCapture:
     def _body(self, current, question, checkpoint=None, *, pre_captured_citation_sheet=None):
         resumed = checkpoint is not None
         supports_products = bool(getattr(self._platform(), "SUPPORTS_PRODUCTS", True))
+        has_bottom_sheet = bool(getattr(self._platform(), "HAS_BOTTOM_CITATION_SHEET", False))
         if not resumed:
+            if (getattr(self._platform(), "HAS_CITATION_SHEET", False)
+                    and not (hasattr(self.engine, "goal_pending") and self.engine.goal_pending("citation.expand"))
+                    and _citation_sheet_state(current, require_ocr=False) is not None):
+                current = self._close_citation_sheet(current)
+                current = self._refresh_answer_viewport(current)
             prepared = self.engine.state.get("capture_preparation")
             identity = [question, self.package, self.engine.state.get("entry"), self.engine.state.get("index")]
             reuse = False
@@ -1770,6 +1824,9 @@ class AnswerCapture:
                     "method": saved_cs.get("method") or "reference_sheet",
                 }
                 citation_sheet = saved_cs
+            elif has_bottom_sheet:
+                citations = {"present": False, "expanded": False, "header": None}
+                citation_sheet = None
             else:
                 current, citations = self._citations(current)
                 if citations.get("mode") == "sheet":
@@ -1816,11 +1873,12 @@ class AnswerCapture:
         citations, target, products = checkpoint["citations"], checkpoint["target"], checkpoint["products"]
         citation_details = checkpoint.get("citation_details")
         citation_sheet = checkpoint.get("citation_sheet")
-        resume_after = self._settled(current) if resumed else None
-        if resumed:
+        skip_body_scroll = bool(resumed and has_bottom_sheet and checkpoint.get("body_scroll_complete"))
+        resume_after = self._settled(current) if (resumed and not skip_body_scroll) else None
+        if resumed and not skip_body_scroll:
             current = load_observation(checkpoint["last_observation"])
             self.engine.log("answer_body_resumed", verified_frames=len(frames), top_rescan=False, generation_rescan=False)
-        deadline, unchanged = self._clock() + self.timeout_seconds, 0
+        deadline, unchanged = self._clock() + self.timeout_seconds, (2 if skip_body_scroll else 0)
         cs_hint = self.engine.state.get("conservative_scroll")
         conservative_body = bool(
             isinstance(cs_hint, dict)
@@ -1946,6 +2004,21 @@ class AnswerCapture:
             self.engine.save()
             self.engine.log("answer_frame_captured", frame=len(frames), seam=seam, seconds=round(self._clock() - started, 3), **frame_info)
             current = after
+        if has_bottom_sheet and not (
+            isinstance(citation_sheet, dict) and citation_sheet.get("complete") is True and citation_sheet.get("frame_files")
+        ):
+            checkpoint["body_scroll_complete"] = True
+            self.engine.save()
+            self.engine.state["capture_objective"] = "citation.expand"
+            pending_cit = bool(hasattr(self.engine, "goal_pending") and self.engine.goal_pending("citation.expand"))
+            bottom_state = citation_state(current, self.viewport)
+            if bottom_state.get("present") or pending_cit:
+                current, citations = self._citations(current, pending=pending_cit)
+                if citations.get("mode") == "sheet":
+                    current, citation_sheet = self._capture_citation_sheet(current, citations)
+                checkpoint["citations"] = citations
+                checkpoint["citation_sheet"] = citation_sheet
+                self.engine.save()
         inspect_products(current)
         if products["mode"] != "drawer":
             if products["present"] and not products["complete"]:
@@ -2049,7 +2122,7 @@ class AnswerCapture:
             else:
                 if not existing:
                     self._dismiss_keyboard()
-                if has_sheet and not existing:
+                if has_sheet and (not existing or getattr(platform, "HAS_BOTTOM_CITATION_SHEET", False)):
                     self._allow_citation_sheet = True
                 try:
                     current = self._observe(ocr=needs_body_ocr)

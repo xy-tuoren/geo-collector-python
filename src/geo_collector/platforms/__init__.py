@@ -1,12 +1,13 @@
 """Explicit platform flows; shared capture starts after ``answer_ready``."""
 
-from . import baidu_common, baidu_health, baidu_wenxin, doubao, douyin, douyin_direct, qianwen, toutiao, xiaohe
+from . import baidu_common, baidu_health, baidu_wenxin, doubao, douyin, douyin_direct, kimi, qianwen, toutiao, xiaohe
 
 
 PLATFORMS = {
     xiaohe.ID: xiaohe,
     doubao.ID: doubao,
     qianwen.ID: qianwen,
+    kimi.ID: kimi,
     douyin.ID: douyin,
     toutiao.ID: toutiao,
     douyin_direct.ID: douyin_direct,
@@ -19,6 +20,7 @@ ENTRY_LABELS = {
     "xiaohe": "小荷AI医生APP",
     "doubao": "豆包APP",
     "qianwen": "千问APP",
+    "kimi": "Kimi APP",
     "douyin": "抖音搜索框（小荷AI小程序）",
     "toutiao": "头条搜索框（小荷AI小程序）",
     "douyin-direct": "抖音小荷小程序",

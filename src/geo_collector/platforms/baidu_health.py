@@ -282,20 +282,28 @@ def loading_visible(observation) -> bool:
 
 
 def completion_toolbar_visible(observation) -> bool:
-    """Detect 文心健康管家's answer-card footer action bar (shareNew / more / butlerIcon + 问真人医生)."""
+    """Detect 文心健康管家's answer-card footer action bar (legacy shareNew or 15.89 tbLeft/more/butlerIcon)."""
     if observation.package != PACKAGE:
         return False
     top_y = header_bottom_logical(observation)
     bot_y = bottom_bar_top_logical(observation)
     seen = set()
+    seen_rids = set()
     for node in nodes(observation):
         b = node["bounds"]
         if not (top_y <= b[1] < b[3] <= bot_y):
             continue
         txt = str(node.get("text") or "").strip()
+        rid = str(node.get("resource_id") or "").rsplit("/", 1)[-1]
         if txt in {"shareNew", "more", "butlerIcon", "问真人医生"}:
             seen.add(txt)
-    return "shareNew" in seen and bool({"more", "butlerIcon", "问真人医生"} & seen)
+        if rid.startswith(("tbLeft_", "tbRight_", "tbMoreEntry_")):
+            seen_rids.add(rid.split("_", 1)[0])
+    if "shareNew" in seen and bool({"more", "butlerIcon", "问真人医生"} & seen):
+        return True
+    if "more" in seen and bool({"butlerIcon", "问真人医生"} & seen):
+        return True
+    return {"tbLeft", "tbRight"}.issubset(seen_rids)
 
 
 def answer_complete_visible(observation) -> bool:
@@ -493,7 +501,11 @@ def open(engine, task):
                 "切换到百度底部“健康”标签页",
                 PACKAGE,
                 health_tab_ready,
-                defaults=[tap("text", "健康", [0.55, 0.88, 0.90, 1.0])],
+                defaults=[
+                    tap("text", "健康", [0.55, 0.88, 0.90, 1.0]),
+                    {"actions": [{"type": "tap", "target": {"kind": "ocr", "pattern": r"^健康$", "region": [0.55, 0.88, 0.90, 1.0]}}]},
+                    {"actions": [{"type": "tap", "target": {"kind": "node", "attr": "resource_id", "value": "android:id/tabs", "offset": [0.70, 0.50]}}]},
+                ],
                 hints=["健康"],
             )
         engine.perform(

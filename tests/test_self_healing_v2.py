@@ -590,3 +590,25 @@ def test_real_device_stress_fixes_kmp_miniapp_reading_order_baidu_tabs_and_home_
     assert rec_state["status"] == "running"
 
 
+def test_rule_store_profile_candidates_match_across_activities_and_ratios(tmp_path):
+    store = RuleStore(tmp_path / "rules")
+    # Save a platform profile with activity="" and empty screen_size (as `rules profile-set` does).
+    store.set_profile("qianwen", {"viewport_trim": {"left": 0.03}})
+    # Must still resolve when queried on a real Activity and a different portrait aspect ratio.
+    obs = Observation(
+        _png(Image.new("RGB", (720, 1280), "white")),
+        "<hierarchy/>",
+        "com.aliyun.tongyi",
+        "com.ucpro.MainActivity",
+        (720, 1280),
+        (720, 1280),
+        "7.5.7",
+        [],
+        [],
+    )
+    cands = store.candidates("com.aliyun.tongyi", "profile.qianwen", obs)
+    assert len(cands) == 1
+    assert cands[0]["recipe"]["profile"]["viewport_trim"]["left"] == 0.03
+    assert store.get_profile("qianwen", obs)["viewport_trim"]["left"] == 0.03
+
+

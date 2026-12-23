@@ -18,9 +18,9 @@ class LocateError(RuntimeError):
     pass
 
 
-UI_LABELS = {"搜索", "发送", "新会话", "开启新会话", "查看全文", "免费咨询", "立即咨询", "开始咨询", "进入小程序",
+UI_LABELS = {"搜索", "发送", "发送讯息", "新会话", "开启新会话", "查看全文", "免费咨询", "立即咨询", "开始咨询", "进入小程序",
              "关闭", "close", "返回", "更多", "输入问题", "按住说话", "切换文字输入", "查看全部药品", "全部药品", "小荷AI医生",
-             "搜你想看的", "小荷AI医生小程序", "小程序", "小荷AI医生智能总结"}
+             "搜你想看的", "小荷AI医生小程序", "小程序", "小荷AI医生智能总结", "引用", "导航按钮"}
 _KNOWN_SHORT_IDS = {"tab", "nav", "top", "end", "msg", "btn", "img", "txt", "bar", "tag", "row", "box", "web",
                     "tip", "dot", "num", "all", "new", "add", "del", "sub", "key", "url", "app", "pic", "map",
                     "log", "pin", "opt", "yes", "go", "ok", "no", "up", "id", "tv", "iv", "et", "rv", "bg", "ic"}
@@ -537,7 +537,7 @@ class RuleStore:
         def _ratio_diff(rule):
             if not observation:
                 return 0.0
-            size = rule.get("screen_size", observation.logical_size)
+            size = rule.get("screen_size") or observation.logical_size
             return abs((size[0] / size[1]) / (observation.logical_size[0] / observation.logical_size[1]) - 1)
 
         def compatible(rule):
@@ -545,7 +545,9 @@ class RuleStore:
                 return False
             if not observation:
                 return True
-            if rule.get("activity", observation.activity) != observation.activity:
+            if "profile" in rule.get("recipe", {}):
+                return True
+            if rule.get("activity") and rule.get("activity") != observation.activity:
                 return False
             tol = .02 if _recipe_uses_template(rule.get("recipe", {})) else .15
             return _ratio_diff(rule) <= tol

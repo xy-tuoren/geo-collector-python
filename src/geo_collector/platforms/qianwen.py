@@ -59,7 +59,7 @@ _WELCOME_MARKERS = (
     "欢迎回来，有什么可以帮你的",
     "我是你的专属助理千问Go",
 )
-_COMPLETION_ACTIONS = ("播放朗读", "分享回答", "复制回答", "收藏回答", "重新生成回答")
+_COMPLETION_ACTIONS = ("播放朗读", "停止朗读", "分享回答", "复制回答", "收藏回答", "重新生成回答")
 
 
 def normalize_mode(raw: str | None) -> str:
@@ -190,7 +190,7 @@ def header_bottom_logical(observation) -> int:
         b = node["bounds"]
         if b[3] > lh * 0.16:
             continue
-        if desc in {"打开侧边栏", "新建对话", "快速和千问Go!模式切换", "快速", "千问Go!", "开启自动语音朗读"}:
+        if desc in {"打开侧边栏", "新建对话", "快速和千问Go!模式切换", "快速", "千问Go!", "开启自动语音朗读", "关闭自动语音朗读"}:
             bottoms.append(b[3])
     return max(bottoms) if bottoms else int(lh * 0.105)
 
@@ -205,8 +205,9 @@ def bottom_bar_top_logical(observation) -> int:
             continue
         cls = node.get("class_name", "")
         lbl = _label(node)
-        # Horizontal shortcut RecyclerView (思考研究 / 工作助理 / 云端 / 技能)
-        if cls.endswith("RecyclerView") and b[2] - b[0] >= lw * 0.85 and b[3] - b[1] <= lh * 0.12:
+        # Full-bleed bottom shortcut RecyclerView (思考研究 / 工作助理 / AI生视频), excluding inset body carousels
+        if (cls.endswith("RecyclerView") and b[0] <= lw * 0.01 and b[2] >= lw * 0.99
+                and b[1] >= lh * 0.80 and b[3] - b[1] <= lh * 0.08):
             tops.append(b[1])
         elif lbl in {"思考研究", "工作助理", "AI生视频", "AI生图", "云端", "技能", "极速", "语音输入"}:
             tops.append(max(int(lh * 0.65), b[1] - int(lh * 0.025)))
@@ -285,7 +286,7 @@ def completion_toolbar_visible(observation) -> bool:
         desc = str(node.get("description") or "").strip()
         if desc in _COMPLETION_ACTIONS and node.get("clickable"):
             seen.add(desc)
-    return len(seen) >= 4 and ("重新生成回答" in seen or "收藏回答" in seen)
+    return len(seen) >= 3 and ("重新生成回答" in seen or "收藏回答" in seen)
 
 
 def answer_complete_visible(observation) -> bool:
@@ -345,7 +346,7 @@ def floating_scroll_button_physical(observation):
         cx = (b[0] + b[2]) / 2
         if (lw * 0.08 <= w <= lw * 0.20 and 0.80 <= w / max(h, 1) <= 1.25
                 and lw * 0.38 <= cx <= lw * 0.62
-                and bot_top - lh * 0.11 <= b[1] < b[3] <= bot_top + lh * 0.025):
+                and bot_top - lh * 0.14 <= b[1] < b[3] <= bot_top + lh * 0.04):
             return map_bounds(b, observation.logical_size, observation.physical_size)
     return None
 
@@ -383,7 +384,11 @@ def reference_sheet_overlay_bounds(observation):
         if (b[0] <= lw * 0.02 and b[2] >= lw * 0.98
                 and lh * 0.12 <= b[1] <= lh * 0.85 and b[3] > b[1]
                 and not _label(node) and not node.get("resource_id")
-                and (cls == "t" or cls.endswith(".t"))):
+                and (
+                    cls == "t"
+                    or cls.endswith((".t", ".WebView"))
+                    or cls.startswith("com.uc.aosp.android.webkit.")
+                )):
             boxes.append(b)
     if not boxes:
         return None
@@ -401,15 +406,25 @@ def reference_sheet_state(observation, *, require_ocr: bool = True) -> dict | No
     if sheet_phys is None:
         return None
     pw, ph = observation.physical_size
+    lw, lh = observation.logical_size
     sheet_top, sheet_bottom = int(sheet_phys[1]), min(int(ph), int(sheet_phys[3]))
-    # Trim thin right-edge scrollbar (~1.5% width) and top header fade margin (~8% ph below sheet_top).
+    # Trim system smart-sidebar handle on left (~3.0% width), right-edge scrollbar (~1.5% width),
+    # and fixed sheet header divider (~8.6% ph below sheet_top).
+    left_trim = max(12, int(pw * 0.030))
     right_trim = pw - max(12, int(pw * 0.015))
-    default_content_top = sheet_top + int(ph * 0.080)
+    inner_list_top = 0
+    for node in nodes(observation):
+        b = node["bounds"]
+        if (b[0] <= lw * 0.02 and b[2] >= lw * 0.98
+                and sheet_top + ph * 0.05 <= b[1] * ph / max(lh, 1) <= sheet_top + ph * 0.12
+                and b[3] >= lh * 0.90):
+            inner_list_top = max(inner_list_top, int(b[1] * ph / max(lh, 1)) + max(6, int(ph * 0.004)))
+    default_content_top = max(sheet_top + int(ph * 0.086), inner_list_top)
     if not require_ocr:
         return {
             "expanded": True,
             "sheet_bounds": tuple(map(int, sheet_phys)),
-            "viewport": (0, default_content_top, right_trim, sheet_bottom),
+            "viewport": (left_trim, default_content_top, right_trim, sheet_bottom),
             "header_text": None,
             "header_bounds": None,
             "count": 0,
@@ -427,10 +442,10 @@ def reference_sheet_state(observation, *, require_ocr: bool = True) -> dict | No
             break
     if header_line is None:
         return None
-    content_top = max(int(header_line["bounds"][3]) + int(ph * 0.036), default_content_top)
+    content_top = max(int(header_line["bounds"][3]) + int(ph * 0.042), default_content_top)
     if sheet_bottom - content_top < ph * 0.25:
         return None
-    viewport = (0, content_top, right_trim, sheet_bottom)
+    viewport = (left_trim, content_top, right_trim, sheet_bottom)
     rows = []
     for line in lines:
         b = line["bounds"]
@@ -605,8 +620,9 @@ def answer_viewport(observation, composer_bounds):
         raise CaptureError("无法从千问对话界面确定回答视口，拒绝猜测裁剪边界")
     top = header_bottom_logical(observation) + math.ceil(lh * .005)
     bottom = bottom_bar_top_logical(observation) - math.ceil(lh * .004)
-    rail = max(4, min(20, math.ceil(lw * .012)))
-    left, right = 0, lw - rail
+    left_rail = max(12, math.ceil(lw * .032))
+    right_rail = max(4, min(24, math.ceil(lw * .015)))
+    left, right = left_rail, lw - right_rail
     if not 0 <= left < right <= lw or not 0 <= top < bottom <= lh or bottom - top < lh * .30:
         raise CaptureError("千问回答视口异常，已在滚动前停止")
     return map_bounds((left, top, right, bottom), observation.logical_size, observation.physical_size)
@@ -651,6 +667,28 @@ def capture_viewport_adjust(observation, base):
         blockers.append(floating)
         bottom = min(bottom, floating[1] - math.ceil(pw * .015))
     return top, bottom, blockers
+
+
+def dynamic_timer_regions(observation, frame_bounds) -> list[tuple[int, int, int, int]]:
+    """Mask Qwen's animated '停止朗读' waveform icon during active auto-TTS playback."""
+    if observation.package != PACKAGE:
+        return []
+    vl, vt, vr, vb = map(int, frame_bounds)
+    fw, fh = vr - vl, vb - vt
+    if fw <= 0 or fh <= 0:
+        return []
+    regions = []
+    for node in nodes(observation):
+        if str(node.get("description") or "").strip() != "停止朗读":
+            continue
+        pb = map_bounds(node["bounds"], observation.logical_size, observation.physical_size)
+        l = max(0, pb[0] - vl - 2)
+        t = max(0, pb[1] - vt - 2)
+        r = min(fw, pb[2] - vl + 2)
+        b = min(fh, pb[3] - vt + 2)
+        if l < r and t < b and (r - l) <= fw * 0.14 and (b - t) <= fh * 0.08:
+            regions.append((int(l), int(t), int(r), int(b)))
+    return regions
 
 
 def completion_check(observation, viewport_physical, base_loading: bool) -> tuple[bool, bool, bool]:

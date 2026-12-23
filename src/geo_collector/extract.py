@@ -23,8 +23,8 @@ _WHITESPACE_RE = re.compile(r"\s+")
 _NORM_DEDUPE_RE = re.compile(r"[\s·・\.…\-—_:：,，。!！?？()（）\[\]【】]+")
 _CLOCK_RE = re.compile(r"^\d{1,2}:\d{2}(?:\s+.*)?$")
 _NUMBERED_CITATION_RE = re.compile(r"^(\d{1,2})\s*[.、．]\s*(.*)$")
-_CITATION_HEADER_RE = re.compile(r"^参考(?:了)?\s*\d+\s*篇.*|^参考(?:资料|来源|文献)(?:\s*[（(]\d+[)）])?$|^搜索全网\s*\d+\s*篇资料$")
-_CITATION_COUNT_RE = re.compile(r"(?:参考(?:了)?\s*(\d+)\s*篇(?:[^0-9]+(\d+)\s*篇)?|参考(?:资料|来源|文献)\s*[（(](\d+)[)）])")
+_CITATION_HEADER_RE = re.compile(r"^参考(?:了)?\s*\d+\s*篇.*|^参考(?:资料|来源|文献)(?:\s*[（(]\d+[)）])?$|^引用来源(?:\s*\d+)?$|^搜索全网\s*\d+\s*篇资料$")
+_CITATION_COUNT_RE = re.compile(r"(?:参考(?:了)?\s*(\d+)\s*篇(?:[^0-9]+(\d+)\s*篇)?|参考(?:资料|来源|文献)\s*[（(](\d+)[)）]|引用来源\s*(\d+))")
 _PRODUCT_HEADING_RE = re.compile(r"^(?:参考|推荐|全部)药品(?:\s*[（(]?[0-9]+(?:种|个|款)[)）]?)?$")
 _PRODUCT_CTA_RE = re.compile(r"^(?:去?购买|药物指南|查看说明书|查看全部药品|全部药品|更多药品)$")
 _TAG_RE = re.compile(r"^(?:医保[甲乙丙]类|原研药|国家基药|处方药|非处方药|OTC|权威论著|指南|药监局|人卫社|科普)$", re.I)
@@ -35,10 +35,23 @@ _CHROME_EXACT = {
     "AI医生",
     "千问",
     "豆包",
+    "Kimi",
     "文心助手",
     "百度文心助手",
     "文心健康管家",
     "内容由AI生成",
+    "内容由 AI 生成",
+    "尽管问，带图也行",
+    "尽管问，或做个任务...",
+    "升级订阅",
+    "新建项目",
+    "3D Make",
+    "PPT",
+    "集群",
+    "快速",
+    "进阶",
+    "引用",
+    "重新发送",
     "使用工具",
     "百度健康",
     "health_icon",
@@ -112,6 +125,9 @@ _CHROME_PREFIXES = (
     "AI生成仅供参考",
     "本回答由AI生成",
     "以上内容由AI生成",
+    "内容由 AI 生成",
+    "尽管问",
+    "和Kimi聊天的人太多了",
     "在这里查看",
     "已开始新会话",
     "已开始新对话",
@@ -702,6 +718,77 @@ def _extract_citations(
         if fvs and isinstance(fvs[0], dict):
             sheet_vp = fvs[0].get("viewport_physical")
 
+    # 0) Native unnumbered citation bottom sheets (e.g. Kimi '引用来源 N' rows with title + domain).
+    is_kimi_sheet = (
+        isinstance(citation_sheet_meta, dict) and citation_sheet_meta.get("method") == "kimi_reference_sheet"
+    ) or any(
+        "citation-sheet" in str(obs.get("_step_name") or "") and obs.get("package") == "com.moonshot.kimichat"
+        for obs in citation_steps
+    )
+    if is_kimi_sheet:
+        kimi_items: list[dict[str, Any]] = []
+        kimi_by_key: dict[str, dict[str, Any]] = {}
+        for obs in citation_steps:
+            if "citation-sheet" not in str(obs.get("_step_name") or ""):
+                continue
+            lw_obs, lh_obs = obs.get("logical_size") or obs.get("physical_size") or [1080, 2400]
+            pkg_nodes = [
+                n for n in obs.get("nodes", [])
+                if n.get("package") in ("", None, obs.get("package"))
+                and isinstance(n.get("bounds"), list) and len(n["bounds"]) == 4
+            ]
+            list_candidates = [
+                n["bounds"] for n in pkg_nodes
+                if n.get("scrollable") and n["bounds"][2] - n["bounds"][0] >= lw_obs * 0.70
+                and n["bounds"][3] >= lh_obs * 0.80
+            ]
+            list_box = min(list_candidates, key=lambda b: b[1]) if list_candidates else [0, int(lh_obs * 0.55), lw_obs, lh_obs]
+            row_views = sorted(
+                (
+                    n["bounds"] for n in pkg_nodes
+                    if n.get("clickable")
+                    and n["bounds"][0] >= list_box[0] - 8 and n["bounds"][2] <= list_box[2] + 8
+                    and n["bounds"][1] >= list_box[1] - 4 and n["bounds"][3] <= list_box[3] + 4
+                    and n["bounds"][2] - n["bounds"][0] >= lw_obs * 0.70
+                    and lh_obs * 0.025 <= n["bounds"][3] - n["bounds"][1] <= lh_obs * 0.12
+                ),
+                key=lambda b: b[1],
+            )
+            text_nodes = [
+                n for n in pkg_nodes
+                if n.get("class_name") == "android.widget.TextView"
+                and normalize_question(n.get("text") or "")
+                and n["bounds"][1] >= list_box[1] - 4 and n["bounds"][3] <= list_box[3] + 4
+            ]
+            for rb in row_views:
+                children = sorted(
+                    (
+                        n for n in text_nodes
+                        if rb[0] <= n["bounds"][0] and n["bounds"][2] <= rb[2]
+                        and rb[1] - 4 <= n["bounds"][1] and n["bounds"][3] <= rb[3] + 4
+                    ),
+                    key=lambda n: (n["bounds"][0], n["bounds"][1]),
+                )
+                if not children:
+                    continue
+                title = normalize_question(children[0].get("text") or "")
+                tag = normalize_question(children[1].get("text") or "") if len(children) >= 2 else ""
+                key = _norm_dedupe(title)
+                if not key:
+                    continue
+                existing = kimi_by_key.get(key)
+                if existing is None:
+                    item = {"index": len(kimi_items) + 1, "title": title, "tag": tag}
+                    kimi_by_key[key] = item
+                    kimi_items.append(item)
+                else:
+                    if len(title) > len(existing["title"]) and existing["title"].endswith(("...", "…")):
+                        existing["title"] = title
+                    if tag and not existing["tag"]:
+                        existing["tag"] = tag
+        if kimi_items:
+            return kimi_items
+
     # 1) Parse numbered citations from citation steps + first 3 body frames (for multi-screen inline lists).
     scan_obs = list(citation_steps) + body_steps[:3]
     for obs in scan_obs:
@@ -874,6 +961,7 @@ def _extract_body_text(
     norm_q = _norm_dedupe(question)
     cite_norms = {_norm_dedupe(f"{c['index']}.{c['title']}") for c in (citations or [])}
     cite_norms.update(_norm_dedupe(c["title"]) for c in (citations or []))
+    cite_tag_norms = {_norm_dedupe(c["tag"]) for c in (citations or []) if c.get("tag")}
     card_norms: set[str] = set()
     for card in (inline_cards or []):
         for field in (card.get("raw_title"), card.get("summary"), card.get("price"), *(card.get("tags") or [])):
@@ -909,14 +997,15 @@ def _extract_body_text(
             if _PRODUCT_HEADING_RE.fullmatch(item["text"]):
                 product_cutoff_y = item["pbounds"][1]
                 break
-        # Cut off Baidu Wenxin follow-up suggestion pills below the completion toolbar.
+        # Cut off Baidu Wenxin / Kimi follow-up suggestion pills or bottom controls below the completion toolbar.
         toolbar_cutoff_y: float | None = None
-        if entry == "baidu-wenxin":
+        if entry in {"baidu-wenxin", "kimi"}:
             lw_obs, lh_obs = obs.get("logical_size") or [1080, 2400]
             pw_obs, ph_obs = obs.get("physical_size") or [lw_obs, lh_obs]
+            toolbar_descs = {"语音播报", "复制", "重答"} if entry == "baidu-wenxin" else {"read_aloud", "复制", "分享"}
             for node in obs.get("nodes") or []:
                 desc = str(node.get("description") or "").strip()
-                if desc in {"语音播报", "复制", "重答"} and node.get("clickable"):
+                if desc in toolbar_descs and node.get("clickable"):
                     nb = node.get("bounds")
                     if isinstance(nb, list) and len(nb) == 4:
                         py1 = nb[1] * ph_obs / max(lh_obs, 1)
@@ -934,6 +1023,8 @@ def _extract_body_text(
             if not norm or norm == norm_q or norm in xml_seen:
                 continue
             if entry == "baidu-wenxin" and (norm in cite_norms or norm in card_norms or txt in {"￥", "¥", "展开", "收起"} or re.fullmatch(r"\.\d+", txt)):
+                continue
+            if entry == "kimi" and (norm in cite_tag_norms or re.match(r"^(?:规划使用.*引用|已深度思考|思考过程)$", txt)):
                 continue
             # Exclude Xiaohe/Toutiao quick follow-up pill lists below "以上来自小荷医典问答" only? Keep them?
             # Actually keep actual answer text; drop pure single-word UI badges.

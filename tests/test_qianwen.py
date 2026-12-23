@@ -499,3 +499,38 @@ def test_qianwen_deep_mode_thinking_tab_switches_to_references_tab(tmp_path, mon
     verified = cli.verify_run(run_dir)
     assert verified["complete"] is True and not verified["problems"], verified
     assert (run_dir / "交付图片" / "qianwen" / "001" / "回答_参考资料_001.png").is_file()
+
+
+def test_qianwen_v757_webview_sheet_tts_stop_and_inset_carousel():
+    # 1) Unobfuscated WebView citation sheet overlay + inner list top
+    sheet_nodes = _header_nodes("fast") + [
+        _qnode(cls="com.uc.aosp.android.webkit.WebView", bounds=(0, 310, 540, 1180)),
+        _qnode(cls="android.view.View", bounds=(0, 400, 540, 1180)),
+    ]
+    obs_sheet = _make_obs(sheet_nodes)
+    sheet = qianwen.reference_sheet_state(obs_sheet, require_ocr=False)
+    assert sheet is not None
+    assert sheet["viewport"][0] >= 16  # excludes left HyperOS sidebar handle
+    assert sheet["viewport"][1] >= 400
+
+    # 2) '停止朗读' 4-icon completion bar + dynamic waveform mask + '关闭自动语音朗读' header
+    tts_header = [
+        _qnode(desc="打开侧边栏", cls="android.widget.FrameLayout", bounds=(11, 56, 66, 111), clickable=True),
+        _qnode(desc="新建对话", cls="android.widget.ImageView", bounds=(66, 56, 121, 111), clickable=True),
+        _qnode(desc="关闭自动语音朗读", cls="android.widget.ImageView", bounds=(419, 56, 474, 118), clickable=True),
+    ]
+    tts_toolbar = [
+        _qnode(desc="停止朗读", cls="android.widget.FrameLayout", bounds=(25, 900, 69, 944), clickable=True),
+        _qnode(desc="分享回答", cls="android.widget.FrameLayout", bounds=(75, 900, 119, 944), clickable=True),
+        _qnode(desc="复制回答", cls="android.widget.FrameLayout", bounds=(125, 900, 169, 944), clickable=True),
+        _qnode(desc="重新生成回答", cls="android.widget.FrameLayout", bounds=(175, 900, 219, 944), clickable=True),
+    ]
+    # Inset body carousel RecyclerView at y=820..880 (x=16..524) must NOT shrink bottom_bar_top_logical!
+    inset_carousel = [_qnode(cls="androidx.recyclerview.widget.RecyclerView", bounds=(16, 820, 524, 880), scrollable=True)]
+    obs_tts = _make_obs(tts_header + inset_carousel + tts_toolbar + _composer_nodes("fast"))
+    assert qianwen.header_bottom_logical(obs_tts) == 118
+    assert qianwen.bottom_bar_top_logical(obs_tts) >= 990
+    assert qianwen.completion_toolbar_visible(obs_tts) is True
+    vp = answer_viewport(obs_tts)
+    dyn = qianwen.dynamic_timer_regions(obs_tts, vp)
+    assert len(dyn) == 1

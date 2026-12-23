@@ -510,3 +510,128 @@ def test_health_dec15_personal_center_and_two_row_composer(tmp_path):
     send_recipes = baidu_health.send_defaults()(two_row_draft)
     pt_send = locate(send_recipes[-1]["actions"][0]["target"], two_row_draft, tmp_path)
     assert 940 <= pt_send[0] <= 1030 and 1267 <= pt_send[1] <= 1357
+
+
+def test_wenxin_position_reacquires_deep_bubble_handles_welcome_scroll_end_and_controlled_top_swipe(tmp_path):
+    """Regression test for Huawei Baidu Wenxin _position() 8x186px stall, ratio>0.65 scroll-end, and 0.18s fling."""
+    from geo_collector.capture import AnswerCapture
+
+    question = "头痛头晕失眠吃什么药"
+    vp_h = 1836
+
+    class ScrollSimDevice:
+        def __init__(self, *, start_offset, doc_height=5200, bubble_doc_y=1200, jump_on_first_down=False):
+            self.offset = float(start_offset)
+            self.doc_height = doc_height
+            self.bubble_doc_y = bubble_doc_y
+            self.jump_on_first_down = jump_on_first_down
+            self.jumped = False
+            self.swipes = []
+
+        def swipe(self, start, end, duration=0.4, expected_package=None):
+            assert expected_package == PKG
+            self.swipes.append((start, end, duration))
+            dy = start[1] - end[1]  # >0 scrolls down (offset increases); <0 scrolls up (offset decreases)
+            if dy > 0 and self.jump_on_first_down and not self.jumped:
+                # Simulate Huawei WebView auto-jumping 2600px downward into middle of answer.
+                self.jumped = True
+                self.offset = min(float(self.doc_height - vp_h), self.offset + 2600.0)
+                return
+            self.offset = max(0.0, min(float(self.doc_height - vp_h), self.offset + dy))
+
+        def observe(self, ocr=False):
+            vp_top = 196
+            qb_y1 = int(round(vp_top + self.bubble_doc_y - self.offset))
+            qb_y2 = qb_y1 + 134
+            rects = []
+            extra = [
+                _node("android.widget.TextView", text="头痛头晕失眠不能直接自行组合用药，需先区分症状类型再对症选药。", bounds=(51, min(1920, max(260, qb_y2 + 60)), 1029, min(2000, max(380, qb_y2 + 180)))),
+            ]
+            if vp_top < qb_y1 and qb_y2 < 2032:
+                rects.append(((480, qb_y1, 1017, qb_y2), (237, 243, 255)))
+                extra.append(_node("android.widget.TextView", text=question, bounds=(507, qb_y1 + 28, 990, qb_y2 - 28)))
+            else:
+                # Distinct marker per scroll band so stable() accurately detects movement.
+                band_y = 400 + int(self.offset) % 900
+                rects.append(((100, band_y, 500, band_y + 40), (40, 40, 40)))
+            return _obs(_wenxin_base_nodes(extra=extra), png=_png_bytes(rects=rects))
+
+        def screenshot(self):
+            return self.observe().png
+
+        def recognize(self, obs):
+            return obs.texts
+
+    class DummyEngine:
+        def __init__(self):
+            self.state = {"entry": "baidu-wenxin", "index": 1}
+            self.events = []
+
+        def log(self, event, **fields):
+            self.events.append((event, fields))
+
+    def _make_cap(dev, eng):
+        cap = AnswerCapture(dev, eng, answer_page_check=baidu_wenxin.answer_ready, answer_page_error=baidu_wenxin.ANSWER_PAGE_ERROR)
+        cap._sleep = lambda _: None
+        cap.package = PKG
+        cap.question = question
+        cap.counter = 0
+        cap.attempt = tmp_path / "attempt"
+        cap.attempt.mkdir(parents=True, exist_ok=True)
+        obs0 = dev.observe()
+        cap.geometry = (tuple(obs0.logical_size), tuple(obs0.physical_size))
+        cap.viewport = answer_viewport(obs0)
+        cap._last = obs0
+        return cap, obs0
+
+    # 1) Bubble jumps 2600px off-screen during _position() -> re-acquires via _top() and converges <= 0.20!
+    dev1 = ScrollSimDevice(start_offset=0, doc_height=5200, bubble_doc_y=1200, jump_on_first_down=True)
+    eng1 = DummyEngine()
+    cap1, obs1 = _make_cap(dev1, eng1)
+    final_obs, target = cap1._position(obs1, question)
+    assert target is not None
+    ratio = (target["bounds"][1] - cap1.viewport[1]) / (cap1.viewport[3] - cap1.viewport[1])
+    assert ratio <= 0.20
+    assert any(ev == "question_top_reacquire" for ev, _ in eng1.events)
+    # All _top() fallback swipes must stay controlled (duration >= 0.35, never Wenxin's 0.18s body fling)
+    # and Wenxin swipe X must stay clear of the bottom-right ↓ floating button (<= 82% width).
+    for start, end, dur in dev1.swipes:
+        assert dur >= 0.35
+        assert start[0] <= 1080 * 0.82
+
+    # 2) Short answer where welcome header leaves bubble at ratio=0.665 (y=1418) at scroll-end -> accepted cleanly!
+    dev2 = ScrollSimDevice(start_offset=0, doc_height=1836, bubble_doc_y=1222, jump_on_first_down=False)
+    eng2 = DummyEngine()
+    cap2, obs2 = _make_cap(dev2, eng2)
+    _, target2 = cap2._position(obs2, question)
+    assert target2 is not None
+    assert any(ev == "question_top_at_scroll_end" for ev, _ in eng2.events)
+
+    # 3) Top ceiling with bubble pushed below viewport -> reverses downward and finds bubble!
+    dev3 = ScrollSimDevice(start_offset=0, doc_height=4200, bubble_doc_y=1920, jump_on_first_down=False)
+    eng3 = DummyEngine()
+    cap3, obs3 = _make_cap(dev3, eng3)
+    _, target3 = cap3._position(obs3, question)
+    assert target3 is not None
+    assert (target3["bounds"][1] - cap3.viewport[1]) / (cap3.viewport[3] - cap3.viewport[1]) <= 0.20
+
+
+def test_health_1589_completion_toolbar_without_sharenew(tmp_path):
+    # Baidu 15.89 replaced 'shareNew' with tbLeft/more/tbRight(butlerIcon + 问真人医生).
+    obs_1589 = _obs(_health_base_nodes(extra=[
+        _node("android.view.View", rid="tbLeft_r2", bounds=(72, 1845, 384, 1932)),
+        _node("android.widget.Image", text="more", bounds=(300, 1845, 384, 1932)),
+        _node("android.view.View", rid="tbRight_r2", bounds=(693, 1845, 1008, 1932)),
+        _node("android.widget.Image", text="butlerIcon", bounds=(729, 1866, 774, 1911)),
+        _node("android.widget.TextView", text="问真人医生", bounds=(783, 1869, 975, 1908)),
+    ]))
+    assert baidu_health.completion_toolbar_visible(obs_1589) is True
+    assert baidu_health.answer_complete_visible(obs_1589) is True
+
+    # Baidu 15.89 bottom tabs omit TextView labels; android:id/tabs [0.70, 0.50] must locate the 4th tab slot.
+    tabs_obs = _obs(
+        [_node("android.widget.TabWidget", rid="android:id/tabs", bounds=(0, 2268, 1080, 2400))],
+        activity="com.baidu.searchbox.MainActivity",
+    )
+    pt = locate({"kind": "node", "attr": "resource_id", "value": "android:id/tabs", "offset": [0.70, 0.50]}, tabs_obs, tmp_path)
+    assert 660 <= pt[0] <= 858 and 2268 <= pt[1] <= 2400

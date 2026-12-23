@@ -1347,8 +1347,8 @@ def _answer_content_visible(observation, viewport, question):
         value = normalized(text)
         if not content_top <= box[1] < box[3] <= viewport[3] or len(value) < 6 or value in expected:
             continue
-        if (re.match(r"^(?:小荷AI医生|AI回答仅供参考|AI生成|本回答由AI生成|豆包|嗨[，,]我是豆包|有什么我能帮你的吗|为你推荐|停止生成|停止回答|正在思考|思考中|生成中|正在生成|加载中|联网搜索中|你还可以问|猜你想问|搜索\s*\d+\s*个关键词)", text, re.I)
-                or re.fullmatch(r"(?:发送消息|发消息或按住说话[…\.]*|按住说话|输入问题|输入消息|开启新会话|新会话|报告解读|立即下载|打开APP|[\+＋]?看病报销|拍患处|拍报告|拍药品|免费咨询|参考药品|推荐药品|对话|AI\s*创作|拍题答疑|出行用豆包)", text, re.I)
+        if (re.match(r"^(?:小荷AI医生|AI回答仅供参考|AI生成|本回答由AI生成|内容由\s*AI\s*生成|豆包|嗨[，,]我是豆包|嗨\s+.*Kimi|和\s*Kimi\s*聊天的人太多了|订阅会员可进入优先队列|尽管问|有什么我能帮你的吗|为你推荐|停止生成|停止回答|正在思考|思考中|生成中|正在生成|加载中|联网搜索中|你还可以问|猜你想问|搜索\s*\d+\s*个关键词)", text, re.I)
+                or re.fullmatch(r"(?:发送消息|发消息或按住说话[…\.]*|按住说话|输入问题|输入消息|开启新会话|新会话|报告解读|立即下载|打开APP|[\+＋]?看病报销|拍患处|拍报告|拍药品|免费咨询|参考药品|推荐药品|对话|AI\s*创作|拍题答疑|出行用豆包|升级订阅|新建项目|3D\s*Make|PPT|集群|快速|进阶|Kimi|引用)", text, re.I)
                 or is_session_divider_label(text)
                 or re.fullmatch(TITLE, re.sub(r"\s+", "", text)) or value.isdigit()):
             continue
