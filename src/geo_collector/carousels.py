@@ -8,8 +8,12 @@ import xml.etree.ElementTree as ET
 from PIL import Image
 
 from .device import map_bounds
-from .images import CaptureError, _image, _match_overlap_images, crop, image_size, stable, stable_with_jitter
+from .images import (
+    CaptureError, SeamError, _image, _match_product_overlap_images, crop, crop_image,
+    image_size, same_pixels, stable, stable_with_jitter,
+)
 from .recovery import load_observation
+from .seams import FailedPair
 
 MAX_CAROUSEL_VERTICAL_DRIFT_PX = 24
 
@@ -84,9 +88,14 @@ def horizontal_overlap(previous, current):
     # original-pixel vertical matcher, including its ambiguity rejection.
     first = _image(previous).transpose(Image.Transpose.TRANSPOSE)
     second = _image(current).transpose(Image.Transpose.TRANSPOSE)
-    seam = _match_overlap_images(first, second)
+    seam = _match_product_overlap_images(first, second)
     if seam["shift"] <= 0:
         raise CaptureError("横向药品规格未证明新增内容")
+    # Keep evidence in the original row's physical pixel coordinates.
+    for anchor in seam["unique_content_anchors"]:
+        for key in ("previous", "current"):
+            left, top, right, bottom = anchor[key]
+            anchor[key] = [top, left, bottom, right]
     return {**seam, "axis": "horizontal"}
 
 
@@ -126,6 +135,19 @@ class ProductCarousels:
         row["end_observations"] = []
         self._save()
 
+    def _record_shift(self, row, current, previous, frame):
+        try:
+            seam = horizontal_overlap(previous, frame)
+        except SeamError as error:
+            origin = load_observation(row["frame_observations"][-1])
+            views = tuple({"viewport_physical": _resolve_carousel_bounds(
+                scene, self.capture.viewport, row["bounds_physical"]
+            )} for scene in (origin, current))
+            error.pair = FailedPair("product_horizontal", Path(row["frame_files"][-1]), previous, frame,
+                                    views, None, [], current.physical_size, current.logical_size, current.version)
+            raise
+        self._record(row, current, frame, seam)
+
     def _ready(self, row):
         current, boxes = self.capture._drawer_ready(self.capture._settled())
         self._check_row_images(row, current, boxes)
@@ -161,7 +183,7 @@ class ProductCarousels:
             frame = self._frame(current, bounds)
             previous = Path(row["frame_files"][-1]).read_bytes()
             if not stable(previous, frame):
-                self._record(row, current, frame, horizontal_overlap(previous, frame))
+                self._record_shift(row, current, previous, frame)
             while len(row["end_observations"]) < 2:
                 self._swipe(row, current=current)
                 current = self._ready(row)
@@ -171,17 +193,17 @@ class ProductCarousels:
                     row["end_observations"].append(self.capture._save("product-horizontal-end", current))
                     self._save()
                 else:
-                    self._record(row, current, frame, horizontal_overlap(previous, frame))
+                    self._record_shift(row, current, previous, frame)
                     self.capture.engine.log("product_horizontal_frame_captured", row=row["number"], frames=len(row["frame_files"]))
             row["phase"] = "restore"
             row["restore_attempts"] = 0
             self._save()
         origin = load_observation(row["frame_observations"][0])
         orig_row_frame = self._frame(origin, bounds)
-        original_list = crop(origin.png, self.capture.viewport)
         while not (
             stable(orig_row_frame, self._frame(current, bounds))
-            and stable_with_jitter(original_list, crop(current.png, self.capture.viewport), max_jitter=MAX_CAROUSEL_VERTICAL_DRIFT_PX)
+            and stable_with_jitter(origin.png, current.png, max_jitter=MAX_CAROUSEL_VERTICAL_DRIFT_PX,
+                                   bounds=self.capture.viewport)
         ):
             if row["restore_attempts"] >= len(row["frame_files"]) + 3:
                 raise CaptureError("横向药品列表未恢复起点，停止纵向滚动以保留接缝")
@@ -255,7 +277,7 @@ def verify_carousels(metadata, debug, delivery):
                 raise CaptureError("横向药品原始帧不属于本题")
             frame, original = Path(file).read_bytes(), observation(saved)
             actual = _resolve_carousel_bounds(original, viewport, bounds)
-            if _image(crop(original.png, actual)).tobytes() != _image(frame).tobytes():
+            if not same_pixels(crop_image(original.png, actual), _image(frame)):
                 raise CaptureError("横向药品帧与实际药品列表原始像素不符")
             if originals and (original.package, original.logical_size, original.physical_size) != (originals[0].package, originals[0].logical_size, originals[0].physical_size):
                 raise CaptureError("横向药品原始观察应用或尺寸变化")
@@ -263,7 +285,10 @@ def verify_carousels(metadata, debug, delivery):
             originals.append(original)
         for index, seam in enumerate(seams):
             measured = horizontal_overlap(frames[index], frames[index + 1])
-            if seam.get("verified") is not True or seam.get("axis") != "horizontal" or measured["overlap"] != seam.get("overlap"):
+            if (seam.get("verified") is not True or seam.get("axis") != "horizontal"
+                    or any(measured[key] != seam.get(key) for key in ("overlap", "shift"))
+                    or ("unique_content_anchors" in seam
+                        and seam["unique_content_anchors"] != measured["unique_content_anchors"])):
                 raise CaptureError("横向药品接缝与原始像素不符")
         ends = row.get("end_observations", [])
         if len(ends) != 2 or len(set(ends)) != 2:
@@ -271,13 +296,14 @@ def verify_carousels(metadata, debug, delivery):
         for saved in ends:
             end = observation(saved)
             end_bounds = _resolve_carousel_bounds(end, viewport, bounds)
-            if not stable(frames[-1], crop(end.png, end_bounds)):
+            if not stable(frames[-1], crop_image(end.png, end_bounds)):
                 raise CaptureError("横向药品末项证据不匹配")
         restored = observation(row.get("restore_observation"))
         orig_bounds = _resolve_carousel_bounds(originals[0], viewport, bounds)
         restored_bounds = _resolve_carousel_bounds(restored, viewport, bounds)
-        if (not stable(crop(originals[0].png, orig_bounds), crop(restored.png, restored_bounds))
-                or not stable_with_jitter(crop(originals[0].png, viewport), crop(restored.png, viewport), max_jitter=MAX_CAROUSEL_VERTICAL_DRIFT_PX)):
+        if (not stable(crop_image(originals[0].png, orig_bounds), crop_image(restored.png, restored_bounds))
+                or not stable_with_jitter(originals[0].png, restored.png,
+                                          max_jitter=MAX_CAROUSEL_VERTICAL_DRIFT_PX, bounds=viewport)):
             raise CaptureError("横向药品未恢复原位")
         if len(frames) > 1:
             expected_images.extend(frames)

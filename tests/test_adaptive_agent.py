@@ -19,7 +19,8 @@ from geo_collector.device import Observation
 from geo_collector.goals import ROLES, bind_roles, repair_context
 from geo_collector.images import CaptureError, crop, match_overlap
 from geo_collector.lessons import LessonStore
-from geo_collector.recovery import NeedsRepair, StepEngine, submit_repair
+from geo_collector.evidence import frame_role_applied
+from geo_collector.recovery import NeedsRepair, StepEngine, save_observation, submit_repair
 from geo_collector.rules import LocateError, RuleStore, apply_layout, validate_recipe
 from geo_collector.storage import read_json, write_json
 
@@ -62,7 +63,7 @@ def _base_obs(
     )
 
 
-def test_expanded_perception_roles_shortcut_strip_and_floating_control():
+def test_expanded_perception_roles_shortcut_strip_and_floating_control(tmp_path):
     assert {"completion_marker", "floating_control", "shortcut_strip", "dynamic_region"}.issubset(ROLES)
     obs = _base_obs(
         texts=[
@@ -88,6 +89,12 @@ def test_expanded_perception_roles_shortcut_strip_and_floating_control():
     assert cap_bounds[1] >= 220
     assert cap_bounds[3] <= 1200
     assert len(info["excluded_controls"]) == 2
+    save_observation(tmp_path, floated)
+    result = {"frame_observations": [str(tmp_path)], "frame_viewports": [info]}
+    assert frame_role_applied("shortcut_strip", result)
+    assert frame_role_applied("floating_control", result)
+    info["excluded_controls"] = []
+    assert not frame_role_applied("floating_control", result)
 
 
 def test_learned_dynamic_region_passes_seam_and_offline_verify(tmp_path):
@@ -124,6 +131,11 @@ def test_learned_dynamic_region_passes_seam_and_offline_verify(tmp_path):
     seam = match_overlap(f1, f2, dynamic_regions=regions)
     assert seam["verified"] is True and seam["overlap"] == h - 420
     assert seam.get("dynamic_regions")
+    save_observation(tmp_path / "second", bound)
+    accepted = {"frame_observations": ["first", str(tmp_path / "second")],
+                "frame_viewports": [{}, {"viewport_physical": [0, 160, w, 160 + h]}], "seams": [seam]}
+    assert frame_role_applied("dynamic_region", accepted)
+    assert not frame_role_applied("dynamic_region", {**accepted, "seams": [{}]})
 
     # Offline verify_capture_images re-verifies the exact seam using seam["dynamic_regions"].
     debug = tmp_path / "debug"
@@ -219,8 +231,11 @@ def test_layout_exclude_band_validation_capture_review_and_promotion(tmp_path):
     assert "repair.layout" in ctx["allowed_resolutions"]
 
     # 3. End-to-end: top fade anchor via OCR -> preview -> submit -> review_capture -> capture_viewport -> promote!
+    from geo_collector.platforms import PACKAGES
+
     w, h = 720, 1600
     obs = _base_obs(
+        pkg=PACKAGES["xiaohe"],
         texts=[{"text": "AI生成非医疗诊断", "confidence": 0.99, "bounds": [80, 120, 640, 160]}],
     )
     store = RuleStore(tmp_path / "rules")
@@ -279,7 +294,7 @@ def test_layout_exclude_band_validation_capture_review_and_promotion(tmp_path):
 
     # Lazy OCR triggers inside decorate() even when an observation arrives with texts=[] (NEEDS_BODY_OCR=False).
     ocr_called = []
-    obs_no_ocr = _base_obs(texts=[])
+    obs_no_ocr = _base_obs(pkg=obs.package, texts=[])
     def fake_recognize(o):
         ocr_called.append(1)
         o.texts = [{"text": "AI生成非医疗诊断", "confidence": 0.99, "bounds": [80, 120, 640, 160]}]

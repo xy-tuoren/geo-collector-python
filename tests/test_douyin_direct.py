@@ -12,9 +12,10 @@ from geo_collector.capture import answer_viewport, direct_question_bubble, lates
 from geo_collector.images import CaptureError
 from geo_collector.device import DeviceError, Observation
 from geo_collector.platforms import douyin_direct as direct
-from geo_collector.recovery import NeedsRepair, StepEngine
+from geo_collector.recovery import NeedsRepair, StepEngine, save_observation, submit_repair
 from geo_collector.rules import RuleStore, locate
 from geo_collector.storage import read_json
+from geo_collector.tasks import activate, bind_tasks
 from test_workflow import Capture, state
 
 
@@ -199,6 +200,108 @@ def test_named_discovery_new_session_and_exact_single_submission(tmp_path, scale
     assert [c for c in phone.calls if c[0] == "send"] == [("send", run["tasks"][0]["text"])]
     assert [c for c in phone.calls if c[0] == "new_session"] == [("new_session",)]
     assert run["agent_requests"] == 0
+
+
+def test_send_handoff_explains_read_only_evidence_without_replay():
+    from geo_collector.goals import repair_context
+    goal = repair_context({"entry": direct.ID, "phase": "submitting"}, "douyin-direct.send", "视口正在变化")
+    required = " ".join(goal["objective"]["required_evidence"])
+    assert "最新" in required and "输入框" in required and "末尾" in required
+
+
+@pytest.mark.parametrize("transition", ["settles", "oscillates", "draft"])
+def test_post_send_waits_for_consistent_viewport_before_reading(tmp_path, transition):
+    class CollapsingComposer(DirectPhone):
+        reads = 0
+        first_scroll = None
+
+        def observe(self, ocr=False):
+            page = super().observe(ocr)
+            if self.stage == "answer":
+                self.reads += 1
+                if self.reads == 1 or (transition == "oscillates" and self.reads % 2):
+                    # Android can report the old expanded composer for one frame.
+                    editor = next(n for n in page.nodes if n["class_name"].endswith("EditText"))
+                    editor["bounds"] = [134, 1250, 586, 1295]
+                    page.xml = page.xml.replace("[134,1448][586,1493]", "[134,1250][586,1295]")
+                elif transition == "draft":
+                    next(n for n in page.nodes if n["class_name"].endswith("EditText"))["text"] = "另一个草稿"
+            return page
+
+        def swipe(self, *args, **kwargs):
+            if self.stage == "answer" and self.first_scroll is None:
+                self.first_scroll = self.reads
+            super().swipe(*args, **kwargs)
+
+    phone, run, root = CollapsingComposer(), state(direct.ID), tmp_path / "run"
+    store = RuleStore(tmp_path / "rules")
+    if transition == "settles":
+        workflow.run_questions(phone, store, root, run)
+        assert run["status"] == "complete" and run["agent_requests"] == 0
+        assert phone.first_scroll >= 3
+        assert direct.submission_evidence(run["tasks"][0], root)
+    else:
+        with pytest.raises(NeedsRepair) as paused:
+            workflow.run_questions(phone, store, root, run)
+        assert phone.first_scroll is None
+        assert read_json(Path(paused.value.request))["allowed_resolutions"] == ["resume"]
+        assert run["tasks"][0]["phase"] == "submitting"
+    assert [c for c in phone.calls if c[0] == "send"] == [("send", run["tasks"][0]["text"])]
+
+
+@pytest.mark.parametrize("change", ["none", "new_message", "draft", "missing", "unrelated", "older"])
+def test_resume_legacy_loading_snapshot_uses_real_preflight_and_requests_a_new_target(tmp_path, change):
+    # Prior releases saved a loading frame as the toggle baseline and the actual
+    # last observation as before-reset. Resume must not blindly retry the old tap.
+    root = tmp_path / "run"
+    store = RuleStore(tmp_path / "rules")
+    phone = DirectPhone(stage="clean")
+    run = state(direct.ID, phase="open")
+    bind_tasks(run, phone.serial)
+    task = run["tasks"][0]
+    task["direct_open"] = {"stage": "session_request"}
+    activate(run, task)
+    debug = root / "调试产物"
+    debug.mkdir(parents=True)
+    snapshot = debug / "inflight-before.png"
+    Image.new("RGB", (720, 1600), "grey").save(snapshot)
+    run["inflight"] = {"step": "douyin-direct.new_session", "risk": "toggle",
+                       "package": direct.PACKAGE, "before": snapshot.stat().st_mtime,
+                       "before_snapshot": str(snapshot), "physical_size": [720, 1600]}
+    origin = debug / direct.ID / "001" / "before-reset"
+    save_observation(origin, DirectPhone(stage="answer").observe() if change == "unrelated" else phone.observe())
+    if change == "older":
+        import os
+        earlier = snapshot.stat().st_mtime - 60
+        os.utime(origin / "screen.png", (earlier, earlier))
+    StepEngine(phone, store, root, run).save()
+    with pytest.raises(NeedsRepair) as locked:
+        workflow.run_questions(phone, store, root, run)
+    assert read_json(Path(locked.value.request))["uncertain_action"]
+    if change == "new_message":
+        phone.stage, phone.question = "answer", "另一道题目"
+    elif change == "draft":
+        phone.draft = "未提交的草稿"
+    elif change == "missing":
+        (origin / "screen.png").unlink()
+    with pytest.raises(NeedsRepair) as relocated:
+        workflow.run_questions(phone, store, root, read_json(debug / "run.json"))
+    assert not phone.calls
+    file = Path(relocated.value.request)
+    request = read_json(file)
+    if change != "none":
+        assert file == Path(locked.value.request)
+        assert request["uncertain_action"] and "repair.explore" not in request["allowed_resolutions"]
+        return
+    assert not request["uncertain_action"] and "repair.explore" in request["allowed_resolutions"]
+    assert read_json(Path(locked.value.request))["status"] == "reverted_to_before"
+    submit_repair(file, plan={"actions": [{"type": "tap", "target": {
+        "kind": "node", "attr": "text", "value": "新会话"}}]}, sha256=request["sha256"])
+    restored = read_json(debug / "run.json")
+    workflow.run_questions(phone, store, root, restored)
+    assert restored["status"] == "complete"
+    assert phone.calls.count(("new_session",)) == 1
+    assert phone.calls.count(("send", task["text"])) == 1
 
 
 def test_existing_branded_chat_skips_discovery(tmp_path):
@@ -475,7 +578,7 @@ def test_submission_recovery_refuses_unsafe_or_unproven_scene_without_scrolling(
         run["tasks"][0]["text"] = "断点原题被更换"
     else:
         (tmp_path / "run/调试产物/douyin-direct/001/before-send/observation.json").unlink()
-    with pytest.raises(NeedsRepair):
+    with pytest.raises(ValueError if fault == "question" else NeedsRepair):
         workflow.run_questions(phone, store, tmp_path / "run", run)
     assert phone.read_scrolls == []
     assert run["tasks"][0]["phase"] == "submitting"
@@ -536,6 +639,44 @@ def test_latest_bubble_never_skips_different_or_partly_visible_question(clipped)
     else:
         with pytest.raises(CaptureError, match="第一条用户问题不匹配"):
             direct_question_bubble(observation, phone.question, viewport)
+
+
+@pytest.mark.parametrize("readback,score,accepted", [
+    ("字符有什么区别", .97, True),
+    ("字符有什么区別", .99, False),
+    ("字符有什么区别", .60, False),
+])
+def test_tinted_bubble_rechecks_luminance_without_glyph_substitution(monkeypatch, readback, score, accepted):
+    from collections import OrderedDict
+    from types import SimpleNamespace
+    from geo_collector import capture_state
+
+    phone = DirectPhone(stage="answer")
+    phone.question = "字符有什么区別"
+    page = phone.observe()
+    original = page.png
+    expected = "字符有什么区别"
+    gray_seen = []
+
+    def recognize(pixels, **_):
+        gray = (pixels[:, :, 0] == pixels[:, :, 1]).all() and (pixels[:, :, 1] == pixels[:, :, 2]).all()
+        if gray:
+            gray_seen.append(True)
+        return SimpleNamespace(boxes=[[(30, 30), (300, 30), (300, 60), (30, 60)]],
+                               txts=[readback if gray else phone.question], scores=[score if gray else .99])
+
+    monkeypatch.setattr(capture_state, "_ROI_OCR_ENGINE", recognize)
+    monkeypatch.setattr(capture_state, "_ROI_OCR_CACHE", OrderedDict())
+    view = answer_viewport(page)
+    if accepted:
+        match = direct_question_bubble(page, expected, view)
+        assert match["text"] == expected
+        assert match["bounds"][1] <= match["text_bounds"][1] < match["text_bounds"][3] <= match["bounds"][3]
+    else:
+        with pytest.raises(CaptureError, match="第一条用户问题不匹配"):
+            direct_question_bubble(page, expected, view)
+    assert len(gray_seen) == 1
+    assert page.png == original and latest_user_bubble(page, view)["text"] == phone.question
 
 
 def test_foreground_miniapp_reuses_activity_without_launcher_reset_and_waits_for_results(tmp_path, monkeypatch):
@@ -786,6 +927,7 @@ def test_stale_batch_draft_cleared_at_session_boundary_only_for_batch_tasks(tmp_
         {"entry": direct.ID, "index": 2, "text": "当前新题怎么处理？", "status": "pending", "phase": "open",
          "direct_open": {"stage": "session_boundary"}},
     ]
+    run["questions"] = [{"index": t["index"], "text": t["text"]} for t in run["tasks"]]
     run["cursor"] = 1
     workflow.run_questions(phone, RuleStore(tmp_path / "rules1"), tmp_path / "run1", run)
     assert phone.cleared == 1

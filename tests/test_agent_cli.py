@@ -50,7 +50,7 @@ def test_entries_query_never_initializes_a_device(monkeypatch):
     monkeypatch.setattr(device, "Device", lambda **kwargs: pytest.fail("entries is offline"))
     result = cli.execute(cli.parser().parse_args(["entries"]))
     assert {item["id"] for item in result["entries"]} == {
-        "xiaohe", "doubao", "qianwen", "kimi", "douyin", "toutiao", "douyin-direct", "baidu-wenxin", "baidu-health",
+        "xiaohe", "doubao", "qianwen", "kimi", "yuanbao", "wenxin", "douyin", "toutiao", "douyin-direct", "baidu-wenxin", "baidu-health",
     }
     assert sum(item["default_selected"] for item in result["entries"]) == 2
 
@@ -175,6 +175,24 @@ def test_log_command_auto_discovers_latest_run_and_condenses_timeline(tmp_path, 
     events_seen = [item["event"] for item in drill["tasks"][0]["timeline"]]
     assert "answer_frame_captured x2" in events_seen
     assert "frame_settled" not in events_seen
+
+
+def test_log_counts_verified_profile_promotion_once_and_includes_it_in_issues(tmp_path):
+    from geo_collector.storage import event, write_json
+
+    debug = tmp_path / "调试产物"
+    write_json(debug / "run.json", {"status": "complete", "tasks": [
+        {"entry": "qianwen", "index": 1, "status": "complete", "outcome": "captured", "text": "测试问题"},
+    ]})
+    context = {"entry": "qianwen", "question_index": 1, "step": "profile.qianwen"}
+    event(debug / "events.jsonl", "platform_profile_learned", **context, reusable=False)
+    event(debug / "events.jsonl", "profile_rule_promoted", **context, capture_complete=True)
+
+    result = cli.execute(cli.parser().parse_args(["log", str(tmp_path), "--issues"]))
+    assert result["summary"]["rules_promoted"] == 1
+    assert [(row["event"], row["step"]) for row in result["issues"]] == [
+        ("profile_rule_promoted", "profile.qianwen")
+    ]
 
 
 def test_log_export_packs_high_signal_debug_bundle_and_excludes_bulky_frames(tmp_path, monkeypatch):

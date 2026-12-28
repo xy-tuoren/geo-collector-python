@@ -16,7 +16,8 @@ from geo_collector.platforms import doubao
 from geo_collector.recovery import NeedsRepair, StepEngine, submit_repair
 from geo_collector.rules import RuleStore
 from geo_collector.storage import read_json, write_json
-from geo_collector.workflow import _purge_mismatched_task_state, prepare_retry_failed, recover_current
+from geo_collector.tasks import activate, bind_tasks
+from geo_collector.workflow import prepare_retry_failed, recover_current
 from test_capture import FakeDevice as CaptureDevice, FakeEngine as CaptureEngine, fast_capture
 from test_recovery import PACKAGE, FakeDevice as RecoveryDevice, engine as recovery_engine, is_ready, observation as rec_obs, perform, recipe, request_for
 
@@ -221,9 +222,8 @@ def test_doubao_citation_expand_spec_hardening_and_renamed_id_fallback():
     assert hints
 
 
-def test_cross_task_stale_checkpoints_and_candidates_purged_cleanly(tmp_path):
-    """Reproduces Doubao #53卡点 4: Xiaohe #38 leftover capture_objective, flow_candidates,
-    layout_candidates, body_resume and products_resume are purged before Doubao #53 starts."""
+def test_cross_task_legacy_checkpoints_are_retained_only_by_their_verified_owner(tmp_path):
+    """Xiaohe #38 and Doubao #53 cannot inherit each other's actions or evidence."""
     run_dir = tmp_path / "run"
     (run_dir / "调试产物").mkdir(parents=True)
     stale_req = run_dir / "调试产物" / "repairs" / "stale" / "request.json"
@@ -245,28 +245,21 @@ def test_cross_task_stale_checkpoints_and_candidates_purged_cleanly(tmp_path):
             {"entry": "doubao", "index": 53, "text": "益气健脾口服液", "status": "pending", "phase": "start"},
         ],
     }
-    engine = StepEngine(RecoveryDevice(rec_obs()), RuleStore(tmp_path / "rules"), run_dir, state)
-    _purge_mismatched_task_state(engine, state["tasks"][1])
-    for key in ("capture_objective", "flow_candidates", "layout_candidates", "body_resume", "products_resume", "capture_preparation", "pending_request"):
-        assert key not in state
-
-    # An inflight send MUST still block switching to another task.
-    state["inflight"] = {"step": "xiaohe.send", "risk": "send"}
-    with pytest.raises(RuntimeError, match="未确认的发送断点"):
-        _purge_mismatched_task_state(engine, state["tasks"][1])
-
-    # prepare_retry_failed also clears capture_objective, flow_candidates, layout_candidates, conservative_scroll.
-    state.pop("inflight")
-    state.update(
-        capture_objective="capture.body",
-        flow_candidates={"k": {}},
-        layout_candidates={"k": {}},
-        conservative_scroll={"entry": "doubao", "index": 53},
-    )
+    from copy import deepcopy
+    with pytest.raises(ValueError, match="断点"):
+        bind_tasks(deepcopy(state), "phone")
+    state.pop("capture_preparation")
+    bind_tasks(state, "phone")
+    with pytest.raises(ValueError, match="暂停"):
+        activate(state, state["tasks"][1])
+    assert Path(state["pending_request"]) == stale_req
+    StepEngine(RecoveryDevice(rec_obs()), RuleStore(tmp_path / "rules"), run_dir, state)._close_request(stale_req, "deferred")
     retried = prepare_retry_failed(run_dir, state)
     assert retried == ["xiaohe/038"]
-    for key in ("capture_objective", "flow_candidates", "layout_candidates", "conservative_scroll"):
+    activate(state, state["tasks"][1])
+    for key in ("capture_objective", "flow_candidates", "layout_candidates", "body_resume", "products_resume", "pending_request"):
         assert key not in state
+    assert state["tasks"][0]["checkpoint"]["products_resume"]["index"] == 38
 
 
 def test_recapture_body_allowed_for_doubao_and_sets_conservative_scroll(tmp_path):
@@ -386,3 +379,149 @@ def test_transient_foreground_flicker_recovers_readonly_while_persistent_switch_
     with pytest.raises(CaptureError, match="前台应用发生变化"):
         cap2._observe()
     assert not dev2.actions
+
+
+def test_quota_exhausted_trips_entry_circuit_breaker_without_halting_other_entries(tmp_path, monkeypatch):
+    """Under continue_on_error, a quota_exhausted failure marks the triggering task and skips
+    remaining pending tasks for that same entry, does NOT trip the 3-failure global abort for
+    other entries, and lets retry-failed cleanly requeue those skipped tasks later."""
+    from geo_collector import workflow
+    from geo_collector.platforms import kimi
+
+    run_dir = tmp_path / "quota_batch"
+    kimi_req_dir = run_dir / "调试产物" / "repairs" / "kimi-quota"
+    kimi_req_dir.mkdir(parents=True)
+    png_bytes = _png(Image.new("RGB", (1080, 2400), "white"))
+    (kimi_req_dir / "screen.png").write_bytes(png_bytes)
+    write_json(kimi_req_dir / "observation.json", {
+        "package": kimi.PACKAGE,
+        "activity": "com.moonshot.kimichat.MainActivity",
+        "logical_size": [1080, 2400],
+        "physical_size": [1080, 2400],
+        "version": "3.2.1",
+        "nodes": [
+            {"package": kimi.PACKAGE, "class_name": "android.widget.ImageView", "resource_id": "",
+             "text": "", "description": "重新发送", "bounds": [300, 340, 380, 420], "clickable": True},
+            {"package": kimi.PACKAGE, "class_name": "android.widget.TextView", "resource_id": "",
+             "text": "额度已用尽 去升级", "description": "", "bounds": [100, 480, 600, 540], "clickable": False},
+        ],
+        "texts": [],
+    })
+    req_file = kimi_req_dir / "request.json"
+    write_json(req_file, {
+        "version": 1,
+        "request_id": "kimi-quota",
+        "status": "pending",
+        "step": "capture.review",
+        "goal": "确认本题回答已生成完毕",
+        "reason": "Kimi提示额度已用尽，未生成有效回答，不能重新发送",
+        "entry": "kimi",
+        "question_index": 1,
+        "package": kimi.PACKAGE,
+        "sha256": "0" * 64,
+        "screenshot": str(kimi_req_dir / "screen.png"),
+        "observation": str(kimi_req_dir / "observation.json"),
+        "run_directory": str(run_dir),
+        "allowed_resolutions": ["resume", "recover.skip-current"],
+        "readonly": True,
+        "uncertain_send": False,
+        "uncertain_action": False,
+    })
+
+    state = {
+        "mode": "batch",
+        "serial": "fake-phone",
+        "continue_on_error": True,
+        "entries": ["kimi", "xiaohe"],
+        "questions": [
+            {"index": 1, "text": "问题一"},
+            {"index": 2, "text": "问题二"},
+            {"index": 3, "text": "问题三"},
+        ],
+        "tasks": [
+            {"entry": "kimi", "index": 1, "text": "问题一", "status": "pending", "phase": "capture"},
+            {"entry": "kimi", "index": 2, "text": "问题二", "status": "pending", "phase": "start"},
+            {"entry": "kimi", "index": 3, "text": "问题三", "status": "pending", "phase": "start"},
+            {"entry": "xiaohe", "index": 1, "text": "问题一", "status": "pending", "phase": "start"},
+            {"entry": "xiaohe", "index": 2, "text": "问题二", "status": "pending", "phase": "start"},
+            {"entry": "xiaohe", "index": 3, "text": "问题三", "status": "pending", "phase": "start"},
+        ],
+        "cursor": 0,
+        "status": "pending",
+    }
+    write_json(run_dir / "调试产物" / "run.json", state)
+
+    calls = []
+
+    class DummyDevice:
+        serial = "fake-phone"
+        def launch(self, package, restart=False):
+            calls.append(("launch", package))
+        def observe(self, ocr=False):
+            return Observation(png_bytes, "<hierarchy/>", kimi.PACKAGE, "Main", (1080, 2400), (1080, 2400), "3.2.1", [], [])
+
+    def fake_advance(self, key, **kwargs):
+        _, task = self._rows[key]
+        calls.append(("advance", task["entry"], task["index"]))
+        if task["entry"] == "kimi":
+            assert task["index"] == 1, "subsequent kimi tasks must be skipped without executing"
+            state["pending_request"] = str(req_file)
+            state["entry"], state["index"], state["phase"] = "kimi", 1, "capture"
+            task["status"] = "running"
+            write_json(run_dir / "调试产物" / "run.json", state)
+            self._pause_or_defer(task, run_dir / "调试产物" / "kimi" / "001", NeedsRepair(req_file))
+            return self.inspect(key)
+        task["submission"]["status"] = "confirmed"
+        task.update(status="complete", phase="done", outcome="captured")
+        return self.inspect(key)
+
+    monkeypatch.setattr(workflow.TaskRunner, "advance", fake_advance)
+    monkeypatch.setattr(workflow, "extract_run", lambda *a, **k: {"tasks": 1, "with_product_card": 0, "total_product_cards": 0, "jsonl": "", "csv": ""}, raising=False)
+
+    workflow.run_questions(DummyDevice(), RuleStore(tmp_path / "rules"), run_dir, state, continue_on_error=True)
+
+    assert [c for c in calls if c[0] == "advance"] == [
+        ("advance", "kimi", 1),
+        ("advance", "xiaohe", 1),
+        ("advance", "xiaohe", 2),
+        ("advance", "xiaohe", 3),
+    ]
+    kimi_tasks = [t for t in state["tasks"] if t["entry"] == "kimi"]
+    xiaohe_tasks = [t for t in state["tasks"] if t["entry"] == "xiaohe"]
+    assert all(t["status"] == "failed" and t.get("quota_exhausted") is True and t.get("entry_circuit_breaker") is True for t in kimi_tasks)
+    assert all(t["status"] == "complete" for t in xiaohe_tasks)
+    assert state["status"] == "incomplete"
+
+    # When quota is restored later, retry-failed cleanly requeues all 3 kimi tasks and clears stale flags.
+    retried = prepare_retry_failed(run_dir, state)
+    assert retried == ["kimi/001", "kimi/002", "kimi/003"]
+    assert all(t["status"] == "pending" and "quota_exhausted" not in t and "entry_circuit_breaker" not in t for t in kimi_tasks)
+    assert kimi_tasks[0].get("retry_identity_required") is True
+    assert "retry_identity_required" not in kimi_tasks[1]
+
+
+def test_settled_reuses_ocr_on_unchanged_scroll_end_frame():
+    """Unchanged scroll-end frames reuse previous viewport OCR without re-running RapidOCR."""
+    phone = CaptureDevice(references=False)
+    ocr_calls = [0]
+    orig_observe = phone.observe
+
+    def observe_no_ocr(ocr=False):
+        obs = orig_observe(ocr=False)
+        return replace(obs, texts=[]) if not ocr else obs
+
+    def counting_recognize(obs):
+        ocr_calls[0] += 1
+        obs.texts = [{"text": "测试回答内容", "confidence": 0.99, "bounds": (20, 200, 300, 240)}]
+        return obs.texts
+
+    phone.observe = observe_no_ocr
+    phone.recognize = counting_recognize
+    cap, _ = fast_capture(phone)
+    cap.package = phone.package
+    cap.viewport = (0, 100, 360, 700)
+    first = cap._settled(need_ocr=True)
+    assert ocr_calls[0] == 1 and first.texts
+    second = cap._settled(need_ocr=True, reuse_ocr_from=first, reuse_bounds=cap.viewport)
+    assert ocr_calls[0] == 1, "unchanged frame should reuse OCR without another recognize() call"
+    assert second.texts == first.texts

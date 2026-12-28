@@ -80,6 +80,29 @@ def test_skip_current_isolates_stuck_task_and_blocks_uncertain_send(tmp_path):
     assert state["tasks"][0]["status"] == "pending"
 
 
+def test_recovery_uses_paused_identity_even_with_an_earlier_failure(tmp_path):
+    pending = tmp_path / "调试产物" / "repairs" / "second" / "request.json"
+    write_json(pending, {"step": "doubao.new_session", "entry": "doubao", "question_index": 2, "status": "pending"})
+
+    class Phone:
+        serial = "device"
+
+    state = {"serial": Phone.serial, "mode": "batch", "entry": "doubao", "index": 2, "cursor": 1,
+             "status": "needs_repair", "pending_request": str(pending), "phase": "open",
+             "tasks": [
+                 {"entry": "doubao", "index": 1, "text": "甲", "phase": "capture", "status": "failed"},
+                 {"entry": "doubao", "index": 2, "text": "乙", "phase": "open", "status": "needs_repair"},
+                 {"entry": "doubao", "index": 3, "text": "丙", "phase": "start", "status": "pending"},
+             ]}
+    with pytest.raises(ValueError, match="暂停"):
+        prepare_retry_failed(tmp_path, state)
+    recover_current(Phone(), RuleStore(tmp_path / "rules"), tmp_path, state, "skip-current", "当前题无法打开")
+    assert [t.get("skipped", False) for t in state["tasks"]] == [False, True, False]
+    assert state["recovery_actions"][-1]["index"] == 2
+    assert state["cursor"] == 2
+    assert read_json(pending)["status"] == "skipped_by_recovery"
+
+
 def test_max_repairs_per_task_circuit_breaker_and_handoff_hint(tmp_path):
     from test_workflow import Phone
 
@@ -126,9 +149,8 @@ def test_max_repairs_per_task_circuit_breaker_and_handoff_hint(tmp_path):
     assert "recover.skip-current" in summary["allowed_resolutions"]
     assert "circuit_breaker_hint" in summary and "skip-current" in summary["circuit_breaker_hint"]
 
-    # Force a fresh request at threshold (>= max_repairs_per_task=2): clear pending_request and resume.
-    # Task #1 trips the circuit breaker automatically and advances to task #2!
-    state.pop("pending_request", None)
+    # Expire the old scene via the engine, keeping both views of the checkpoint consistent.
+    StepEngine(phone, store, run_dir, state)._close_request(Path(state["pending_request"]), "stale")
     state["tasks"][0]["repair_requests"] = 1  # next _request brings it to 2 == max_repairs_per_task!
 
     # Stop after task #1 is isolated by making task #2 pause once so we don't need full capture mock.
@@ -256,6 +278,31 @@ def test_opencv_pure_icon_detection_handoff_preview_and_template_promotion(tmp_p
     assert done is closed_obs
     assert len(tapped) == 1
     assert 470 <= tapped[0][0] <= 515 and 72 <= tapped[0][1] <= 116
+
+
+def test_handoff_limit_and_query_never_renumber_frozen_icons(tmp_path, monkeypatch):
+    image = Image.new("RGB", (540, 1200), "white")
+    draw = ImageDraw.Draw(image)
+    draw.ellipse((470, 72, 514, 116), outline="black", width=3)
+    draw.line((481, 83, 503, 105), fill="black", width=4)
+    draw.line((503, 83, 481, 105), fill="black", width=4)
+    nodes = [{"text": f"控件{i}", "resource_id": f"app:id/button_{i}", "clickable": True,
+              "bounds": [10, 200 + i*24, 100, 218 + i*24]} for i in range(35)]
+    scene = Observation(_png(image), "<hierarchy/>", xiaohe.PACKAGE, "Main", image.size, image.size, "1", nodes, [])
+    engine = StepEngine(None, RuleStore(tmp_path / "rules"), tmp_path, {"entry": "xiaohe", "index": 1})
+    with pytest.raises(NeedsRepair) as stopped:
+        engine._request("overlay.dismiss", "关闭浮层", scene, (), "改版")
+    file = Path(stopped.value.request)
+    monkeypatch.setattr("geo_collector.handoff.detect_pure_icons", lambda *_a, **_k: pytest.fail("同一请求只检测一次"))
+    tables = [build_handoff(tmp_path, limit=n)["targets"] for n in (16, 24, 48)]
+    assert "n17" not in tables[0] and "n17" in tables[1]
+    assert all(t["ic1"] == tables[0]["ic1"] for t in tables)
+    assert handoff_summary(tmp_path, query="控件31")["query_matches"]["nodes"]
+    assert submit_repair(file, candidate="ic1", sha256=read_json(file)["sha256"], preview=True)["next"] == "submit_then_resume"
+    (file.parent / "candidates.json").write_text("{}")
+    with pytest.raises(ValueError, match="候选表"):
+        submit_repair(file, candidate="ic1", sha256=read_json(file)["sha256"])
+    assert not (file.parent / "response.json").exists()
 
 
 def test_declarative_platform_profile_hot_update_cli_and_bundle_sync(tmp_path):
@@ -588,6 +635,25 @@ def test_real_device_stress_fixes_kmp_miniapp_reading_order_baidu_tabs_and_home_
     recover_current(LauncherPhone(), RuleStore(tmp_path / "rules"), run_dir, rec_state, "retry-current", "桌面热唤醒")
     assert launched == [(baidu_common.PACKAGE, False)]
     assert rec_state["status"] == "running"
+
+
+def test_new_profile_keeps_precedence_when_an_old_rule_records_a_late_success(tmp_path):
+    from geo_collector.profiles import get_profile
+
+    store = RuleStore(tmp_path / "rules")
+    obs = Observation(_png(Image.new("RGB", (540, 1200), "white")), "<hierarchy/>",
+                      "com.aliyun.tongyi", "com.ucpro.MainActivity", (540, 1200), (540, 1200),
+                      "7.7.7", nodes=[], texts=[])
+    store.set_profile("qianwen", {"viewport_trim": {"left": 0.0}})
+    step = "profile.qianwen"
+    old_revision = store.get(obs.package, step)["revision"]
+    store.promote(obs.package, step, {"profile": {"entry": "qianwen", "viewport_trim": {"top": .0125}}},
+                  obs, "agent", entry="qianwen")
+    # The older profile participated before repair. Its reuse receipt is written last.
+    store.record_success(obs.package, step, old_revision, obs)
+    fresh = StepEngine(object(), RuleStore(store.root), tmp_path / "second", {"entry": "qianwen"})
+    assert get_profile(fresh.decorate(obs))["viewport_trim"] == {"top": .0125}
+    assert store.get_profile("qianwen")["viewport_trim"] == {"top": .0125}
 
 
 def test_rule_store_profile_candidates_match_across_activities_and_ratios(tmp_path):

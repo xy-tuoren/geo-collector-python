@@ -16,13 +16,16 @@ from test_capture import FakeEngine as CaptureEngine
 
 @pytest.mark.parametrize("entry", ["douyin", "toutiao"])
 def test_search_loading_only_allows_readonly_resume_and_preserves_recovery_choices(tmp_path, entry):
+    from geo_collector.platforms import PACKAGES
     from geo_collector.teach import TeachSession
 
     state = {"entry": entry, "index": 1, "phase": "submitted", "tasks": [
-        {"entry": entry, "index": 1, "text": "完整原题"}]}
-    machine = StepEngine(FakeDevice(observation()), RuleStore(tmp_path / "rules"), tmp_path, state)
+        {"entry": entry, "index": 1, "text": "完整原题"},
+        {"entry": entry, "index": 2, "text": "下一题"}]}
+    scene = replace(observation(), package=PACKAGES[entry])
+    machine = StepEngine(FakeDevice(scene), RuleStore(tmp_path / "rules"), tmp_path, state)
     with pytest.raises(NeedsRepair) as stopped:
-        machine._request(entry + ".results_ready", "等待首屏加载", observation(), (), "加载中")
+        machine._request(entry + ".results_ready", "等待首屏加载", scene, (), "加载中")
     file = Path(stopped.value.request)
     request = read_json(file)
     assert request["readonly"] and request["allowed_resolutions"] == ["resume"]
@@ -32,9 +35,10 @@ def test_search_loading_only_allows_readonly_resume_and_preserves_recovery_choic
     assert not machine.device.actions and not (file.parent / "response.json").exists()
     with pytest.raises(ValueError, match="只允许 resume"):
         TeachSession(machine.device, machine.store, tmp_path, state).perception("answer_page", recipe()["actions"][0]["target"])
-    write_json(file.parent / "response.json", {"request_id": request["request_id"], "sha256": request["sha256"], "recipe": plan})
+    write_json(file.parent / "response.json", {"request_id": request["request_id"], "sha256": request["sha256"],
+                                                "candidates_sha256": request["candidates_sha256"], "recipe": plan})
     with pytest.raises(ValueError, match="只读完整性复查"):
-        machine._request(entry + ".results_ready", "等待首屏加载", observation(), (), "加载中")
+        machine._request(entry + ".results_ready", "等待首屏加载", scene, (), "加载中")
     assert state["pending_request"] == str(file) and not machine.device.actions
     assert "recover.reenter-answer" in repair_context(state, "capture.review", "回答页丢失")["allowed_resolutions"]
     state["products_resume"] = {"phase": "list"}
@@ -169,10 +173,29 @@ def test_exploration_cannot_send_or_replay_uncertain_action(tmp_path):
     with pytest.raises(NeedsRepair) as stopped:
         machine.perform("goal.open", "打开", PACKAGE, is_ready)
     request = read_json(Path(stopped.value.request))
-    submit_repair(stopped.value.request, plan={**recipe("发送"), "explore": True}, sha256=request["sha256"])
-    with pytest.raises(RuntimeError, match="发送"):
+    unsafe = {**recipe("发送"), "explore": True}
+    with pytest.raises(ValueError, match="发送"):
+        submit_repair(stopped.value.request, plan=unsafe, sha256=request["sha256"])
+    response = Path(stopped.value.request).parent / "response.json"
+    assert not response.exists()
+    write_json(response, {**{k: request[k] for k in ("request_id", "sha256", "candidates_sha256")}, "recipe": unsafe})
+    with pytest.raises(ValueError, match="发送"):
         machine.perform("goal.open", "打开", PACKAGE, is_ready)
     assert not phone.actions and not machine.store.all()["rules"]
+
+
+@pytest.mark.parametrize("label", ["发送消息", "发送讯息", "重新发送", "确认发送", "立即支付", "Send"])
+def test_normal_looking_navigation_cannot_dispatch_an_irreversible_action(tmp_path, label):
+    phone = FakeDevice(observation())
+    phone.current.nodes[0].update(description=label, resource_id="shortcut")
+    machine = StepEngine(phone, RuleStore(tmp_path / "rules"), tmp_path, {"entry": "native", "index": 1, "phase": "open"})
+    with pytest.raises(NeedsRepair) as stopped:
+        machine.perform("goal.open", "打开", PACKAGE, is_ready)
+    file = Path(stopped.value.request)
+    with pytest.raises(ValueError):
+        submit_repair(file, plan=recipe("打开"), sha256=read_json(file)["sha256"])
+    assert not (file.parent / "response.json").exists()
+    assert phone.actions == []
 
 
 def test_role_handoff_resumes_verified_preparation_without_generation_or_top_rescan(tmp_path):
@@ -388,3 +411,26 @@ def test_capture_action_candidate_retains_its_request_and_cannot_replay_a_send_c
     with pytest.raises(NeedsRepair):
         run()
     assert len(phone.actions) == 2, "an uncommitted Agent action is still subject to send protection"
+
+
+def test_prune_route_preserves_hops_when_guard_only_has_generic_content_anchor():
+    from geo_collector.goals import prune_route
+
+    generic = {"activity": "MainActivity", "anchors": [{"kind": "node", "attr": "resource_id", "value": "android:id/content"}]}
+    specific_a = {"activity": "MainActivity", "anchors": [{"kind": "node", "attr": "text", "value": "对话"}]}
+    specific_b = {"activity": "MainActivity", "anchors": [{"kind": "node", "attr": "text", "value": "新建对话"}]}
+
+    # Generic-only guards must NOT be treated as identical-page self-loops.
+    generic_route = [
+        {"action": {"type": "tap", "target": {"kind": "template", "file": "menu.png"}}, "before": generic, "after": generic},
+        {"action": {"type": "tap", "target": {"kind": "node", "attr": "text", "value": "新建对话"}}, "before": generic, "after": generic},
+    ]
+    assert len(prune_route(generic_route)) == 2
+
+    # Specific guards still prune true self-loops cleanly.
+    loop_route = [
+        {"action": {"type": "tap", "target": {"kind": "node", "attr": "text", "value": "noop"}}, "before": specific_a, "after": specific_a},
+        {"action": {"type": "tap", "target": {"kind": "node", "attr": "text", "value": "打开"}}, "before": specific_a, "after": specific_b},
+    ]
+    pruned = prune_route(loop_route)
+    assert len(pruned) == 1 and pruned[0]["action"]["target"]["value"] == "打开"

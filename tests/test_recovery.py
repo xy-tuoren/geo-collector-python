@@ -105,6 +105,56 @@ def test_only_verified_repair_is_promoted_then_reused_without_agent(tmp_path):
     assert next_question.store.get(PACKAGE, "open")["revision"] == saved["revision"]
 
 
+def test_login_overlay_is_retired_on_real_foreground_change_without_reasking(tmp_path):
+    from geo_collector.handoff import handoff_summary
+
+    # The screen behind the login activity even looks like a finished step.
+    locked = replace(observation(ready=True), activity="app.LoginActivity")
+    machine = engine(tmp_path, device=FakeDevice(locked, observation(ready=True)))
+    file, request = request_for(machine, defaults=[recipe()])
+    assert request["readonly"] and request["allowed_resolutions"] == ["resume"]
+    assert handoff_summary(machine.run_dir)["triage"]["failure_class"] == "user_action_required"
+    assert not machine.device.actions
+    machine.device.current = observation()
+    assert is_ready(perform(machine, defaults=[recipe()]))
+    assert machine.state["agent_requests"] == 1 and len(machine.device.actions) == 1
+    assert read_json(file)["status"] == "screen_changed"
+
+
+def test_unanswered_request_refreshes_changing_menus_but_not_animations(tmp_path):
+    from geo_collector.handoff import handoff_summary
+
+    machine = engine(tmp_path)
+    old, request = request_for(machine)
+    machine.device.current = observation(color="green")
+    assert request_for(machine)[0] == old
+    machine.device.current = replace(observation(color="gray"), activity="Details", nodes=[
+        {"text": "下一步", "resource_id": "app:id/next_control", "bounds": [20, 100, 100, 145]}])
+    fresh, _ = request_for(machine)
+    assert fresh != old and read_json(old)["status"] == "screen_changed"
+    assert handoff_summary(machine.run_dir)["repeat_count"] == 1
+    with pytest.raises(ValueError, match="旧修复"):
+        submit_repair(old, sha256=request["sha256"], plan=recipe())
+    assert not machine.device.actions
+
+
+def test_returning_from_unrelated_window_replaces_only_the_unclaimed_navigation_scene(tmp_path):
+    from geo_collector.platforms import PACKAGES
+
+    package = PACKAGES["xiaohe"]
+    machine = engine(tmp_path, state={"entry": "xiaohe", "index": 1, "phase": "open"})
+    with pytest.raises(NeedsRepair) as paused:
+        machine._request("xiaohe.new_session", "进入空会话", observation(), (), "临时离开应用")
+    file = Path(paused.value.request)
+    assert read_json(file)["allowed_resolutions"] == ["resume"]
+    machine.device.current = replace(observation(), package=package)
+    with pytest.raises(NeedsRepair) as refreshed:
+        machine.perform("xiaohe.new_session", "进入空会话", package, is_ready)
+    assert read_json(file)["status"] == "screen_changed"
+    assert "teach.explore" in read_json(Path(refreshed.value.request))["allowed_resolutions"]
+    assert not machine.device.actions
+
+
 @pytest.mark.parametrize("scale", [1, 2])
 @pytest.mark.parametrize("change", ["video", "overlay", "activity", "label", "moved"])
 def test_repair_on_animated_page_requires_unchanged_named_control(tmp_path, scale, change):
@@ -280,6 +330,98 @@ def test_saved_rule_success_resets_failures_and_records_version(tmp_path):
     assert machine.state.get("agent_requests", 0) == 0
 
 
+@pytest.mark.parametrize("fault", [SystemExit, OSError])
+def test_lost_interrupt_ack_blocks_another_tap_until_the_overlay_is_gone(tmp_path, fault):
+    class LostAck(FakeDevice):
+        def tap(self, point, **kwargs):
+            self.actions.append(tuple(point))
+            if len(self.actions) == 1:
+                raise fault("lost dismissal acknowledgement")
+
+    blocked = observation()
+    blocked.nodes.append({"text": "广告", "bounds": [20, 200, 160, 240]})
+    machine = engine(tmp_path, device=LostAck(blocked))
+    interrupt = {"interrupt": {"detect": {"kind": "node", "attr": "text", "value": "广告"},
+                               "actions": recipe("备用入口")["actions"]}}
+    machine.store.promote(PACKAGE, "interrupt.ad", interrupt, blocked, "agent")
+    if fault is SystemExit:
+        with pytest.raises(SystemExit):
+            perform(machine, defaults=[recipe()])
+    else:
+        request_for(machine, defaults=[recipe()])
+    assert machine.device.actions == [(125.0, 120.0)]
+    resumed = engine(tmp_path, device=FakeDevice(blocked), store=machine.store,
+                     state=read_json(machine.run_dir / "调试产物" / "run.json"))
+    file, request = request_for(resumed, defaults=[recipe()])
+    assert request["uncertain_action"] and request["allowed_resolutions"] == ["resume"]
+    assert not resumed.device.actions
+    resumed.device.current, resumed.device.after = observation(), observation(ready=True)
+    assert is_ready(perform(resumed, defaults=[recipe()]))
+    assert resumed.device.actions == [(45.0, 120.0)]
+    assert read_json(file)["status"] != "pending"
+
+
+def test_new_version_success_never_reactivates_old_version_or_another_entry(tmp_path):
+    store, scene = RuleStore(tmp_path), observation()
+    store.promote(PACKAGE, "capture.question_top", recipe(), scene, "agent", entry="douyin")
+    store.invalidate(PACKAGE, "capture.question_top", "改版", 1, scene.version, immediate=True)
+    other = replace(scene, version="2")
+    assert store.get(PACKAGE, "capture.question_top", other, entry="douyin") is not None
+    store.record_success(PACKAGE, "capture.question_top", 1, other)
+    assert store.get(PACKAGE, "capture.question_top", scene, entry="douyin") is None
+    assert store.get(PACKAGE, "capture.question_top", other, entry="douyin-direct") is None
+    store.invalidate(PACKAGE, "capture.question_top", "又改版", 1, "2", immediate=True)
+    assert store.get(PACKAGE, "capture.question_top", scene, entry="douyin") is None
+    assert store.get(PACKAGE, "capture.question_top", other, entry="douyin") is None
+
+
+def test_bundle_preserves_both_routes_in_shared_app_after_merge_and_replace(tmp_path):
+    from geo_collector.platforms import PACKAGES
+    package, step = PACKAGES["douyin"], "capture.question_top"
+    scene = replace(observation(), package=package)
+    other = replace(scene, version="2")
+    source = RuleStore(tmp_path / "source")
+    source.promote(package, step, recipe(), scene, "agent", entry="douyin")
+    source.invalidate(package, step, "改版", 1, scene.version, immediate=True)
+    source.record_success(package, step, 1, other)
+    source.promote(package, step, recipe("备用入口"), other, "agent", entry="douyin-direct")
+    bundle = tmp_path / "shared.zip"
+    source.export_bundle(bundle)
+    dest = RuleStore(tmp_path / "dest")
+    dest.promote(package, step, {"actions": [{"type": "back"}]}, other, "agent", entry="douyin-direct")
+    dest.import_bundle(bundle)
+    dest.import_bundle(bundle, replace=True)
+    assert dest.get(package, step, scene, entry="douyin") is None
+    assert dest.get(package, step, other, entry="douyin")["recipe"] == recipe()
+    rows = dest.health()
+    assert len({row["revision"] for row in rows}) == len(rows) == 3
+    assert [row["blocked_versions"] for row in rows if row["entry"] == "douyin"] == [["1"]]
+    current = dest.get(package, step, other, entry="douyin-direct")
+    assert current["recipe"] == recipe("备用入口")
+    dest.record_success(package, step, current["revision"], other)
+    assert sum(row["successes"] for row in dest.health()) == 1
+
+
+def test_one_observation_uses_one_rule_snapshot_then_sees_later_publications(tmp_path):
+    class CountingStore(RuleStore):
+        reads = 0
+
+        def all(self):
+            self.reads += 1
+            return super().all()
+
+    store = CountingStore(tmp_path / "rules")
+    machine = engine(tmp_path, store=store)
+    scene = machine.observe()
+    assert store.reads == 1
+    scene.nodes[0]["package"] = PACKAGE
+    rule = {"perception": {"floating_control": recipe()["actions"][0]["target"]}}
+    store.promote(PACKAGE, "perception.floating_control", rule, scene, "agent")
+    store.reads = 0
+    assert any(n.get("collector_role") == "floating_control" for n in machine.observe().nodes)
+    assert store.reads == 1
+
+
 def test_response_requires_original_sha_is_write_once_and_rejects_closed_request(tmp_path):
     machine = engine(tmp_path)
     file, request = request_for(machine)
@@ -412,6 +554,24 @@ def test_uncertain_action_is_never_replayed_and_readonly_confirmation_clears_che
     assert read_json(file)["status"] != "pending"
 
 
+def test_toggle_compares_against_last_preflight_instead_of_loading_frame(tmp_path):
+    phone = FakeDevice(observation(color="black"))
+    machine = engine(tmp_path, device=phone)
+
+    def preflight():
+        # The page finishes rendering after selection but before the actual tap.
+        phone.current = observation()
+        return machine.observe()
+
+    file, request = request_for(machine, defaults=[recipe()], risk="toggle", before_action=preflight)
+    assert not request["uncertain_action"] and "inflight" not in machine.state
+    assert phone.actions == [(45.0, 120.0)]
+    submit_repair(file, plan=recipe("备用入口"), sha256=request["sha256"])
+    phone.after = observation(ready=True)
+    assert is_ready(perform(machine, risk="toggle", before_action=preflight))
+    assert phone.actions == [(45.0, 120.0), (125.0, 120.0)]
+
+
 def test_inert_toggle_after_full_postcondition_timeout_can_use_a_new_repair_target(tmp_path):
     machine = engine(tmp_path)
     file, request = request_for(machine, defaults=[recipe()], risk="toggle")
@@ -428,6 +588,98 @@ def test_inert_toggle_after_full_postcondition_timeout_can_use_a_new_repair_targ
     assert machine.device.actions == [(45.0, 120.0), (125.0, 120.0)]
     assert machine.store.get(PACKAGE, "open")["recipe"] == recipe("备用入口")
     assert read_json(file)["status"] == "verified"
+
+
+@pytest.mark.parametrize("change", ["activity", "version", "control", "package"])
+def test_changed_toggle_preflight_never_taps_a_stale_control(tmp_path, change):
+    phone = FakeDevice(observation())
+    machine = engine(tmp_path, device=phone)
+    if change == "control":
+        current = replace(phone.current, nodes=[{**phone.current.nodes[0], "bounds": [107, 202, 154, 256]}])
+    else:
+        current = replace(phone.current, **{change: "different"})
+    _, request = request_for(machine, defaults=[recipe()], risk="toggle", before_action=lambda: current)
+    assert phone.actions == []
+    assert "inflight" not in machine.state and not request["uncertain_action"]
+
+
+@pytest.mark.parametrize("source", ["builtin", "repair", "explore"])
+def test_lost_navigation_ack_never_replays_or_clears_on_another_goal(tmp_path, source):
+    class Interrupted(FakeDevice):
+        def tap(self, point, *, expected_package):
+            super().tap(point, expected_package=expected_package)
+            raise SystemExit("lost acknowledgement")
+
+    machine = engine(tmp_path, device=Interrupted(observation()))
+    if source != "builtin":
+        old, request = request_for(machine)
+        plan = recipe()
+        if source == "explore":
+            plan["explore"] = True
+        submit_repair(old, plan=plan, sha256=request["sha256"])
+    with pytest.raises(SystemExit):
+        perform(machine, defaults=[recipe()])
+    assert len(machine.device.actions) == 1
+
+    saved = read_json(machine.run_dir / "调试产物" / "run.json")
+    resumed = engine(tmp_path, state=saved)
+    if source != "builtin":
+        from geo_collector.handoff import handoff_summary
+        assert handoff_summary(machine.run_dir)["allowed_resolutions"] == ["resume"]
+    with pytest.raises(RuntimeError, match="未确认"):
+        resumed.perform("unrelated", "另一目标", PACKAGE, lambda _: False, defaults=[recipe()])
+    file, request = request_for(resumed, defaults=[recipe()])
+    assert request["uncertain_action"] and request["readonly"]
+    assert request["allowed_resolutions"] == ["resume"]
+    assert not (file.parent / "response.json").exists()
+    assert request_for(resumed, defaults=[recipe()])[0] == file
+    resumed.device.current = observation(ready=True)
+    assert is_ready(perform(resumed, defaults=[recipe()]))
+    assert not resumed.device.actions
+    assert not {"pending_request", "exploration", "inflight"}.intersection(resumed.state)
+    assert resumed.store.get(PACKAGE, "open") is None
+
+
+def test_plain_repair_cannot_bypass_stalled_navigation_limit(tmp_path):
+    machine = engine(tmp_path)
+    for _ in range(3):
+        file, request = request_for(machine)
+        submit_repair(file, plan=recipe(), sha256=request["sha256"])
+    file, request = request_for(machine)
+    assert request["progress"]["blocked"] and request["progress"]["reason"] == "unchanged"
+    assert len(machine.device.actions) == 3
+    with pytest.raises(ValueError, match="无进展|循环|预算"):
+        submit_repair(file, plan=recipe(), sha256=request["sha256"])
+    assert not (file.parent / "response.json").exists()
+
+
+def test_connection_loss_after_click_is_not_a_local_locator_failure(tmp_path):
+    class LostConnection(FakeDevice):
+        def tap(self, point, *, expected_package):
+            super().tap(point, expected_package=expected_package)
+            raise OSError("connection dropped")
+
+    machine = engine(tmp_path, device=LostConnection(observation()))
+    _, request = request_for(machine, defaults=[recipe(), recipe("备用入口")])
+    assert len(machine.device.actions) == 1
+    assert request["uncertain_action"] and request["allowed_resolutions"] == ["resume"]
+
+
+def test_active_navigation_time_excludes_operator_wait_and_survives_screen_change(tmp_path, monkeypatch):
+    from geo_collector import progress
+    machine = engine(tmp_path)
+    clock = iter([1, 2, 10000, 10180])
+    monkeypatch.setattr(progress, "time", SimpleNamespace(monotonic=lambda: next(clock)))
+    for i in range(2):
+        file, request = request_for(machine)
+        machine.device.after = replace(observation(), activity=f"Page{i}")
+        submit_repair(file, plan={**recipe(), "explore": True}, sha256=request["sha256"])
+    file, request = request_for(machine)
+    assert request["progress"]["active_seconds"] == 181
+    assert request["progress"]["reason"] == "time_limit"
+    machine.device.current = replace(observation(), activity="Page3")
+    assert request_for(machine)[0] == file
+    assert len(machine.device.actions) == 2
 
 
 def test_send_validator_rejection_before_dispatch_does_not_mark_send_uncertain(tmp_path):
@@ -483,11 +735,14 @@ def test_repaired_drawer_swipe_starts_on_ocr_header_and_maps_distance_to_logical
 
 
 def test_capture_review_describes_missing_results_without_allowing_unchecked_movement(tmp_path):
+    from geo_collector.platforms import PACKAGES
+
     machine = engine(tmp_path, state={"entry": "douyin", "index": 1, "phase": "capture", "mode": "current",
         "tasks": [{"entry": "douyin", "index": 1, "text": "完整原题"}], "capture_objective": "capture.body",
         "body_resume": {"frame_files": ["first.png", "second.png"]}})
     with pytest.raises(NeedsRepair) as stopped:
-        machine._request("capture.review", "取得完整连续正文", observation(), (), "最后两帧接缝未通过")
+        machine._request("capture.review", "取得完整连续正文",
+                         replace(observation(), package=PACKAGES["douyin"]), (), "最后两帧接缝未通过")
     file = Path(stopped.value.request)
     request = read_json(file)
     assert request["objective"]["id"] == "capture.body"

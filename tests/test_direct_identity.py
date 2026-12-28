@@ -76,6 +76,19 @@ def test_direct_delivery_verifies_original_send_and_first_frame_without_divider(
     assert verify_run(delivery.root)["complete"]
 
 
+@pytest.mark.parametrize("mutation", ["wrong_question_frame", "repeated_end_frame"])
+def test_direct_confirmation_reuse_preserves_evidence_roles_and_independent_samples(delivery, mutation):
+    assert direct.submission_evidence(delivery.task, delivery.root)
+    proof = delivery.proof
+    if mutation == "wrong_question_frame":
+        # The same files exist with unchanged bytes, but the session welcome
+        # cannot stand in for the question in the backtrack.
+        proof["question_observation"] = proof["new_session"]
+    else:
+        proof["end_observations"] = [proof["end_observations"][0]] * 3
+    assert direct.submission_evidence(delivery.task, delivery.root) is None
+
+
 @pytest.mark.parametrize("change", ["missing", "other_task", "altered", "foreign_scene"])
 def test_direct_delivery_rejects_missing_or_foreign_send_identity(delivery, change):
     result = deepcopy(delivery.result)

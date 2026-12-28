@@ -14,7 +14,8 @@ from pathlib import Path
 from .recovery import NeedsRepair, save_observation, submit_repair
 from .platforms import PLATFORMS
 from .rules import RuleStore
-from .storage import DeviceLease, event_output, read_json, write_json
+from .storage import DeviceLease, event_output, file_lock, read_json
+from .tasks import active_task, bind_tasks, claim_request, intervention, intervention_counts, save_run
 
 
 def parser():
@@ -47,6 +48,7 @@ def parser():
                 command.add_argument("--max-repairs-per-task", type=int, default=None,
                                      help="单题最大自愈暂停熔断次数（如 3）：同一题修复暂停达到上限且非发送不确定/人工阻塞时自动隔离跳过本题继续跑批")
             if name == "run":
+                command.add_argument("--fleet-source", type=Path, help=argparse.SUPPRESS)
                 command.add_argument("--serials", help="多机并行采集：逗号分隔手机序列号，自动分摊题目")
                 command.add_argument("--all-devices", action="store_true", help="多机并行采集：自动使用所有已授权手机分摊题目")
                 command.add_argument("--window-width", type=int, default=360, help="多机 --screen 平铺单窗宽度（默认 360）")
@@ -63,6 +65,10 @@ def parser():
                 command.add_argument("--output", type=Path, default=Path("captures"))
             else:
                 command.add_argument("run_directory", type=Path)
+                command.add_argument("--revision", type=int, help="仅在批次仍处于该断点修订时执行")
+                if name == "resume":
+                    command.add_argument("--user-assisted", action="store_true",
+                                         help="记录一次已发生的人工协助，所有现场与发送校验照常执行")
                 if name in {"resume", "retry-failed"}:
                     command.add_argument("--window-width", type=int, default=360, help="多机 --screen 平铺单窗宽度（默认 360）")
                     command.add_argument("--columns", type=int, help="多机 --screen 平铺每行窗口数（默认最多 4 列）")
@@ -73,6 +79,7 @@ def parser():
     repair.add_argument("request", type=Path)
     repair.add_argument("--sha256", required=True)
     repair.add_argument("--preview", action="store_true", help="离线复验原始现场，可反复试选，不写入响应或操作手机")
+    repair.add_argument("--strict", action="store_true", help="配合 --preview 和具体方案，未通过现场检查时返回非零")
     repair.add_argument("--role", help="将候选绑定为页面角色，省略则预备一次探索点击")
     target = repair.add_mutually_exclusive_group()
     target.add_argument("--candidate", help="handoff 中与原始截图绑定的候选 ID")
@@ -138,6 +145,7 @@ def parser():
     teach = commands.add_parser("teach", help="当前Agent逐步驱动手机完成未知目标；每次一个已观察动作，CLI记录页面证据，resume 验收后保存路径")
     teach.add_argument("run_directory", type=Path)
     teach.add_argument("--serial")
+    teach.add_argument("--revision", type=int, help="仅在批次仍处于该断点修订时执行")
     teach.add_argument("--adb")
     actions = teach.add_subparsers(dest="teach_action", required=True)
     for name in ("status", "observe", "launch"):
@@ -185,7 +193,7 @@ def parser():
     log_cmd.add_argument("--export", action="store_true", help="一键打包轻量排障 ZIP（仅含日志、规则与异常/接管关键帧，剔除大体积正常中间截图与交付图）")
     log_cmd.add_argument("-o", "--output", dest="export_output", type=Path, help="配合 --export 指定排障 ZIP 保存路径（默认保存到 captures/debug-<批次名>.zip）")
     log_cmd.add_argument("--no-images", action="store_true", help="配合 --export 仅导出纯文本日志与 XML/JSON（不含 PNG 截图，体积更小）")
-    stats = commands.add_parser("stats", help="按阶段统计实际耗时，区分稳定检测、整屏采集和恢复")
+    stats = commands.add_parser("stats", help="按阶段统计耗时，按入口统计完成、接管和已验证规则复用")
     stats.add_argument("run_directory", type=Path)
     extract_cmd = commands.add_parser(
         "extract",
@@ -241,6 +249,84 @@ def parser():
     screen_pref.add_argument("--disable", dest="screen_disable", action="store_true", help="永久禁止采集期间（run/resume/retry-failed）自动弹出投屏窗口（离线设置，不干扰正在运行的批次）")
     screen_pref.add_argument("--enable", dest="screen_enable", action="store_true", help="恢复允许采集期间通过 --screen 打开投屏窗口（离线设置）")
     screen_pref.add_argument("--status", dest="screen_status", action="store_true", help="查看当前采集期投屏弹窗的全局开关状态（离线）")
+
+    feishu_cmd = commands.add_parser(
+        "feishu",
+        help="连接飞书多维表格：配置授权码、查看表结构、拉取待测问题清单，以及上传截图与结构化结果回填",
+    )
+    feishu_sub = feishu_cmd.add_subparsers(dest="feishu_action", required=True)
+
+    def _add_feishu_common(sub):
+        sub.add_argument("--config", dest="feishu_config", type=Path, help="本地飞书配置文件路径（默认 .geo-collector/feishu.json）")
+        sub.add_argument("--url", help="飞书多维表格完整链接（自动解析 app_token/table_id/view_id）")
+        sub.add_argument("--app-token", help="多维表格 app_token")
+        sub.add_argument("--table-id", help="数据表 table_id")
+        sub.add_argument("--view-id", help="视图 view_id")
+        sub.add_argument("--token", help="多维表格授权码 PersonalBaseToken（建议保存在本地配置文件或环境变量 FEISHU_PERSONAL_BASE_TOKEN）")
+        sub.add_argument("--api-base", help="自定义 API 域名（授权码默认 https://base-api.feishu.cn）")
+
+    f_cfg = feishu_sub.add_parser("config", help="保存或查看本地飞书多维表格连接配置（隐藏明文 Token）")
+    _add_feishu_common(f_cfg)
+    f_cfg.add_argument("--question-table-id", help="问题库数据表 table_id（如 GEO问题库）")
+    f_cfg.add_argument("--log-table-id", help="监测流水数据表 table_id（如 GEO采集监测流水）")
+    f_cfg.add_argument("--app-id", help="可选：飞书企业自建应用 App ID")
+    f_cfg.add_argument("--app-secret", help="可选：飞书企业自建应用 App Secret")
+    f_cfg.add_argument("--show", action="store_true", help="仅查看当前配置摘要（脱敏）")
+
+    f_tables = feishu_sub.add_parser("tables", help="列出多维表格中的数据表及目标表字段结构（只读）")
+    _add_feishu_common(f_tables)
+
+    f_seed = feishu_sub.add_parser("seed-questions", help="从旧表或本地题目文件导入/迁移去重问题到 GEO问题库（幂等防重）")
+    _add_feishu_common(f_seed)
+    f_seed.add_argument("--question-table-id", help="目标问题库 table_id（默认读取配置中的 question_table_id）")
+    f_seed.add_argument("--from-table", dest="from_table_id", default="", help="源飞书数据表 table_id（如旧表 tblgDRuImUWGhzOv）")
+    f_seed.add_argument("--questions-file", type=Path, help="本地题目文件（CSV/TSV/TXT）")
+    f_seed.add_argument("--product", default="", help="按「产品」过滤或指定导入产品名")
+    f_seed.add_argument("--brand", default="", help="覆盖自动推断的「品牌词」")
+    f_seed.add_argument("--generic", default="", help="覆盖自动推断的「通用名」")
+    f_seed.add_argument("--status", default="在测", help="写入「监测状态」（默认：在测）")
+    f_seed.add_argument("--dry-run", action="store_true", help="演练模式：只输出将导入的问题清单，不写入表格")
+
+    f_mig = feishu_sub.add_parser(
+        "migrate-legacy",
+        help="将旧宽表（上线前 + 上线后1..30）幂等迁移至 GEO问题库（全量去重题）与 GEO采集监测流水（基线 + 最新1轮上线后，并自动挂接对比基线行）",
+    )
+    _add_feishu_common(f_mig)
+    f_mig.add_argument("--from-table", dest="from_table_id", default="", help="源旧宽表 table_id（默认读取配置中的 source_table_id）")
+    f_mig.add_argument("--question-table-id", help="目标 GEO问题库 table_id（默认读取配置）")
+    f_mig.add_argument("--log-table-id", help="目标 GEO采集监测流水 table_id（默认读取配置）")
+    f_mig.add_argument("--product", default="", help="可选：仅迁移指定产品（省略则迁移全部产品）")
+    f_mig.add_argument("--questions-only", action="store_true", help="仅迁移问题库，不迁移流水行")
+    f_mig.add_argument("--dry-run", action="store_true", help="演练模式：仅统计计划迁移行数，不写飞书")
+
+    f_pull = feishu_sub.add_parser("pull", help="从飞书问题库或数据表拉取待测问题并导出为 geo-collect 可直接使用的 CSV")
+    _add_feishu_common(f_pull)
+    f_pull.add_argument("--product", default="", help="按「产品」列精确过滤")
+    f_pull.add_argument("--platform", default="", help="按「平台」列名称过滤（仅旧表/流水表有效）")
+    f_pull.add_argument("--entry", choices=list(PLATFORMS), default="", help="按 geo-collect 入口名过滤")
+    f_pull.add_argument("--status", default="", help="按「监测状态」过滤（问题库默认 在测；传 all 拉取全部）")
+    f_pull.add_argument("--only-empty-round", default="", help="仅拉取旧宽表指定轮次尚无日期与截图的记录，如 pre / post1")
+    f_pull.add_argument("-o", "--output", dest="pull_output", type=Path, help="导出 CSV 路径（含 类别,问题 两列）")
+
+    f_sync = feishu_sub.add_parser("sync", help="将本地采集批次（截图附件 + 日期 + 结构化正文/引用/药品）同步到飞书多维表格；流水表仅写客观采集字段并标「待评测」，业务判定交由 geo-eval")
+    f_sync.add_argument("run_directory", type=Path, nargs="?", default=None, help="批次或 fleet 目录；省略时自动取 captures/ 下最新批次")
+    _add_feishu_common(f_sync)
+    f_sync.add_argument("--question-table-id", help="关联的 GEO问题库 table_id（默认自动从配置或 关联问题 字段识别）")
+    f_sync.add_argument("--product", default="", help="「产品」列单选值，如 博叶-口服补液盐散（Ⅲ）")
+    f_sync.add_argument("--question-type", default="", help="「问题类型」列单选值（默认沿用问题库或批次类别）")
+    f_sync.add_argument("--round", dest="round_spec", default="auto", help="目标测试轮次：auto（默认，自动推进首个空轮次/下一轮）/ pre（上线前）/ post1..postN")
+    f_sync.add_argument("--date", dest="test_date", help="测试日期 YYYY-MM-DD（默认按批次目录日期自动推断）")
+    f_sync.add_argument("--brand-keyword", action="append", default=[], help="品牌词（可重复；省略时从问题库或 --product 自动推断）")
+    f_sync.add_argument("--generic-keyword", action="append", default=[], help="通用名关键词（可重复；省略时从问题库或 --product 自动推断）")
+    f_sync.add_argument("--remark", default="", help="仅旧宽表模式使用：覆盖自动生成的轮次备注（绝不覆盖流水表人工备注及评测列）")
+    f_sync.add_argument("--entry", nargs="+", choices=list(PLATFORMS), help="仅同步指定入口")
+    f_sync.add_argument("--platform-map", action="append", default=[], help="自定义入口到飞书「平台」列映射，如 kimi=Kimi")
+    f_sync.add_argument("--no-images", action="store_true", help="仅同步日期、命中与文本，不上传截图附件")
+    f_sync.add_argument("--match-only", action="store_true", help="仅更新已有匹配行，不自动新增记录")
+    f_sync.add_argument("--overwrite", action="store_true", help="同轮次记录已存在时强制覆盖自动字段（默认跳过防重复）")
+    f_sync.add_argument("--limit", type=int, help="最多同步前 N 条记录（便于小批量试跑）")
+    f_sync.add_argument("--re-extract", action="store_true", help="同步前重新离线抽取结构化数据")
+    f_sync.add_argument("--dry-run", action="store_true", help="演练模式：只输出匹配与写入计划，不上传图片也不修改表格")
     return root
 
 
@@ -312,6 +398,16 @@ def questions(args):
 def new_run(args):
     from .goals import CONTRACT
     items = questions(args)
+    parent = None
+    if getattr(args, "fleet_source", None):
+        from .screen import safe_serial_slug
+        source = args.fleet_source.resolve()
+        parent = read_json(source)
+        shards = [row for row in parent["shards"] if row["serial"] == args.serial]
+        if (len(shards) != 1 or shards[0]["questions"] != items or shards[0]["entries"] != args.entry
+                or args.output.resolve() != source.parent / "devices" / safe_serial_slug(args.serial)
+                or any(args.output.glob("*/调试产物/run.json"))):
+            raise ValueError("分片已存在或题目与原批次不符，请通过原断点恢复")
     if args.capture_current_answer and (len(items) != 1 or len(args.entry) != 1):
         raise ValueError("当前回答模式必须明确指定一个入口和一道已有问题")
     output_root = args.output.resolve()
@@ -358,7 +454,10 @@ def new_run(args):
              "rule_root": str(rule_root), "agent_requests": 0, "teach": teach,
              "tasks": [{"entry": entry, **item, "status": "pending", "phase": "start"}
                        for entry in dict.fromkeys(args.entry) for item in items]}
-    write_json(directory / "调试产物" / "run.json", state)
+    if parent:
+        state["batch_id"] = parent["batch_id"]
+    bind_tasks(state, args.serial, new=True)
+    save_run(directory, state)
     return directory, state
 
 
@@ -507,6 +606,8 @@ def status_run(directory):
         "failed": failed,
         "needs_repair": needs_repair,
         "agent_requests": state.get("agent_requests", 0),
+        **intervention_counts(state),
+        "revision": state.get("revision", 0),
         "pending_request": state.get("pending_request"),
         "current": current,
         "by_entry": by_entry,
@@ -514,8 +615,7 @@ def status_run(directory):
 
 
 def verify_run(directory):
-    from PIL import Image
-    from .capture import verify_capture_images
+    from .acceptance import verify_task
     directory = Path(directory).resolve()
     state = read_json(directory / "调试产物" / "run.json")
     problems = []
@@ -532,185 +632,18 @@ def verify_run(directory):
             problems.append(f"交付目录出现非PNG：{file.name}")
     captured = entry_not_found = 0
     for task in state.get("tasks", []):
-        prefix = f"{task['entry']}/{task['index']:03d}"
-        if task.get("status") != "complete":
-            problems.append(f"{prefix} 未完成")
-            continue
-        outcome = task.get("outcome", "captured")
-        if outcome == "entry_not_found":
-            from .device import parse_nodes
-            from .recovery import load_observation
-
-            entry_not_found += 1
-            platform = PLATFORMS.get(task.get("entry"))
-            if platform is None or not platform.REENTER_SUPPORTED:
-                problems.append(f"{prefix} 当前平台不支持无入口终态")
-                continue
-            result_file = directory / "调试产物" / prefix / "entry-not-found.json"
-            if not result_file.exists():
-                problems.append(f"{prefix} 缺少entry-not-found.json")
-                continue
-            result = read_json(result_file)
-            recorded_result = task.get("result")
-            if not isinstance(recorded_result, str) or Path(recorded_result).resolve() != result_file.resolve():
-                problems.append(f"{prefix} 无入口结果路径不匹配")
-            if (result.get("entry"), result.get("index"), result.get("question")) != (task["entry"], task["index"], task["text"]):
-                problems.append(f"{prefix} 无入口元数据题目身份不匹配")
-            if (result.get("status"), result.get("outcome")) != ("complete", "entry_not_found"):
-                problems.append(f"{prefix} 无入口结果不是正常终态")
-            for key in ("search_query_confirmed", "search_results_confirmed", "scan_complete"):
-                if result.get(key) is not True:
-                    problems.append(f"{prefix} {key} 未验证")
-            if result.get("platform_entry_found") is not False:
-                problems.append(f"{prefix} 无入口结果与入口证据冲突")
-            scope = result.get("scan_scope", {})
-            if not isinstance(scope, dict):
-                problems.append(f"{prefix} 入口扫描范围格式错误")
-                scope = {}
-            maximum, checked = scope.get("max_viewports"), scope.get("viewports_checked")
-            first_screen = scope.get("type") == "first_screen"
-            if not first_screen and task["entry"] != "douyin":
-                problems.append(f"{prefix} 当前平台仅接受首屏入口检查")
-                continue
-            expected_maximum = 1 if first_screen else 5
-            paths = result.get("observation_paths", [])
-            if not isinstance(paths, list) or any(not isinstance(path, str) for path in paths):
-                problems.append(f"{prefix} 入口扫描观察路径格式错误")
-                paths = []
-            if (type(maximum) is not int or maximum != expected_maximum or type(checked) is not int
-                    or not 1 <= checked <= expected_maximum
-                    or not 1 <= len(paths) <= expected_maximum * 2 - 1):
-                problems.append(f"{prefix} 入口扫描范围证据不完整")
-            scan_root = result_file.parent / "entry-scan"
-            loaded = []
-            for ordinal, path in enumerate(paths, 1):
-                observation = Path(path).resolve()
-                if (observation != (scan_root / f"{ordinal:03d}").resolve()
-                        or not all((observation / name).is_file() for name in ("screen.png", "screen.xml", "observation.json"))):
-                    problems.append(f"{prefix} 入口扫描观察文件缺失或路径非法")
-                    continue
-                try:
-                    item = load_observation(observation)
-                    if (observation / "screen.xml").read_bytes().decode("utf-8") != item.xml:
-                        raise ValueError("层级文件与观察记录不一致")
-                    recorded_nodes = item.nodes
-                    item.nodes = parse_nodes(item.xml)
-                    for recorded in recorded_nodes:
-                        role = recorded.get("collector_role")
-                        matches = [node for node in item.nodes if role
-                                   and tuple(node.get("bounds", ())) == tuple(recorded.get("bounds", ()))
-                                   and all(node.get(key) == recorded.get(key)
-                                           for key in ("text", "description", "resource_id", "class_name", "package"))]
-                        if len(matches) == 1:
-                            matches[0]["collector_role"] = role
-                    with Image.open(observation / "screen.png") as picture:
-                        if picture.format != "PNG":
-                            raise ValueError("现场截图并非PNG")
-                        picture.verify()
-                    if not platform.search_results_ready(item, task["text"]):
-                        raise ValueError("现场不是当前完整原题的搜索结果")
-                    if first_screen and not platform.results_loaded(item, task["text"]):
-                        raise ValueError("首屏结果尚未加载完成，不能确认无入口")
-                    if platform.brand_entry_defaults(item) or platform.platform_entry_visible(item):
-                        raise ValueError("现场仍包含小荷入口证据")
-                    loaded.append(item)
-                except (AttributeError, KeyError, OSError, TypeError, ValueError) as error:
-                    problems.append(f"{prefix} 入口扫描观察无效：{error}")
-            if len(loaded) == len(paths) and loaded:
-                try:
-                    progress = platform.scan_progress(loaded, maximum=expected_maximum)
-                    if (checked != progress["viewports_checked"]
-                            or scope.get("limit_reached") is not progress["limit_reached"]
-                            or scope.get("end_confirmed") is not progress["end_confirmed"]
-                            or not (progress["limit_reached"] or progress["end_confirmed"])):
-                        problems.append(f"{prefix} 入口扫描范围与原始画面不一致")
-                except ValueError as error:
-                    problems.append(f"{prefix} 入口扫描顺序无效：{error}")
-            task_delivery = delivery / prefix
-            if task.get("answer") or (task_delivery.exists() and any(
-                    file.is_file() and file.name != ".DS_Store" for file in task_delivery.rglob("*"))):
-                problems.append(f"{prefix} 无入口任务不应包含正式回答图片")
-            continue
-        if outcome != "captured":
-            problems.append(f"{prefix} 未知业务结果 {outcome}")
-            continue
-        captured += 1
-        result_file = directory / "调试产物" / prefix / "answer.json"
-        if not result_file.exists():
-            problems.append(f"{prefix} 缺少answer.json")
-            continue
-        result = read_json(result_file)
-        if (result.get("entry"), result.get("index"), result.get("question")) != (task["entry"], task["index"], task["text"]):
-            problems.append(f"{prefix} 回答元数据题目身份不匹配")
-        if task["entry"] == "douyin-direct":
-            from .platforms import douyin_direct
-            proof = douyin_direct.submission_evidence(task, directory)
-            if proof is None or result.get("direct_submission") != proof:
-                problems.append(f"{prefix} 缺少与本题一致的原始发送身份证据")
-        for key in ("question_confirmed", "citations_checked", "completion_confirmed", "end_confirmed", "occlusion_checked"):
-            if result.get(key) is not True:
-                problems.append(f"{prefix} {key} 未验证")
-        for seam in result.get("seams", []):
-            if seam.get("verified") is not True:
-                problems.append(f"{prefix} 有未验证接缝")
-        frame_count = result.get("frame_count", 0)
-        if type(frame_count) is not int or frame_count < 1 or len(result.get("seams", [])) != frame_count - 1:
-            problems.append(f"{prefix} 原始帧或接缝记录不完整")
-        if not isinstance(result.get("citations_found"), bool) or (result.get("citations_found") and result.get("citations_expanded") is not True):
-            problems.append(f"{prefix} 引用资料未证明展开")
-        citation_details = result.get("citation_details")
-        if task["entry"] == "douyin-direct" and result.get("citations_found"):
-            if not isinstance(citation_details, dict) or citation_details.get("complete") is not True:
-                problems.append(f"{prefix} 抖音小程序参考文献详情未完整采集")
-        if isinstance(citation_details, dict) and citation_details.get("present"):
-            cd_paths = citation_details.get("image_paths", [])
-            if not cd_paths or not set(cd_paths).issubset(result.get("image_paths", [])):
-                problems.append(f"{prefix} 参考文献详情交付图片缺失")
-        citation_sheet = result.get("citation_sheet")
-        if citation_sheet is not None:
-            if not isinstance(citation_sheet, dict) or citation_sheet.get("complete") is not True or citation_sheet.get("end_confirmed") is not True:
-                problems.append(f"{prefix} 参考资料底栏采集不完整")
-            else:
-                cs_count = citation_sheet.get("frame_count", 0)
-                cs_seams = citation_sheet.get("seams", [])
-                if type(cs_count) is not int or cs_count < 1 or len(cs_seams) != cs_count - 1 or any(s.get("verified") is not True for s in cs_seams):
-                    problems.append(f"{prefix} 参考资料底栏原始帧或接缝记录不完整")
-                if not citation_sheet.get("image_paths") or not set(citation_sheet["image_paths"]).issubset(result.get("image_paths", [])):
-                    problems.append(f"{prefix} 参考资料底栏交付图片缺失")
-        products = result.get("products", {})
-        if not isinstance(products.get("present"), bool) or products.get("complete") is not True:
-            problems.append(f"{prefix} 参考药品检查不完整")
-        if products.get("present"):
-            for key in ("first_item_confirmed", "end_confirmed", "images_ready", "seams_verified"):
-                if products.get(key) is not True:
-                    problems.append(f"{prefix} 参考药品 {key} 未验证")
-        paths = result.get("image_paths", [])
-        if products.get("present") and products.get("mode") == "drawer":
-            count = products.get("frame_count", 0)
-            product_seams = products.get("seams", [])
-            if type(count) is not int or count < 1 or len(product_seams) != count - 1 or any(item.get("verified") is not True for item in product_seams):
-                problems.append(f"{prefix} 药品原始帧或接缝记录不完整")
-            if not products.get("image_paths") or not set(products["image_paths"]).issubset(paths):
-                problems.append(f"{prefix} 药品交付图片缺失")
-        if not paths:
-            problems.append(f"{prefix} 没有交付图片")
-        for path in paths:
-            image_path = Path(path).resolve()
-            if not image_path.is_relative_to(delivery / prefix) or image_path.suffix != ".png":
-                problems.append(f"{prefix} 正式图片路径不合法")
-                continue
-            try:
-                with Image.open(image_path) as picture:
-                    if picture.format != "PNG":
-                        raise ValueError("文件并非PNG")
-                    picture.verify()
-            except (OSError, ValueError):
-                problems.append(f"{prefix} PNG不可读")
         try:
-            verify_capture_images(result, result_file.parent, delivery / prefix)
-        except (OSError, TypeError, ValueError) as error:
-            problems.append(f"{prefix} 原始帧与交付图片验收失败：{error}")
+            problems.extend(verify_task(directory, task, state=state))
+        except (OSError, KeyError, TypeError, IndexError, ValueError, AttributeError) as error:
+            problems.append(f"{task['entry']}/{task['index']:03d} 证据不可读：{error}")
+        if task.get("status") == "complete":
+            if task.get("outcome") == "entry_not_found":
+                entry_not_found += 1
+            elif task.get("outcome", "captured") == "captured":
+                captured += 1
     return {"complete": not problems, "tasks": len(state.get("tasks", [])),
+            **intervention_counts(state),
+            "saved_rule_reuses": sum(len(t.get("verified_reuses", ())) for t in tasks if t.get("status") == "complete"),
             "captured": captured, "entry_not_found": entry_not_found,
             "agent_requests": state.get("agent_requests", 0), "recovery_actions": len(state.get("recovery_actions", [])),
             "goal_exploration_steps": state.get("goal_exploration_steps", 0), "goal_route_replay_steps": state.get("goal_route_replay_steps", 0),
@@ -749,19 +682,12 @@ def execute(args):
                 "exclude_band_example": {"layout": {"role": "exclude_band", "edge": "top", "margin_fraction": 0.04,
                                                     "target": {"kind": "ocr", "pattern": "^AI生成非医疗诊断"}}}}
     if args.command == "stats":
-        directory = args.run_directory.resolve()
-        state = read_json(directory / "调试产物" / "run.json")
-        values = {}
-        with (directory / "调试产物" / "events.jsonl").open(encoding="utf-8") as stream:
-            for line in stream:
-                row = json.loads(line)
-                if isinstance(row.get("seconds"), (int, float)):
-                    values.setdefault(row["event"], []).append(row["seconds"])
-        result = {"timings": {key: {"samples": len(items), "median_seconds": round(statistics.median(items), 3)} for key, items in values.items()},
-                  "agent_requests": state.get("agent_requests", 0), "recovery_actions": len(state.get("recovery_actions", []))}
-        return result
+        from .log_summary import run_statistics
+        return run_statistics(args.run_directory.resolve())
     if args.command == "repair":
         raw_plan = getattr(args, "plan_json", None) if getattr(args, "plan_json", None) is not None else args.plan
+        if args.strict and (not args.preview or all(x is None for x in (raw_plan, args.point, args.candidate))):
+            raise ValueError("--strict 需要 --preview 和具体方案")
         return submit_repair(args.request, point=args.point, plan=_parse_plan_arg(raw_plan) if raw_plan is not None else None,
                              sha256=args.sha256, candidate=args.candidate, role=args.role, preview=args.preview)
     if args.command == "rules":
@@ -817,7 +743,7 @@ def execute(args):
     if args.command == "teach" and args.teach_action == "lesson":
         from .teach import record_run_lesson
         return record_run_lesson(args.run_directory, note=args.note, strategy=args.strategy,
-                                 match_texts=args.match, role=args.role, immediate=args.immediate)
+                                 match_texts=args.match, role=args.role, immediate=args.immediate, revision=args.revision)
     if args.command == "cases":
         from .teach import list_cases
         return list_cases(args.run_directory)
@@ -853,6 +779,134 @@ def execute(args):
         from .log_summary import resolve_log_target
         target = resolve_log_target(args.run_directory)
         return extract_run(target, output_dir=args.extract_output, ocr_fallback=bool(args.ocr_fallback))
+    if args.command == "feishu":
+        from .feishu import (
+            FeishuBitableClient,
+            inspect_table,
+            load_feishu_config,
+            migrate_legacy_to_dual_tables,
+            pull_questions,
+            redact_config,
+            save_feishu_config,
+            seed_question_bank,
+            sync_run_to_feishu,
+        )
+        from .log_summary import resolve_log_target
+
+        if args.feishu_action == "config":
+            has_updates = any(
+                getattr(args, attr, None)
+                for attr in (
+                    "url", "app_token", "table_id", "view_id", "question_table_id",
+                    "log_table_id", "token", "app_id", "app_secret", "api_base",
+                )
+            )
+            if args.show or not has_updates:
+                cfg = load_feishu_config(args.feishu_config)
+                return redact_config(cfg)
+            return save_feishu_config(
+                args.feishu_config,
+                url=args.url,
+                app_token=args.app_token,
+                table_id=args.table_id,
+                view_id=args.view_id,
+                question_table_id=args.question_table_id,
+                log_table_id=args.log_table_id,
+                token=args.token,
+                app_id=args.app_id,
+                app_secret=args.app_secret,
+                api_base=args.api_base,
+            )
+
+        cfg = load_feishu_config(
+            args.feishu_config,
+            url=args.url,
+            app_token=args.app_token,
+            table_id=args.table_id,
+            view_id=args.view_id,
+            question_table_id=getattr(args, "question_table_id", None),
+            token=args.token,
+            api_base=args.api_base,
+        )
+        client = FeishuBitableClient.from_config(cfg)
+        explicit_table = bool(args.table_id or args.url)
+        target_table_id = str(cfg.get("default_table_id") or cfg.get("log_table_id") or cfg.get("source_table_id") or "")
+        target_view_id = str(cfg.get("default_view_id") or "")
+        question_table_id = str(cfg.get("question_table_id") or "")
+
+        if args.feishu_action == "tables":
+            return inspect_table(client, table_id=target_table_id)
+        if args.feishu_action == "seed-questions":
+            dest_q_table = str(getattr(args, "question_table_id", None) or args.table_id or question_table_id)
+            return seed_question_bank(
+                client,
+                question_table_id=dest_q_table,
+                from_table_id=args.from_table_id,
+                questions_file=args.questions_file,
+                product=args.product,
+                brand=args.brand,
+                generic=args.generic,
+                status=args.status,
+                dry_run=bool(args.dry_run),
+            )
+        if args.feishu_action == "migrate-legacy":
+            src_tbl = str(args.from_table_id or cfg.get("source_table_id") or "")
+            q_tbl = str(getattr(args, "question_table_id", None) or question_table_id)
+            l_tbl = str(getattr(args, "log_table_id", None) or target_table_id)
+            return migrate_legacy_to_dual_tables(
+                client,
+                from_table_id=src_tbl,
+                question_table_id=q_tbl,
+                log_table_id=l_tbl,
+                product=args.product,
+                include_logs=not bool(args.questions_only),
+                dry_run=bool(args.dry_run),
+            )
+        if args.feishu_action == "pull":
+            pull_table_id = target_table_id if explicit_table else (question_table_id or target_table_id)
+            pull_view_id = target_view_id if explicit_table else ("" if pull_table_id == question_table_id else target_view_id)
+            return pull_questions(
+                client,
+                table_id=pull_table_id,
+                view_id=pull_view_id,
+                product=args.product,
+                platform=args.platform,
+                entry=args.entry,
+                status=args.status,
+                only_empty_round=args.only_empty_round,
+                output_csv=args.pull_output,
+            )
+        if args.feishu_action == "sync":
+            overrides: dict[str, str] = {}
+            for item in args.platform_map:
+                if "=" not in item:
+                    raise ValueError(f"--platform-map 格式应为 入口=平台名，收到：{item}")
+                k, v = item.split("=", 1)
+                overrides[k.strip()] = v.strip()
+            target = resolve_log_target(args.run_directory)
+            return sync_run_to_feishu(
+                client,
+                target,
+                table_id=target_table_id,
+                view_id=target_view_id,
+                question_table_id=question_table_id,
+                product=args.product,
+                question_type=args.question_type,
+                round_spec=args.round_spec,
+                test_date=args.test_date,
+                brand_keywords=args.brand_keyword or None,
+                generic_keywords=args.generic_keyword or None,
+                custom_remark=args.remark,
+                entries=args.entry,
+                platform_overrides=overrides or None,
+                include_images=not args.no_images,
+                match_only=bool(args.match_only),
+                overwrite=bool(args.overwrite),
+                dry_run=bool(args.dry_run),
+                limit=args.limit,
+                re_extract=bool(args.re_extract),
+            )
+        raise ValueError(f"未知飞书操作：{args.feishu_action}")
     if args.command == "screen":
         from .screen import get_capture_screen_preference, run_screen_command, set_capture_screen_preference
         if getattr(args, "screen_disable", False):
@@ -889,10 +943,14 @@ def execute(args):
     if args.command == "resume":
         from .fleet import is_fleet_directory, resume_fleet
         if is_fleet_directory(args.run_directory):
+            if args.revision is not None or args.user_assisted:
+                raise ValueError("修订号与用户协助属于具体设备，请指定该设备原批次目录")
             return resume_fleet(args, args.run_directory)
     if args.command == "retry-failed":
         from .fleet import is_fleet_directory, retry_failed_fleet
         if is_fleet_directory(args.run_directory):
+            if args.revision is not None:
+                raise ValueError("修订号属于具体设备，请指定该设备原批次目录")
             return retry_failed_fleet(args, args.run_directory)
     from .device import Device
     directory, state, retried_tasks = None, None, None
@@ -905,16 +963,30 @@ def execute(args):
             raise ValueError("不能在另一台手机恢复未完成的会话，请新建批次")
         if getattr(args, "rule_dir", None) and args.rule_dir.resolve() != Path(state["rule_root"]):
             raise ValueError("恢复必须使用原规则库")
-        if args.command == "retry-failed":
-            from .workflow import prepare_retry_failed
-            retried_tasks = prepare_retry_failed(directory, state)
-            if not retried_tasks:
-                return {**verify_run(directory), "retried": []}
     rule_root = Path(state["rule_root"]) if state else (args.rule_dir or Path(".geo-collector")).resolve()
-    lease_key = args.serial or (state or {}).get("serial") or "phone-control"
-    with DeviceLease(Path.home() / ".cache" / "geo-collector", lease_key):
-        device = Device(serial=args.serial or (state or {}).get("serial"), adb=args.adb)
+    serial = args.serial or (state or {}).get("serial")
+    adb = args.adb
+    if not serial:
+        from .screen import select_adb_device
+        adb, serial = select_adb_device(adb=adb)
+    batch_lock = file_lock(directory / "调试产物" / "batch.lock") if directory else nullcontext()
+    with DeviceLease(Path.home() / ".cache" / "geo-collector", serial), batch_lock:
+        if directory:
+            current = read_json(directory / "调试产物" / "run.json")
+            revision = getattr(args, "revision", None)
+            if current != state or (revision is not None and current.get("revision", 0) != revision):
+                raise ValueError("断点修订已变化，请重新查看 handoff 或 status")
+            state = current
+            bind_tasks(state, serial)
+            if args.command == "retry-failed":
+                from .workflow import prepare_retry_failed
+                retried_tasks = prepare_retry_failed(directory, state)
+                if not retried_tasks:
+                    return {**verify_run(directory), "retried": []}
+        device = Device(serial=serial, adb=adb)
         try:
+            if device.serial != serial:
+                raise ValueError("已连接设备与租约不符")
             if args.command in {"doctor", "inspect"}:
                 observation = device.observe(ocr=True)
                 save_observation(args.output.resolve(), observation)
@@ -926,12 +998,20 @@ def execute(args):
                 from .teach import teach
                 if state.get("serial") and state["serial"] != device.serial:
                     raise ValueError("不能在另一台手机上教学当前批次")
-                return teach(device, RuleStore(rule_root), directory, args)
+                claim = nullcontext() if args.teach_action in {"status", "observe"} else claim_request(state)
+                with claim:
+                    return teach(device, RuleStore(rule_root), directory, args, state=state)
             if args.wait_timeout < 0:
                 raise ValueError("wait-timeout不能小于0")
             from .workflow import run_questions
-            state["serial"] = device.serial
-            write_json(directory / "调试产物" / "run.json", state)
+            if getattr(args, "user_assisted", False):
+                task = active_task(state)
+                if not (state.get("pending_request") or task.get("status") == "needs_repair"
+                        or state.get("status") == "incomplete" and task.get("status") == "failed"
+                        and state.get("entry") == task["entry"] and state.get("index") == task["index"]):
+                    raise ValueError("用户协助只能记录在当前暂停或中断的题目上")
+                intervention(state, assisted=True)
+            save_run(directory, state)
             print(json.dumps({"event": "run_opened", "run_directory": str(directory)}, ensure_ascii=False), file=sys.stderr, flush=True)
             from .screen import resolve_capture_screen_mode
             screen_mode, screen_suppressed = resolve_capture_screen_mode(args)
@@ -958,8 +1038,11 @@ def execute(args):
                 mirror_ctx = nullcontext()
             with mirror_ctx:
                 if args.command == "recover":
+                    from .goals import RESTORE_ANSWER
                     from .workflow import recover_current
-                    recover_current(device, RuleStore(rule_root), directory, state, args.action, args.reason)
+                    with claim_request(state):
+                        recover_current(device, RuleStore(rule_root), directory, state, args.action, args.reason,
+                                        restore_answer=RESTORE_ANSWER in args.teach)
                 store = RuleStore(rule_root)
 
                 run_questions(device, store, directory, state,
@@ -987,6 +1070,8 @@ def main(argv=None):
         print(json.dumps(result, ensure_ascii=False, separators=(",", ":")), flush=True)
         if result.get("status") == "needs_repair":
             return 20
+        if getattr(args, "strict", False) and result.get("next") != "submit_then_resume":
+            return 1
         return 1 if result.get("complete") is False else 0
     except NeedsRepair as error:
         file = Path(error.request)

@@ -13,6 +13,63 @@ def args(*values):
     return cli.parser().parse_args(values)
 
 
+def test_stats_separates_local_runs_agent_handoffs_and_user_assists_per_entry(tmp_path):
+    root = tmp_path / "调试产物"
+    tasks = [
+        {"entry": "xiaohe", "index": 1, "status": "complete", "outcome": "captured",
+         "verified_reuses": [{"revision": 3}, {"revision": 7}], "text": "私有原题"},
+        {"entry": "xiaohe", "index": 2, "status": "complete", "outcome": "captured",
+         "host_interventions": 1, "repair_requests": 1},
+        {"entry": "xiaohe", "index": 3, "status": "failed", "verified_reuses": [{"revision": 4}]},
+        {"entry": "toutiao", "index": 1, "status": "complete", "outcome": "entry_not_found"},
+        {"entry": "doubao", "index": 1, "status": "complete", "outcome": "captured", "user_assists": 1},
+    ]
+    state = {"batch_id": "batch", "tasks": tasks, "agent_requests": 2}
+    write_json(root / "run.json", state)
+    rows = [
+        {"event": "repair_requested", "entry": "xiaohe", "question_index": 2},
+        {"event": "repair_requested", "entry": "xiaohe", "question_index": 2},
+        {"event": "goal_route_replayed", "entry": "xiaohe", "question_index": 2, "resumed": True},
+        {"event": "goal_route_replayed", "entry": "xiaohe", "question_index": 1},
+        {"event": "restore_navigation", "entry": "doubao", "question_index": 1},
+        {"event": "frame_settled", "seconds": .4},
+        {"event": "question_complete", "entry": "xiaohe", "question_index": 1, "uninterrupted_seconds": 42.5},
+        {"event": "question_complete", "entry": "xiaohe", "question_index": 2, "uninterrupted_seconds": 80},
+        {"event": "question_complete", "entry": "xiaohe", "question_index": 3, "uninterrupted_seconds": 90},
+        {"event": "question_complete", "entry": "toutiao", "question_index": 1, "uninterrupted_seconds": 4},
+        {"event": "question_complete", "entry": "doubao", "question_index": 1, "uninterrupted_seconds": 99},
+    ]
+    (root / "events.jsonl").write_text("".join(json.dumps(row) + "\n" for row in rows))
+    stats = cli.execute(args("stats", str(tmp_path)))
+    assert stats["timings"]["frame_settled"] == {"samples": 1, "median_seconds": .4}
+    assert stats["agent_requests"] == 2 and stats["host_interventions"] == 1 and stats["user_assists"] == 1
+    local = stats["by_entry"]["xiaohe"]
+    assert local["tasks"] == 3 and local["captured"] == 2
+    assert local["completed_without_handoff"] == 1 and local["completed_after_handoff"] == 1
+    assert local["agent_requests"] == 2 and local["host_interventions"] == 1
+    assert local["saved_rule_reuses"] == 2 and local["resumed_route_steps"] == 1
+    assert local["timed_captures"] == 1 and local["median_uninterrupted_seconds"] == 42.5
+    for entry in ("toutiao", "doubao"):
+        assert stats["by_entry"][entry]["timed_captures"] == 0
+        assert stats["by_entry"][entry]["median_uninterrupted_seconds"] is None
+    assert stats["by_entry"]["toutiao"]["entry_not_found"] == 1
+    assert stats["by_entry"]["toutiao"]["completed_without_handoff"] == 1
+    assert stats["by_entry"]["doubao"]["automatic_restore_steps"] == 1
+    assert stats["by_entry"]["doubao"]["completed_without_handoff"] == 0
+    assert "私有原题" not in json.dumps(stats, ensure_ascii=False)
+    # A truncated event stream or a pre-contract batch cannot prove a zero-intervention run.
+    (root / "events.jsonl").write_text("")
+    partial = cli.execute(args("stats", str(tmp_path)))["by_entry"]
+    assert partial["xiaohe"]["completed_without_handoff"] is None
+    assert partial["xiaohe"]["timed_captures"] == 0
+    assert partial["xiaohe"]["median_uninterrupted_seconds"] is None
+    assert partial["toutiao"]["completed_after_handoff"] is None
+    state.pop("batch_id")
+    state["agent_requests"] = 1
+    write_json(root / "run.json", state)
+    assert cli.execute(args("stats", str(tmp_path)))["by_entry"]["xiaohe"]["completed_without_handoff"] is None
+
+
 def test_agent_guide_is_available_offline_outside_project(tmp_path, monkeypatch):
     skill = Path(cli.__file__).resolve().parents[2] / ".agents/skills/geo-collector/SKILL.md"
     monkeypatch.chdir(tmp_path)
@@ -62,7 +119,11 @@ def test_current_answer_creates_exactly_one_task_with_original_question_index(tm
     assert state["mode"] == "current"
     assert state["entries"] == ["douyin"]
     assert state["questions"] == [{"index": 3, "text": "示例问题乙"}]
-    assert state["tasks"] == [{"entry": "douyin", "index": 3, "text": "示例问题乙", "status": "pending", "phase": "start"}]
+    task, = state["tasks"]
+    assert (task["entry"], task["index"], task["text"], task["status"], task["phase"]) == (
+        "douyin", 3, "示例问题乙", "pending", "start")
+    assert task["submission"]["status"] == "forbidden"
+    assert task["identity"]["batch"] == state["batch_id"]
     assert read_json(directory / "调试产物" / "run.json") == state
 
 
@@ -285,7 +346,10 @@ def test_per_serial_lease_blocks_same_device_across_rule_dirs_but_allows_other_d
             pass
 
     monkeypatch.setattr(device, "Device", OtherPhone)
+    monkeypatch.setattr("geo_collector.screen.select_adb_device", lambda **kw: ("adb", "fake-device"))
     with DeviceLease(tmp_path / ".cache" / "geo-collector", "fake-device"):
+        with pytest.raises(RuntimeError, match="已有采集进程"):
+            cli.execute(args("doctor", "--output", str(tmp_path / "auto")))
         for rule_dir in (tmp_path / "store-a", tmp_path / "store-b"):
             with pytest.raises(RuntimeError, match="已有采集进程"):
                 cli.execute(args("doctor", "--serial", "fake-device", "--rule-dir", str(rule_dir)))
@@ -293,6 +357,19 @@ def test_per_serial_lease_blocks_same_device_across_rule_dirs_but_allows_other_d
         # A different serial uses its own lease and can run concurrently.
         out = cli.execute(args("doctor", "--serial", "other-device", "--output", str(tmp_path / "out")))
         assert out["serial"] == "other-device" and connected == ["other-device"]
+
+
+def test_retry_lease_contention_does_not_modify_failed_checkpoint(tmp_path, monkeypatch):
+    monkeypatch.setattr(Path, "home", classmethod(lambda cls: tmp_path))
+    root = tmp_path / "run"
+    file = root / "调试产物" / "run.json"
+    write_json(file, {"serial": "test", "rule_root": str(tmp_path / "rules"), "status": "incomplete",
+                      "tasks": [{"entry": "xiaohe", "index": 1, "text": "原题", "status": "failed", "phase": "capture"}]})
+    before = file.read_bytes()
+    with DeviceLease(tmp_path / ".cache" / "geo-collector", "test"):
+        with pytest.raises(RuntimeError, match="已有采集进程"):
+            cli.execute(args("retry-failed", str(root)))
+    assert file.read_bytes() == before
 
 
 def test_status_returns_compact_offline_summary_for_single_batch(tmp_path, monkeypatch):

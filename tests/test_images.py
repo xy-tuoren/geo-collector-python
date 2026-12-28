@@ -5,7 +5,7 @@ import numpy as np
 from PIL import Image, ImageDraw
 import pytest
 
-from geo_collector.images import CaptureError, compose, crop, image_size, match_overlap, stable
+from geo_collector.images import CaptureError, compose, crop, image_size, match_overlap, stable, stable_with_jitter
 
 
 def png(image):
@@ -128,6 +128,24 @@ def test_stability_ignores_pixel_noise_but_not_local_text_movement():
     assert not stable(png(source), png(source.crop((0, 0, 360, 700))))
 
 
+def test_full_screenshot_jitter_is_limited_to_the_same_outward_rounded_viewport():
+    first = texture(180, 400)
+    before = png(first)
+    bounds = (0, 48.6, 180, 349.4)
+
+    def scrolled(distance):
+        # Both the status bar and keyboard differ between observations.
+        second = Image.new("RGB", first.size, "white")
+        second.paste(first.crop((0, 48 + distance, 180, 350)), (0, 48))
+        return png(second)
+
+    assert stable_with_jitter(before, scrolled(2), max_jitter=2, bounds=bounds)
+    assert not stable_with_jitter(before, scrolled(3), max_jitter=2, bounds=bounds)
+    assert not stable_with_jitter(before, scrolled(2), max_jitter=2)
+    with pytest.raises(CaptureError):
+        stable_with_jitter(before, before, bounds=(0, -1, 180, 350))
+
+
 def test_crop_rounds_outward_and_composition_preserves_every_output_pixel():
     source = texture(72, 730)
     first = crop(png(source), (0, 20.4, 72, 320.2))
@@ -143,6 +161,54 @@ def test_crop_rounds_outward_and_composition_preserves_every_output_pixel():
             compose([first, second, third], overlaps)
     with pytest.raises(CaptureError):
         crop(first, (1, 1, float("nan"), 10))
+
+
+def test_in_memory_crop_preserves_source_pixels_and_cannot_modify_cached_screenshot():
+    from geo_collector.images import crop_image
+
+    source = texture(91, 240)
+    original = png(source)
+    bounds = (-.1, 10.4, 90.2, 200.2)
+    view = crop_image(original, bounds)
+    assert view.size == (91, 191)
+    assert view.tobytes() == source.crop((0, 10, 91, 201)).tobytes()
+    view.paste("black", (0, 0, 91, 191))
+    assert crop_image(original, bounds).tobytes() == source.crop((0, 10, 91, 201)).tobytes()
+    with pytest.raises(CaptureError):
+        crop_image(original, (91, 0, 99, 12))
+
+
+def test_stability_accepts_rgb_crops_and_keeps_changed_text_visible():
+    from geo_collector.images import crop_image
+
+    screen = png(document(360, 800))
+    view = crop_image(screen, (0, 20, 360, 650))
+    frame = crop(screen, (0, 20, 360, 650))
+    assert stable(view, frame)
+    assert stable_with_jitter(frame, view)
+    view.paste("black", (10, 10, 65, 38))
+    assert not stable(frame, view)
+    assert not stable_with_jitter(frame, view)
+
+
+@pytest.mark.parametrize("threshold", [float("nan"), float("inf"), -1])
+def test_stability_rejects_invalid_thresholds_even_for_identical_frames(threshold):
+    screen = png(document(360, 800))
+    for compare in (stable, stable_with_jitter):
+        with pytest.raises(CaptureError):
+            compare(screen, screen, threshold=threshold)
+
+
+def test_exact_pixel_check_rejects_reshaping_and_one_changed_channel():
+    from geo_collector.images import same_pixels
+
+    original = Image.new("RGB", (10, 20), "white")
+    other = original.copy()
+    other.info["comment"] = "unrelated PNG metadata"
+    assert same_pixels(original, other)
+    assert not same_pixels(original, Image.new("RGB", (20, 10), "white"))
+    other.putpixel((0, 0), (255, 254, 255))
+    assert not same_pixels(original, other)
 
 
 def test_overlap_runtime_is_bounded_for_a_normal_phone():

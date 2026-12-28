@@ -1,95 +1,31 @@
 """Question submission and resumable entry navigation, separate from capture."""
 from __future__ import annotations
 
+import hashlib
 from pathlib import Path
 import time
+import uuid
 
 from .capture import AnswerCapture
+from .acceptance import verify_task
 from .device import DeviceError
+from .evidence import original_answer as _original_answer
 from .images import CaptureError
 from .goals import CONTRACT
 from .platforms import PACKAGES, PLATFORMS
 from .platforms.common import edit as _edit, exact_question_visible, nodes as _nodes
 from .recovery import NeedsRepair, StepEngine, save_observation
+from .recovery_policy import pending_view, restrict_request
+from .restore import can_open_history, require_restorable_answer, restore_answer as restore_submitted_answer
 from .storage import read_json, write_json
-
-
-PHASES = {"start", "open", "input", "submitting", "submitted", "capture", "done"}
-
-_TASK_EPHEMERAL_KEYS = (
-    "pending_request",
-    "inflight",
-    "body_resume",
-    "products_resume",
-    "capture_preparation",
-    "capture_objective",
-    "exploration",
-    "flow_candidates",
-    "layout_candidates",
-    "profile_candidates",
-    "entry_scan_resume",
-    "last_pause",
-    "conservative_scroll",
+from .tasks import (
+    TaskKey, TaskView, activate, active_task, bind_tasks,
+    intervention, key_for, park, require_unclaimed, save_run,
 )
 
 
-def _clear_task_state(state):
-    inflight = state.get("inflight")
-    if isinstance(inflight, dict) and inflight.get("before_snapshot"):
-        try:
-            Path(inflight["before_snapshot"]).unlink(missing_ok=True)
-        except OSError:
-            pass
-    for key in _TASK_EPHEMERAL_KEYS:
-        state.pop(key, None)
+PHASES = {"start", "open", "input", "submitting", "submitted", "capture", "publishing", "done"}
 
-
-def _purge_mismatched_task_state(engine, task):
-    """Drop stale checkpoints/candidates belonging to another task before running this task."""
-    state = engine.state
-    cur_entry, cur_index, cur_text = task["entry"], task["index"], task["text"]
-    cur_package = PACKAGES[cur_entry]
-    purged = []
-    if task.get("phase", "start") == "start":
-        inflight = state.get("inflight")
-        if isinstance(inflight, dict) and inflight.get("risk") == "send":
-            raise RuntimeError("存在未确认的发送断点，不能切换到其他题目")
-        for key in _TASK_EPHEMERAL_KEYS:
-            if key in state:
-                purged.append(key)
-        if purged:
-            _clear_task_state(state)
-            engine.save()
-            engine.log("stale_task_state_purged", keys=purged, reason="new_task_start")
-        return
-    for key in ("body_resume", "products_resume"):
-        ckpt = state.get(key)
-        if isinstance(ckpt, dict):
-            if (ckpt.get("entry"), ckpt.get("index"), ckpt.get("question")) != (cur_entry, cur_index, cur_text):
-                state.pop(key, None)
-                purged.append(key)
-    prep = state.get("capture_preparation")
-    if isinstance(prep, dict) and prep.get("identity") != [cur_text, cur_package, cur_entry, cur_index]:
-        state.pop("capture_preparation", None)
-        purged.append("capture_preparation")
-    pending = state.get("pending_request")
-    if pending:
-        try:
-            req = read_json(Path(pending))
-            if (req.get("entry"), req.get("question_index")) != (cur_entry, cur_index):
-                state.pop("pending_request", None)
-                purged.append("pending_request")
-        except (OSError, ValueError):
-            state.pop("pending_request", None)
-            purged.append("pending_request")
-    if (state.get("entry"), state.get("index")) not in {(None, None), (cur_entry, cur_index)}:
-        for key in ("capture_objective", "flow_candidates", "layout_candidates", "exploration"):
-            if key in state:
-                state.pop(key, None)
-                purged.append(key)
-    if purged:
-        engine.save()
-        engine.log("stale_task_state_purged", keys=purged, reason="identity_mismatch")
 
 # Compatibility aliases for callers and tests; implementations live with each platform.
 clean_native_session = PLATFORMS["xiaohe"].clean_session
@@ -114,13 +50,7 @@ def _resolve_readonly_request(engine):
         request.update(status="satisfied_without_replay", finished_at=time.time())
         write_json(request_file, request)
         engine.state.pop("pending_request", None)
-    engine.state.pop("inflight", None)
     engine.state["status"] = "running"
-    engine.save()
-
-
-def _sent(observation, task):
-    return PLATFORMS[task["entry"]].sent(observation, task)
 
 
 def _uncertain(engine, task, observation, reason):
@@ -149,52 +79,86 @@ def _input_and_send(engine, task):
     platform, package = PLATFORMS[entry], PACKAGES[entry]
     if callable(submit := getattr(platform, "submit", None)):
         return submit(engine, task)
-    observation = engine.perform(entry + ".focus_input", "聚焦唯一的问题输入框", package,
-                                 lambda current: _edit(current, entry, focused=True) is not None,
-                                 defaults=platform.focus_defaults(), hints=platform.INPUT_HINTS)
-    editor = _edit(observation, entry, focused=True)
-    if editor is None:
+    verify_draft = getattr(platform, "validate_draft", None)
+    draft_step = entry + ".before_send"
+    reveal = getattr(platform, "reveal_session", None)
+    native_input = False
+
+    def ready(current):
+        # Some Android editors report focused=False with the keyboard visible.
+        field = _readback_editor(current, entry, platform)
+        top_limit = getattr(platform, "UNFOCUSED_EDITOR_TOP_LIMIT", None)
+        return bool(field and (field.get("focused") or top_limit and (
+            field["bounds"][1] < current.logical_size[1] * top_limit or field.get("text") == question)))
+
+    if verify_draft and (engine.goal_pending(draft_step) or task.get("draft_ready") and not engine.goal_pending(entry + ".send")):
+        # Returning to the draft checkpoint must never refocus or rewrite the editor.
+        observation = engine.perform(draft_step, "核对原题草稿和新会话，不能重新输入", package,
+                                     lambda o: verify_draft(o, task))
+    elif engine.goal_pending(entry + ".send"):
+        observation = engine.observe()
+    else:
+        if verify_draft:
+            initial = engine.observe()
+            if reveal:
+                initial = reveal(engine, task, initial)
+            if not platform.clean_session(initial, expected_draft=question):
+                raise DeviceError("输入前已失去新会话或检测到其他草稿，未修改输入框。")
+            can_input = getattr(platform, "can_input_editor", None)
+            native_input = (can_input and callable(getattr(engine.device, "input_editor", None))
+                            and not engine.goal_pending(entry + ".focus_input") and not engine.state.get("pending_request")
+                            and not engine.state.get("inflight") and not engine.state.get("exploration")
+                            and task.get("submission") == {"status": "unattempted"} and can_input(initial))
+        if native_input:
+            observation = initial
+        else:
+            observation = engine.perform(entry + ".focus_input", "聚焦唯一的问题输入框", package,
+                                         ready, defaults=platform.focus_defaults(), hints=platform.INPUT_HINTS)
+            if reveal:
+                observation = reveal(engine, task, observation)
+    editor = _readback_editor(observation, entry, platform)
+    if observation.package != package or editor is None:
         raise DeviceError("未确认唯一聚焦输入框，已停止输入。")
     if str(editor.get("text", "")) != question:
+        if (engine.goal_pending(entry + ".send") or (not native_input and not ready(observation))
+                or verify_draft and not platform.clean_session(observation, expected_draft=question)):
+            raise DeviceError("原题或草稿已变化，未修改输入框。")
         prefer_a11y = bool(getattr(platform, "PREFER_ACCESSIBILITY_INPUT", False))
-        if prefer_a11y:
+        if native_input:
+            engine.device.input_editor(question, expected_package=package, editor=editor)
+        elif prefer_a11y:
             engine.device.input_text(question, expected_package=package, clear=True, prefer_accessibility=True)
         else:
             engine.device.input_text(question, expected_package=package, clear=True)
         observation = engine.observe()
+        if reveal:
+            observation = reveal(engine, task, observation)
         editor = _readback_editor(observation, entry, platform)
-        if editor is None or str(editor.get("text", "")) != question:
+        if observation.package != package or editor is None or str(editor.get("text", "")) != question:
             raise DeviceError("输入后无法完整回读原题，未执行发送。")
     engine.log("question_input_verified", characters=len(question), entry_id=entry)
+    if verify_draft:
+        task["draft_ready"] = True
+    if verify_draft and not verify_draft(observation, task):
+        engine.perform(entry + ".before_send", "核对原题草稿和新会话，不能重新发送", package,
+                       lambda o: verify_draft(o, task))
+
     def before_send():
         current = engine.observe()
         field = _readback_editor(current, entry, platform)
         if current.package != package or field is None or str(field.get("text", "")) != question:
             raise DeviceError("发送前原题或唯一聚焦输入框已变化，未执行发送。")
-        _phase(engine, task, "submitting")
+        if verify_draft:
+            from .evidence import Proven, assess
+            verdict = assess(draft_step, current, task)
+            if not isinstance(verdict, Proven):
+                raise DeviceError("发送前新会话证据已变化，未执行发送。")
+            task["draft_evidence"] = verdict.evidence
+        if field.get("collector_role") == "input":
+            task["input_role_used"] = True
+        return current
 
-    confirm_started_at = [0.0]
-    confirm_tried = [False]
-
-    def post_send_check(current):
-        if _sent(current, task):
-            return True
-        if (not confirm_tried[0]
-                and task.get("phase") == "submitting"
-                and callable(confirm := getattr(platform, "confirm_submission", None))
-                and getattr(platform, "auto_scrolled_after_send", lambda o, t: False)(current, task)):
-            if confirm_started_at[0] == 0.0:
-                confirm_started_at[0] = time.monotonic()
-            if time.monotonic() - confirm_started_at[0] >= 1.2:
-                confirm_tried[0] = True
-                confirmed = confirm(engine, task, current)
-                return _sent(confirmed, task)
-        return False
-
-    engine.perform(entry + ".send", "提交已经完整回读的问题，并确认该完整问题已出现", package,
-                   post_send_check, defaults=platform.send_defaults(), hints=platform.SEND_HINTS,
-                   risk="send", force=True, before_action=before_send)
-    _phase(engine, task, "submitted")
+    engine.send_question(task, before_send)
 
 
 def _enter_answer(engine, task, debug=None):
@@ -202,15 +166,54 @@ def _enter_answer(engine, task, debug=None):
 
 
 def _finish_entry_outcome(engine, task, debug, result):
-    result.update(entry=task["entry"], index=task["index"], question=task["text"],
-                  status="complete", goal_contract_version=CONTRACT["version"])
-    file = debug / "entry-not-found.json"
+    _accept_result(engine, task, debug, result)
+
+
+def _accept_result(engine, task, debug, result, *, capture=None):
+    result.update(entry=task["entry"], index=task["index"], question=task["text"], status="complete",
+                  goal_contract_version=CONTRACT["version"])
+    missing = result["outcome"] == "entry_not_found"
+    file = debug / ("entry-not-found.json" if missing else "answer.json")
+    updates = {"outcome": result["outcome"], "result" if missing else "answer": str(file)}
+    proposed = {**task, **updates, "status": "complete"}
+    problems = verify_task(engine.run_dir, proposed, state=engine.state, result=result)
+    if problems:
+        error = CaptureError("本题未通过独立验收：" + "；".join(problems))
+        if capture is not None and hasattr(capture, "review_failure"):
+            capture.review_failure(error)
+        raise error
+    if capture is not None and hasattr(capture, "record_verified"):
+        capture.record_verified(result)
     write_json(file, result)
-    engine.commit_flows(result)
-    task.update(status="complete", outcome=result["outcome"], result=str(file))
-    engine.state.pop("entry_scan_resume", None)
+    task.update(status="accepted", **updates, acceptance_sha256=hashlib.sha256(file.read_bytes()).hexdigest())
+    for key in ("entry_scan_resume", "products_resume", "body_resume", "capture_objective", "conservative_scroll", "last_pause"):
+        engine.state.pop(key, None)
+    _phase(engine, task, "publishing")
+
+
+def _publish(engine, task, *, recheck, started_at=None):
+    """On restart, finish publication using only the accepted result and local evidence."""
+    file = Path(task["result"] if task["outcome"] == "entry_not_found" else task["answer"])
+    if hashlib.sha256(file.read_bytes()).hexdigest() != task["acceptance_sha256"]:
+        raise CaptureError("已验收的本题证据发生变化，不能发布")
+    result = read_json(file)
+    if recheck:
+        problems = verify_task(engine.run_dir, {**task, "status": "complete"}, state=engine.state)
+        if problems:
+            raise CaptureError("本题复验失败：" + "；".join(problems))
+    pending = {k: v for k, v in task["checkpoint"].items() if k != "_owner"}
+    try:
+        engine.commit_layouts()
+        engine.commit_flows(result)
+    except BaseException:
+        engine.state.update(pending)
+        raise
+    task.update(status="complete")
     _phase(engine, task, "done")
-    engine.log("question_complete", outcome=result["outcome"], result=str(file))
+    timing = {}
+    if started_at is not None and result["outcome"] == "captured":
+        timing["uninterrupted_seconds"] = round(time.monotonic() - started_at, 3)
+    engine.log("question_complete", outcome=result["outcome"], result=str(file), **timing)
 
 
 def _save_failure(engine, task, directory, error):
@@ -228,31 +231,41 @@ def _save_failure(engine, task, directory, error):
     write_json(directory / "failure.json", details)
 
 
-def recover_current(device, store, run_dir, state, action, reason):
+def recover_current(device, store, run_dir, state, action, reason, *, restore_answer=False):
     """Recorded recovery of the existing question; never reset to an input phase."""
-    task = next((item for item in state["tasks"] if item.get("status") != "complete" and not item.get("skipped")), None)
+    task = active_task(state, require_paused=action == "skip-current")
     if action not in {"retry-current", "reenter-answer", "restart-app", "recapture-body", "skip-current"}:
         raise ValueError("未知恢复动作")
+    if task["phase"] == "submitting" or (state.get("inflight") or {}).get("risk") == "send":
+        raise ValueError("发送结果不确定时不能恢复或跳过当前题，必须先只读 resume 确认发送状态")
+    if state.get("inflight") or state.get("exploration", {}).get("dispatched"):
+        raise ValueError("上次动作不确定，只能先 resume")
+    bind_tasks(state, device.serial)
+    require_unclaimed(state)
+    task = active_task(state, require_paused=action == "skip-current")
+    if pending := state.get("pending_request"):
+        request = restrict_request(read_json(Path(pending)), state)
+        if request.get("uncertain_send") or request.get("uncertain_action"):
+            raise ValueError("当前断点存在未确认操作，必须先 resume 验证")
+        if ("allowed_resolutions" in request and "recover." + action not in request["allowed_resolutions"]
+                or action != "skip-current" and not request["step"].startswith(
+                    ("capture.", "citation.", "layout.", "network.", "products.images_wait"))):
+            raise ValueError("当前暂停目标不允许此恢复动作")
+    if restore_answer:
+        if action != "retry-current" or state.get("exploration") or (pending and request["step"] != "capture.review"):
+            raise ValueError("仅允许在采集前通过 retry-current 找回原对话")
+        require_restorable_answer(run_dir, state, task)
     if action == "skip-current":
         if not reason.strip() or task is None:
             raise ValueError("跳过当前题需要原因和未完成题目")
         if state.get("mode") == "current":
             raise ValueError("单题当前回答模式不支持 skip-current")
-        if state.get("serial") and state.get("serial") != device.serial:
-            raise ValueError("恢复设备与批次不一致")
-        inflight = state.get("inflight")
-        if task.get("phase") == "submitting" or (isinstance(inflight, dict) and inflight.get("risk") == "send"):
-            raise ValueError("发送结果不确定时不能跳过当前题，必须先只读 resume 确认发送状态")
-        pending = state.get("pending_request")
-        if pending and Path(pending).is_file():
-            req = read_json(Path(pending))
-            if req.get("uncertain_send"):
-                raise ValueError("发送结果不确定时不能跳过当前题，必须先只读 resume 确认发送状态")
-            req.update(status="skipped_by_recovery", finished_at=time.time())
-            write_json(Path(pending), req)
+        if pending:
+            request.update(status="skipped_by_recovery", finished_at=time.time())
+            write_json(Path(pending), request)
         engine = StepEngine(device, store, run_dir, state)
-        if state.get("body_resume"):
-            prior = state.pop("body_resume")
+        if state.get("body_resume") and not state.get("products_resume"):
+            prior = state["body_resume"]
             if isinstance(prior, dict) and prior.get("attempt") and Path(prior["attempt"]).is_dir():
                 write_json(Path(prior["attempt"]) / "superseded-checkpoint.json", prior)
         debug = Path(run_dir).resolve() / "调试产物" / task["entry"] / f"{task['index']:03d}"
@@ -268,20 +281,20 @@ def recover_current(device, store, run_dir, state, action, reason):
             "error": f"已隔离跳过：{reason}",
             "type": "SkippedByRecovery",
         })
-        _clear_task_state(state)
         record = {"action": action, "reason": reason, "entry": task["entry"], "index": task["index"], "at": time.time(), "status": "dispatched"}
         state.setdefault("recovery_actions", []).append(record)
+        intervention(state)
         task.update(status="failed", skipped=True, failure=str(failure_file), error=f"已隔离跳过：{reason}")
-        next_idx = next((i for i, item in enumerate(state["tasks"]) if item.get("status") != "complete" and not item.get("skipped")), len(state["tasks"]))
+        next_idx = next((i for i, item in enumerate(state["tasks"])
+                         if item.get("status") not in {"complete", "failed"} and not item.get("skipped")), len(state["tasks"]))
         state["cursor"] = next_idx
         state["status"] = "running" if next_idx < len(state["tasks"]) else "incomplete"
         engine.log("task_skipped_isolated", reason=reason, next_cursor=next_idx)
+        park(state, task, discard_learning=True)
         engine.save()
         return
     if not reason.strip() or task is None or task.get("phase") not in {"submitted", "capture"}:
         raise ValueError("恢复需要原因和已确认发送的未完成题目；发送不确定时只允许 resume 只读确认")
-    if state.get("serial") != device.serial:
-        raise ValueError("恢复设备与批次不一致")
     if state.get("products_resume") and action != "retry-current":
         raise ValueError("药品终止阶段只允许原位置继续，不能关闭、重启或重新扫描正文")
     if state.get("mode") == "current" and action == "restart-app":
@@ -293,11 +306,17 @@ def recover_current(device, store, run_dir, state, action, reason):
     engine = StepEngine(device, store, run_dir, state)
     observation = engine.observe()
     if observation.package != package:
-        if action in {"retry-current", "restart-app"}:
+        if action == "retry-current" and state.get("mode") != "current" and not state.get("products_resume"):
             device.launch(package, restart=False)
             observation = engine.observe()
         if action != "restart-app" and observation.package != package:
             raise DeviceError("恢复前前台应用不匹配")
+    if restore_answer and platform.has_chat_draft(observation):
+        raise ValueError("当前对话有未发送的草稿，未切换会话")
+    if (not restore_answer and action == "retry-current" and (not pending or request["step"] == "capture.review")
+            and can_open_history(state, task, observation)):
+        require_restorable_answer(run_dir, state, task)
+        restore_answer = True
     if action == "recapture-body":
         body = state.get("body_resume") or {}
         is_direct = task["entry"] == "douyin-direct"
@@ -311,18 +330,16 @@ def recover_current(device, store, run_dir, state, action, reason):
         if attempt.parent != debug or not attempt.name.startswith("capture-") or not attempt.is_dir():
             raise ValueError("原始正文断点目录不属于本题")
     state.update(entry=task["entry"], index=task["index"])
-    pending = state.get("pending_request")
     if pending:
-        value = read_json(Path(pending))
-        if (value.get("uncertain_send") or value.get("uncertain_action") or state.get("exploration", {}).get("dispatched")
-                or not value["step"].startswith(("capture.", "citation.", "layout.", "network.", "products.images_wait"))):
-            raise ValueError("当前断点存在未确认操作，必须先 resume 验证，不能丢弃")
-        value.update(status="superseded_by_recovery", finished_at=time.time())
-        write_json(Path(pending), value)
+        request.update(status="superseded_by_recovery", finished_at=time.time())
+        write_json(Path(pending), request)
         state.pop("pending_request", None)
     record = {"action": action, "reason": reason, "entry": task["entry"], "index": task["index"], "at": time.time(), "status": "started"}
+    if restore_answer:
+        record["restore_for"] = task["attempt_id"]
     state.setdefault("recovery_actions", []).append(record)
     engine.log("recovery_started", action=action, reason=reason, submission_replayed=False)
+    intervention(state)
     if action != "retry-current" and state.get("body_resume"):
         prior = state.pop("body_resume")
         write_json(Path(prior["attempt"]) / "superseded-checkpoint.json", prior)
@@ -330,6 +347,12 @@ def recover_current(device, store, run_dir, state, action, reason):
     if action == "recapture-body":
         state["conservative_scroll"] = {"entry": task["entry"], "index": task["index"]}
     if action != "retry-current":
+        # A superseded attempt must not publish even a previously plausible rule.
+        record["superseded_attempt"] = task["attempt_id"]
+        task["attempt_id"] = uuid.uuid4().hex
+        for key in ("layout_candidates", "profile_candidates", "flow_candidates", "lesson_candidates",
+                    "rule_uses", "last_pause", "progress", "entry_scan_resume"):
+            state.pop(key, None)
         state.pop("capture_preparation", None)
         state.pop("capture_objective", None)
         trace = state.pop("exploration", None)
@@ -348,27 +371,50 @@ def recover_current(device, store, run_dir, state, action, reason):
 
 
 def prepare_retry_failed(run_dir, state):
-    """Reset non-uncertain failed tasks back to pending/start so a batch can retry only failures."""
+    """Requeue failed tasks without granting another submission."""
     tasks = state.get("tasks", [])
     uncertain = [t for t in tasks if t.get("status") != "complete" and t.get("phase") == "submitting"]
-    if uncertain or state.get("inflight"):
+    if uncertain or state.get("inflight") or state.get("exploration", {}).get("dispatched") or any(
+            t.get("submission", {}).get("status") == "uncertain"
+            or t.get("checkpoint", {}).get("inflight") for t in tasks):
         raise ValueError("存在发送状态不确定的题目，请先 resume 只读确认，不能通过 retry-failed 重跑")
+    if state.get("pending_request") or any(t.get("status") == "needs_repair" for t in tasks):
+        raise ValueError("请先处理当前暂停的题目，不能通过 retry-failed 切换断点")
+    bind_tasks(state, state.get("serial"))
+    if state.get("entry"):
+        owner = next(t for t in tasks if (t["entry"], t["index"]) == (state["entry"], state["index"]))
+        park(state, owner)
     retried = []
     for task in tasks:
         if task.get("status") == "failed":
             task["status"] = "pending"
-            task["phase"] = "start"
+            if task["phase"] in {"submitted", "capture"}:
+                task["retry_identity_required"] = True
             task["retry_count"] = int(task.get("retry_count", 0)) + 1
-            for stale in ("failure", "failure_request", "error", "direct_open", "skipped", "circuit_breaker_tripped", "repair_requests"):
+            for stale in ("failure", "failure_request", "error", "skipped", "circuit_breaker_tripped",
+                          "quota_exhausted", "entry_circuit_breaker", "repair_requests"):
                 task.pop(stale, None)
             retried.append(f"{task['entry']}/{task['index']:03d}")
     if retried:
-        _clear_task_state(state)
         state["cursor"] = 0
         state["status"] = "running"
         state.pop("finished_at", None)
-        write_json(Path(run_dir).resolve() / "调试产物" / "run.json", state)
+        save_run(Path(run_dir).resolve(), state)
     return retried
+
+
+def _request_failure_class(error, state) -> str | None:
+    if not isinstance(error, NeedsRepair) or not Path(error.request).is_file():
+        return None
+    try:
+        req = read_json(Path(error.request))
+        obs_path = Path(str(req.get("observation") or ""))
+        obs = read_json(obs_path) if obs_path.is_file() else {}
+        from .triage import classify_failure
+        result = classify_failure(req, obs)
+        return str(result.get("failure_class") or "") or None
+    except Exception:
+        return None
 
 
 def _unskippable_safety_blocker(error, task, state):
@@ -376,30 +422,7 @@ def _unskippable_safety_blocker(error, task, state):
     if task.get("phase") == "submitting":
         return True
     inflight = state.get("inflight")
-    if isinstance(inflight, dict) and inflight.get("risk") == "send":
-        return True
-    message = str(error)
-    if any(token in message for token in ("手机仍被锁定", "已断开", "未连接", "ADB命令失败", "分屏或浮窗", "未授权")):
-        return True
-    if isinstance(error, NeedsRepair):
-        req_path = Path(error.request)
-        if not req_path.is_file():
-            return True
-        req = read_json(req_path)
-        if req.get("uncertain_send"):
-            return True
-        try:
-            from .handoff import build_handoff
-            ctx = build_handoff(req["run_directory"], limit=12)
-            if ctx["prompt"].get("triage", {}).get("failure_class") == "user_action_required":
-                return True
-        except Exception:
-            pass
-    return False
-
-
-def _fatal_batch_blocker(error, task, state):
-    if task.get("phase") == "submitting" or state.get("inflight"):
+    if inflight or state.get("exploration", {}).get("dispatched"):
         return True
     message = str(error)
     if any(token in message for token in ("手机仍被锁定", "已断开", "未连接", "ADB命令失败", "分屏或浮窗", "未授权")):
@@ -411,20 +434,229 @@ def _fatal_batch_blocker(error, task, state):
         req = read_json(req_path)
         if req.get("uncertain_send") or req.get("uncertain_action"):
             return True
+        try:
+            from .handoff import build_handoff
+            ctx = build_handoff(req["run_directory"], limit=12)
+            if ctx["prompt"].get("triage", {}).get("failure_class") in {"user_action_required", "foreground_changed"}:
+                return True
+        except Exception:
+            pass
+    return False
+
+
+def _fatal_batch_blocker(error, task, state):
+    if _unskippable_safety_blocker(error, task, state):
+        return True
+    if isinstance(error, NeedsRepair):
+        req = read_json(Path(error.request))
         step = str(req.get("step") or "")
         # Learnable navigation/perception/layout steps must pause once so the Agent
         # can teach and promote a reusable rule instead of silently failing 200+ items.
         skippable_steps = {"capture.review", "capture.question_top", "products.images_wait"}
         if step not in skippable_steps and not step.endswith(".results_ready"):
             return True
-        try:
-            from .handoff import build_handoff
-            ctx = build_handoff(req["run_directory"], limit=12)
-            if ctx["prompt"].get("triage", {}).get("failure_class") == "user_action_required":
-                return True
-        except Exception:
-            pass
     return False
+
+
+class TaskRunner:
+    """Advance a single original question under the caller's phone and batch locks."""
+
+    def __init__(self, device, store, run_dir, state, *, wait=0, teach=()):
+        self.state = state
+        self.run_dir = Path(run_dir).resolve()
+        bind_tasks(state, device.serial)
+        self._rows = {key_for(state, t): (i, t) for i, t in enumerate(state["tasks"])}
+        if len(self._rows) != len(state["tasks"]):
+            raise ValueError("任务身份重复")
+        self.engine = StepEngine(device, store, self.run_dir, state, wait=wait, teach=teach)
+
+    def inspect(self, key: TaskKey) -> TaskView:
+        if key not in self._rows:
+            raise ValueError("任务不属于原批次")
+        _, task = self._rows[key]
+        pending = task["checkpoint"].get("pending_request")
+        request = pending_view(read_json(Path(pending)), pending, self.state) if pending else {}
+        return TaskView(key, self.state.get("revision", 0), task["status"], task.get("phase", "start"),
+                        task["submission"]["status"], pending, task.get("answer") or task.get("result"),
+                        task.get("error"), request.get("goal"), tuple(request.get("missing_evidence", [])),
+                        tuple(request.get("allowed_resolutions", [])))
+
+    def advance(self, key: TaskKey, *, intent="resume", reason="", revision=None) -> TaskView:
+        view = self.inspect(key)
+        if revision is not None and revision != view.revision:
+            raise ValueError("断点修订已变化")
+        cursor, task = self._rows[key]
+        state, run_dir = self.state, self.run_dir
+        if view.status == "complete" or task.get("skipped"):
+            return view
+        if (any(state.get(k) for k in ("pending_request", "inflight", "exploration"))
+                or state.get("phase") in {"submitting", "publishing"} or intent != "resume"):
+            if task is not active_task(state):
+                raise ValueError("上一题暂停中，不能切换题目")
+        # Keep this timestamp local. Resuming an interrupted task must never
+        # make a partial run look like a fast end-to-end capture.
+        fresh = (intent == "resume" and task["status"] == "pending" and task.get("phase", "start") == "start"
+                 and not task.get("retry_count") and not task.get("retry_identity_required"))
+        started_at = time.monotonic() if fresh else None
+        prior = self.engine
+        device = prior.device
+        if intent != "resume":
+            recover_current(device, prior.store, run_dir, state, intent, reason)
+            if task.get("skipped"):
+                return self.inspect(key)
+        engine = self.engine = StepEngine(device, prior.store, run_dir, state, wait=prior.wait, teach=prior.teach)
+        activate(state, task)
+        state.update(cursor=cursor, status="running")
+        if task.get("phase") == "publishing":
+            _publish(engine, task, recheck=True)
+            return self.inspect(key)
+        interrupted = task["status"] in {"failed", "running"} or bool(task.get("retry_identity_required"))
+        task["status"] = "running"
+        _phase(engine, task, task.get("phase", "start"))
+        package = PACKAGES[task["entry"]]
+        platform = PLATFORMS[task["entry"]]
+        debug = run_dir / "调试产物" / task["entry"] / f"{task['index']:03d}"
+        delivery = run_dir / "交付图片" / task["entry"] / f"{task['index']:03d}"
+        try:
+            if task["phase"] == "capture":
+                restore_submitted_answer(engine, task, interrupted=interrupted)
+            if task.get("retry_identity_required"):
+                # Original frames and the terminal list have their own continuity checks.
+                if not (state.get("body_resume") or state.get("products_resume") or state.get("entry_scan_resume")):
+                    current = engine.observe()
+                    if not _original_answer(current, task):
+                        raise DeviceError("补采前无法确认原题和原回答，请返回该回答；不会重新发送。")
+                task.pop("retry_identity_required")
+                engine.save()
+            if state.get("mode") == "current" and not (task["phase"] == "capture" and any(
+                    engine.goal_pending(step) for step in ("capture.question_top", "capture.review"))):
+                current = engine.observe()
+                entry_result = None
+                if platform.can_enter_current(current, task) or (
+                        platform.ENTRY_STEP and engine.state.get("exploration", {}).get("step") == platform.ENTRY_STEP):
+                    entry_result = _enter_answer(engine, task, debug)
+                    if entry_result is None:
+                        current = engine.observe()
+                if entry_result is not None:
+                    _finish_entry_outcome(engine, task, debug, entry_result)
+                elif current.package == package and not platform.answer_ready(current) and engine.teach & {"page.perception", "page.perception." + task["entry"]}:
+                    current = engine.perception(current, "当前回答页Activity变化：绑定answer_page品牌锚点，仍需核对小荷品牌与完整原题；不可将视频首页当作回答")
+                if entry_result is None and (current.package != package or not platform.answer_ready(current)):
+                    raise DeviceError("当前回答模式需位于对应回答页；搜索平台必须已打开小荷小程序。未执行UI操作。")
+                if entry_result is None:
+                    _phase(engine, task, "capture")
+            if task["phase"] == "submitting":
+                observation = engine.observe()
+                if callable(confirm := getattr(platform, "confirm_submission", None)):
+                    observation = confirm(engine, task, observation)
+                if not _original_answer(observation, task):
+                    _uncertain(engine, task, observation, "断点停在发送中，当前现场不能证明完整原题已发送")
+                _resolve_readonly_request(engine)
+                engine.confirm_question(task, observation, resumed=True)
+                engine.save()
+                engine.log("submission_confirmed_without_replay")
+            if task["phase"] == "start":
+                if not (callable(reuse := getattr(platform, "reuse_foreground", None)) and reuse(engine)):
+                    device.launch(package, restart=False)
+                _phase(engine, task, "open")
+            if task["phase"] == "open":
+                _open(engine, task)
+                _phase(engine, task, "input")
+            if task["phase"] == "input":
+                _input_and_send(engine, task)
+            if task["phase"] == "submitted":
+                entry_result = _enter_answer(engine, task, debug)
+                if entry_result is None:
+                    _phase(engine, task, "capture")
+                else:
+                    _finish_entry_outcome(engine, task, debug, entry_result)
+            if task["phase"] == "capture":
+                capture = AnswerCapture(device, engine, answer_page_check=platform.answer_ready,
+                                        answer_page_error=platform.ANSWER_PAGE_ERROR)
+                result = capture.run(task["text"], package, delivery, debug)
+                result["outcome"] = "captured"
+                _accept_result(engine, task, debug, result, capture=capture)
+        except NeedsRepair as error:
+            self._pause_or_defer(task, debug, error)
+        except Exception as error:
+            if task["phase"] == "submitting":
+                try:
+                    _uncertain(engine, task, engine.observe(), "发送过程异常，仅允许只读确认，不重放")
+                except NeedsRepair as paused:
+                    self._pause_or_defer(task, debug, paused)
+                    return self.inspect(key)
+                except Exception:
+                    state["status"] = "incomplete"
+                    engine.save()
+                    raise
+            _save_failure(engine, task, debug, error)
+            task.update(status="failed", failure=str(debug / "failure.json"), error=str(error))
+            if self._can_defer(error, task):
+                engine.log("question_failed_continued", error=str(error), phase=task["phase"], failure=task["failure"])
+                park(state, task)
+            else:
+                state["status"] = "incomplete"
+                engine.log("question_incomplete", error=str(error), failure=task["failure"])
+            engine.save()
+        if task["phase"] == "publishing":
+            _publish(engine, task, recheck=False, started_at=started_at)
+        return self.inspect(key)
+
+    def _can_defer(self, error, task):
+        return (self.state.get("continue_on_error") and self.state.get("mode") != "current"
+                and not _fatal_batch_blocker(error, task, self.state))
+
+    def _pause_or_defer(self, task, debug, error):
+        state, engine = self.state, self.engine
+        limit = state.get("max_repairs_per_task")
+        tripped = (isinstance(limit, int) and limit >= 1 and state.get("mode") != "current"
+                   and task.get("repair_requests", 0) >= limit
+                   and not _unskippable_safety_blocker(error, task, state))
+        _save_failure(engine, task, debug, error)
+        if not tripped and not self._can_defer(error, task):
+            task["status"] = state["status"] = "needs_repair"
+            engine.save()
+            return
+        failure_class = _request_failure_class(error, state)
+        quota_tripped = failure_class == "quota_exhausted" and state.get("mode") != "current"
+        task.update(status="failed", failure=str(debug / "failure.json"), failure_request=str(error.request),
+                    error=(f"账号额度耗尽（quota_exhausted），保留现场并熔断本入口剩余题目：{error}" if quota_tripped
+                           else f"单题自愈熔断跳过（累计暂停 {task.get('repair_requests')} 次）：{error}" if tripped else str(error)))
+        if tripped:
+            task.update(skipped=True, circuit_breaker_tripped=True)
+        if quota_tripped:
+            task.update(skipped=True, quota_exhausted=True, entry_circuit_breaker=True)
+        if Path(error.request).is_file():
+            request = read_json(Path(error.request))
+            request.update(
+                status=("deferred_quota_exhausted" if quota_tripped
+                        else "skipped_by_circuit_breaker" if tripped else "deferred"),
+                finished_at=time.time(),
+            )
+            write_json(Path(error.request), request)
+        engine.log("task_circuit_breaker_skipped" if tripped else "question_failed_continued",
+                   error=str(error), phase=task["phase"], repair_requests=task.get("repair_requests", 0),
+                   failure=task["failure"], failure_request=task["failure_request"],
+                   failure_class=failure_class)
+        park(state, task, discard_learning=tripped or quota_tripped)
+        if quota_tripped:
+            skipped_rest = []
+            for other in state.get("tasks", []):
+                if other is task or other.get("entry") != task["entry"] or other.get("status") != "pending":
+                    continue
+                other.update(
+                    status="failed",
+                    skipped=True,
+                    quota_exhausted=True,
+                    entry_circuit_breaker=True,
+                    error="同入口前置题目已触发账号额度耗尽（quota_exhausted），自动跳过本入口剩余题目；恢复账号额度后可用 retry-failed 补跑",
+                )
+                skipped_rest.append(other["index"])
+            if skipped_rest:
+                engine.log("entry_quota_exhausted_skipped", skipped_entry=task["entry"], skipped_indices=skipped_rest,
+                           skipped_count=len(skipped_rest))
+        state["status"] = "running"
+        engine.save()
 
 
 def run_questions(device, store, run_dir, state, wait=0, teach=(), *, continue_on_error=None, max_repairs_per_task=None):
@@ -453,188 +685,44 @@ def run_questions(device, store, run_dir, state, wait=0, teach=(), *, continue_o
         raise ValueError("任务游标不合法。")
     if state.get("serial") and state["serial"] != device.serial:
         raise ValueError("不能在另一台手机恢复当前问题。")
-    # Older incomplete checkpoints may have advanced past a failed task. Resume
-    # that task's existing phase; capture still has to prove its exact question.
-    if continue_on_error:
-        unfinished = next((index for index, task in enumerate(tasks) if task.get("status") not in {"complete", "failed"} and not task.get("skipped")), len(tasks))
+    runner = TaskRunner(device, store, run_dir, state, wait=wait, teach=teach)
+    # A deferred failure has been parked. A hard blocker still owns the phone,
+    # even if it failed before it could create a repair request.
+    stopped = next((t for t in tasks if (t["entry"], t["index"]) == (state.get("entry"), state.get("index"))
+                    and t["status"] == "failed" and not t.get("skipped")), None)
+
+    def finished(task):
+        return (task["status"] == "complete" or task.get("skipped")
+                or continue_on_error and task["status"] == "failed" and task is not stopped)
+
+    if stopped or state.get("pending_request") or state.get("inflight") or state.get("exploration"):
+        active_task(state)
+        start = state["cursor"]
     else:
-        unfinished = next((index for index, task in enumerate(tasks) if task.get("status") != "complete" and not task.get("skipped")), len(tasks))
-    state["cursor"] = min(state.get("cursor", 0), unfinished)
-    engine = StepEngine(device, store, run_dir, state, wait=wait, teach=teach)
+        start = next((i for i, t in enumerate(tasks) if not finished(t)), len(tasks))
     consecutive_failures = 0
-    for cursor in range(state.get("cursor", 0), len(tasks)):
+    for cursor in range(start, len(tasks)):
         task = tasks[cursor]
-        if task.get("status") == "complete" or task.get("skipped") or (continue_on_error and task.get("status") == "failed"):
+        if finished(task):
             continue
-        state.update(cursor=cursor, status="running")
-        task["status"] = "running"
-        _purge_mismatched_task_state(engine, task)
-        _phase(engine, task, task.get("phase", "start"))
-        package = PACKAGES[task["entry"]]
-        platform = PLATFORMS[task["entry"]]
-        debug = run_dir / "调试产物" / task["entry"] / f"{task['index']:03d}"
-        delivery = run_dir / "交付图片" / task["entry"] / f"{task['index']:03d}"
-        try:
-            if state.get("mode") == "current" and not (task["phase"] == "capture" and any(
-                    engine.goal_pending(step) for step in ("capture.question_top", "capture.review"))):
-                current = engine.observe()
-                entry_result = None
-                if platform.can_enter_current(current, task) or (
-                        platform.ENTRY_STEP and engine.state.get("exploration", {}).get("step") == platform.ENTRY_STEP):
-                    entry_result = _enter_answer(engine, task, debug)
-                    if entry_result is None:
-                        current = engine.observe()
-                if entry_result is not None:
-                    _finish_entry_outcome(engine, task, debug, entry_result)
-                elif current.package == package and not platform.answer_ready(current) and engine.teach & {"page.perception", "page.perception." + task["entry"]}:
-                    current = engine.perception(current, "当前回答页Activity变化：绑定answer_page品牌锚点，仍需核对小荷品牌与完整原题；不可将视频首页当作回答")
-                if entry_result is None and (current.package != package or not platform.answer_ready(current)):
-                    raise DeviceError("当前回答模式需位于对应回答页；搜索平台必须已打开小荷小程序。未执行UI操作。")
-                if entry_result is None:
-                    _phase(engine, task, "capture")
-            if task["phase"] == "submitting":
-                observation = engine.observe()
-                if callable(confirm := getattr(platform, "confirm_submission", None)):
-                    observation = confirm(engine, task, observation)
-                if not _sent(observation, task):
-                    _uncertain(engine, task, observation, "断点停在发送中，当前现场不能证明完整原题已发送")
-                _resolve_readonly_request(engine)
-                engine.log("submission_confirmed_without_replay")
-                _phase(engine, task, "submitted")
-            if task["phase"] == "start":
-                if not (callable(reuse := getattr(platform, "reuse_foreground", None)) and reuse(engine)):
-                    device.launch(package, restart=False)
-                _phase(engine, task, "open")
-            if task["phase"] == "open":
-                _open(engine, task)
-                _phase(engine, task, "input")
-            if task["phase"] == "input":
-                _input_and_send(engine, task)
-            if task["phase"] == "submitted":
-                entry_result = _enter_answer(engine, task, debug)
-                if entry_result is None:
-                    _phase(engine, task, "capture")
-                else:
-                    _finish_entry_outcome(engine, task, debug, entry_result)
-            if task["phase"] == "capture":
-                result = AnswerCapture(device, engine, answer_page_check=platform.answer_ready,
-                                       answer_page_error=platform.ANSWER_PAGE_ERROR).run(task["text"], package, delivery, debug)
-                if any(result.get(key) is not True for key in ("question_confirmed", "citations_checked", "completion_confirmed", "end_confirmed", "occlusion_checked")):
-                    raise CaptureError("采集返回缺少正文完整性证据，不能标记完成。")
-                if result.get("citations_found") and result.get("citations_expanded") is not True:
-                    raise CaptureError("引用资料尚未展开，不能标记完成。")
-                citation_details = result.get("citation_details")
-                if citation_details is not None and citation_details.get("complete") is not True:
-                    raise CaptureError("参考文献详情截图尚未完整采集。")
-                citation_sheet = result.get("citation_sheet")
-                if citation_sheet is not None and (citation_sheet.get("complete") is not True or citation_sheet.get("end_confirmed") is not True):
-                    raise CaptureError("参考资料底栏截图尚未完整采集。")
-                if task["entry"] == "douyin-direct" and result.get("citations_found"):
-                    if not isinstance(citation_details, dict) or citation_details.get("complete") is not True:
-                        raise CaptureError("抖音小程序入口缺少参考文献详情截图验证结果。")
-                frame_count = result.get("frame_count")
-                seams = result.get("seams", [])
-                if type(frame_count) is not int or frame_count < 1 or len(seams) != frame_count - 1 or any(seam.get("verified") is not True for seam in seams):
-                    raise CaptureError("正文接缝证据缺失或不连续。")
-                products = result.get("products", {})
-                if products.get("complete") is not True or (products.get("present") and any(products.get(key) is not True for key in ("first_item_confirmed", "end_confirmed", "images_ready", "seams_verified"))):
-                    raise CaptureError("参考药品尚未完整采集。")
-                if products.get("horizontal", {}).get("complete") is False:
-                    raise CaptureError("参考药品横向规格尚未完整采集。")
-                images = result.get("image_paths", [])
-                if not images or any(Path(file).suffix != ".png" or not Path(file).resolve().is_relative_to(delivery) or not Path(file).is_file() for file in images):
-                    raise CaptureError("正式PNG图片缺失或不在本题交付目录内。")
-                result.update(entry=task["entry"], index=task["index"], question=task["text"], status="complete",
-                              outcome="captured", goal_contract_version=CONTRACT["version"])
-                write_json(debug / "answer.json", result)
-                engine.commit_flows(result)
-                task.update(status="complete", outcome="captured", answer=str(debug / "answer.json"))
-                _phase(engine, task, "done")
-                state.pop("last_pause", None)
-                engine.log("question_complete", answer=task["answer"])
+        result = runner.advance(key_for(state, task))
+        if result.status == "needs_repair":
+            raise NeedsRepair(result.request)
+        if result.status == "failed":
+            if state["status"] == "incomplete":
+                return state
+            if not task.get("entry_circuit_breaker"):
+                consecutive_failures += 1
+                if consecutive_failures >= 3:
+                    state["status"] = "incomplete"
+                    runner.engine.log("batch_stopped_consecutive_failures", consecutive_failures=consecutive_failures)
+                    runner.engine.save()
+                    return state
+        else:
             consecutive_failures = 0
-        except NeedsRepair as error:
-            breaker_tripped = (
-                isinstance(max_repairs_per_task, int)
-                and max_repairs_per_task >= 1
-                and state.get("mode") != "current"
-                and int(task.get("repair_requests", 0)) >= max_repairs_per_task
-                and not _unskippable_safety_blocker(error, task, state)
-            )
-            can_skip_continue = (
-                continue_on_error
-                and state.get("mode") != "current"
-                and not _fatal_batch_blocker(error, task, state)
-            )
-            if breaker_tripped or can_skip_continue:
-                _save_failure(engine, task, debug, error)
-                task.update(
-                    status="failed",
-                    **({"skipped": True, "circuit_breaker_tripped": True} if breaker_tripped else {}),
-                    failure=str(debug / "failure.json"),
-                    failure_request=str(error.request),
-                    error=(f"单题自愈熔断跳过（累计暂停 {task.get('repair_requests')} 次）：{error}" if breaker_tripped else str(error)),
-                )
-                if breaker_tripped and Path(error.request).is_file():
-                    req_doc = read_json(Path(error.request))
-                    req_doc.update(status="skipped_by_circuit_breaker", finished_at=time.time())
-                    write_json(Path(error.request), req_doc)
-                _clear_task_state(state)
-                consecutive_failures += 1
-                engine.log("task_circuit_breaker_skipped" if breaker_tripped else "question_failed_continued",
-                           error=str(error), phase=task["phase"],
-                           repair_requests=task.get("repair_requests", 0),
-                           failure=task["failure"], failure_request=task["failure_request"],
-                           consecutive_failures=consecutive_failures)
-                if consecutive_failures >= 3:
-                    state["status"] = "incomplete"
-                    engine.log("batch_stopped_consecutive_failures", consecutive_failures=consecutive_failures)
-                    engine.save()
-                    return state
-                state["cursor"] = cursor + 1
-                state["status"] = "running"
-                engine.save()
-                continue
-            task["status"] = "needs_repair"
-            state["status"] = "needs_repair"
-            _save_failure(engine, task, debug, error)
-            engine.save()
-            raise
-        except Exception as error:
-            _save_failure(engine, task, debug, error)
-            if task["phase"] == "submitting":
-                try:
-                    _uncertain(engine, task, engine.observe(), "发送过程异常，仅允许只读确认，不重放")
-                except NeedsRepair:
-                    task["status"] = "needs_repair"
-                    state["status"] = "needs_repair"
-                    engine.save()
-                    raise
-                # Even if diagnostics are unavailable, never advance to another send.
-                state["status"] = "incomplete"
-                engine.save()
-                raise
-            task.update(status="failed", failure=str(debug / "failure.json"), error=str(error))
-            _clear_task_state(state)
-            if continue_on_error and state.get("mode") != "current" and not _fatal_batch_blocker(error, task, state):
-                consecutive_failures += 1
-                engine.log("question_failed_continued", error=str(error), phase=task["phase"],
-                           failure=task["failure"], consecutive_failures=consecutive_failures)
-                if consecutive_failures >= 3:
-                    state["status"] = "incomplete"
-                    engine.log("batch_stopped_consecutive_failures", consecutive_failures=consecutive_failures)
-                    engine.save()
-                    return state
-                state["cursor"] = cursor + 1
-                state["status"] = "running"
-                engine.save()
-                continue
-            state["status"] = "incomplete"
-            engine.log("question_incomplete", error=str(error), failure=task["failure"])
-            engine.save()
-            return state
         state["cursor"] = cursor + 1
-        engine.save()
+        runner.engine.save()
+    engine = runner.engine
     state["cursor"] = len(tasks)
     state["status"] = "complete" if all(task.get("status") == "complete" for task in tasks) else "incomplete"
     state["finished_at"] = time.time()

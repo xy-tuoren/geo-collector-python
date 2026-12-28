@@ -1,13 +1,20 @@
 """Independent offline verification of delivered capture images and identity."""
 from __future__ import annotations
 
+import math
 from pathlib import Path
 
 from PIL import Image
 
-from .capture_state import _citation_detail_error, _citation_detail_loading, _citation_detail_valid, answer_viewport, direct_question_bubble
+from .capture_state import (
+    _citation_body_visible, _citation_detail_error, _citation_detail_loading, _citation_detail_valid,
+    answer_viewport, citation_scroll_bounds, direct_question_bubble,
+)
 from .carousels import verify_carousels
-from .images import CaptureError, _image, compose_images, crop, image_size, match_overlap, match_product_overlap, stable
+from .images import (
+    CaptureError, _image, compose_images, crop_image, image_size, match_overlap,
+    match_product_overlap, same_pixels, stable, stable_with_jitter,
+)
 from .recovery import load_observation
 from .storage import read_json
 
@@ -43,16 +50,125 @@ def verify_direct_capture_identity(result, debug):
             raise CaptureError("直接入口首帧的应用或窗口与发送身份证据不一致")
         target = direct_question_bubble(first, result["question"], answer_viewport(first))
         original = direct_question_bubble(question, result["question"], answer_viewport(question))
-        if not target or not original or not stable(crop(first.png, target["bounds"]), crop(question.png, original["bounds"])):
+        if not target or not original or not stable(crop_image(first.png, target["bounds"]), crop_image(question.png, original["bounds"])):
             raise CaptureError("直接入口首帧没有保留已验证的最新用户原题")
         bounds = result["frame_viewports"][0]["viewport_physical"]
         if (not bounds[0] <= target["bounds"][0] < target["bounds"][2] <= bounds[2]
                 or not bounds[1] <= target["bounds"][1] < target["bounds"][3] <= bounds[3]
-                or _image(crop(first.png, bounds)).tobytes() != _image(first_file.read_bytes()).tobytes()
-                or image_size(crop(first.png, bounds)) != image_size(first_file.read_bytes())):
+                or not same_pixels(crop_image(first.png, bounds), _image(first_file.read_bytes()))):
             raise CaptureError("直接入口首帧 PNG 与原始问题观察不一致")
     except (OSError, KeyError, TypeError, IndexError, StopIteration) as error:
         raise CaptureError("直接入口的发送或首帧原始证据缺失，不能只凭确认标志验收") from error
+
+
+def _sequence(directory):
+    number, _, label = directory.name.partition("-")
+    if not number.isdecimal() or not label:
+        raise CaptureError("观察序号无效")
+    return int(number)
+
+
+def verify_citation_end(item, top, bottom):
+    """Recheck the saved landing without swiping the phone on resume or verify."""
+    bounds = citation_scroll_bounds(top)
+
+    def valid(scene):
+        return (scene.package == top.package and scene.activity == top.activity
+                and scene.logical_size == top.logical_size and scene.physical_size == top.physical_size
+                and image_size(scene.png) == top.physical_size and _citation_body_visible(scene.png)
+                and not _citation_detail_error(scene) and not _citation_detail_loading(scene))
+
+    if bottom is not None and (not valid(bottom) or stable(top.png, bottom.png, bounds=bounds)):
+        raise CaptureError("参考文献详情底部原始观察未通过有效内容检查")
+    if "end_observation" not in item:
+        return  # Non-scrollable details and earlier captures lack a separate probe.
+    original = Path(item["observation"]).resolve()
+    prior = Path(item.get("bottom_observation") or original).resolve()
+    end = Path(item["end_observation"]).resolve()
+    if (end.parent != original.parent or prior.parent != original.parent
+            or not end.name.endswith(f"-citation-end-{item['index']:02d}") or _sequence(end) <= _sequence(prior)):
+        raise CaptureError("参考文献详情末端观察不属于本次滚动")
+    observed = load_observation(end)
+    if not valid(observed) or not stable((bottom or top).png, observed.png, bounds=bounds):
+        raise CaptureError("参考文献详情末端仍在变化或未完成加载")
+
+
+def _verify_end_probes(metadata, attempt, previous, viewport, *, last_frame, jitter=0, products=False):
+    probes = metadata.get("end_observations", [])
+    required = 3 if products and metadata.get("frame_count") == 1 else 2
+    if not isinstance(probes, list) or len(probes) != required:
+        raise CaptureError("末端缺少连续的实际滚动证据")
+    number, origin = 0, None
+    if last_frame:
+        source = Path(last_frame).resolve()
+        if source.parent != attempt:
+            raise CaptureError("末帧观察不属于本次采集")
+        number, origin = _sequence(source), load_observation(source)
+        if products and not same_pixels(crop_image(origin.png, viewport), previous):
+            raise CaptureError("药品末帧与原始视口不符")
+    for probe in probes:
+        if not isinstance(probe, dict) or not isinstance(probe.get("observation"), str):
+            raise CaptureError("末端观察格式错误")
+        directory = Path(probe["observation"]).resolve()
+        distance = probe.get("distance")
+        if (directory.parent != attempt or _sequence(directory) <= number
+                or type(distance) not in (int, float) or not math.isfinite(distance) or distance <= 0
+                or not directory.name.endswith("-products-scroll" if products else "-scroll")):
+            raise CaptureError("末端观察重复或脱离本次滚动")
+        number = _sequence(directory)
+        observed = load_observation(directory)
+        if (image_size(observed.png) != observed.physical_size
+                or origin and (origin.package != observed.package or origin.logical_size != observed.logical_size
+                               or origin.physical_size != observed.physical_size)):
+            raise CaptureError("末端观察的应用或窗口发生变化")
+        current = crop_image(observed.png, viewport)
+        if not stable_with_jitter(previous, current, max_jitter=jitter):
+            raise CaptureError("末端仍有滚动位移，不能证明到底")
+        previous = current
+
+
+def _verify_body_observations(result, debug):
+    """Bind each crop to its original observation, not just to other derived PNGs."""
+    from .capture_state import capture_viewport, question_bubble
+    from .platforms import platform_for_observation
+
+    files, observations = result["frame_files"], result["frame_observations"]
+    views, geometry = result["frame_viewports"], result["geometry"]
+    viewport = tuple(geometry["viewport_physical"])
+    if not files or not len(files) == len(observations) == len(views) or len(set(observations)) != len(files):
+        raise CaptureError("原始观察与正文帧未一一对应")
+    attempt = Path(files[0]).resolve().parent
+    if attempt.parent != debug or not attempt.name.startswith("capture-"):
+        raise CaptureError("正文观察不属于本题采集尝试")
+    from .platforms import PACKAGES
+    package, number = PACKAGES.get(result.get("entry")), 0
+    for index, (path, scene, view) in enumerate(zip(files, observations, views), 1):
+        directory, frame = Path(scene).resolve(), Path(path).resolve()
+        if (directory.parent != attempt or _sequence(directory) <= number or frame != attempt / f"frame-{index:03d}.png"
+                or index == 1 and not directory.name.endswith("-first-frame")):
+            raise CaptureError("原始观察与正文帧不属于同一次采集")
+        number = _sequence(directory)
+        observed = load_observation(directory)
+        if (observed.logical_size != tuple(geometry["logical_size"]) or observed.physical_size != tuple(geometry["physical_size"])
+                or image_size(observed.png) != observed.physical_size or package and observed.package != package):
+            raise CaptureError("正文观察的应用或窗口发生变化")
+        package = observed.package
+        expected, _ = capture_viewport(observed, viewport)
+        if index == 1 and result.get("question_visible", True):
+            locate = direct_question_bubble if result.get("direct_submission") else question_bubble
+            target = locate(observed, result["question"], viewport)
+            if not target:
+                raise CaptureError("原始首帧无法复验完整原题")
+            left, top, right, bottom = expected
+            expected = (left, max(top, target["bounds"][1] - observed.physical_size[1] * .006), right, bottom)
+        if (tuple(view["viewport_physical"]) != tuple(expected)
+                or not same_pixels(crop_image(observed.png, expected), _image(frame.read_bytes()))):
+            raise CaptureError("正文帧与原始观察的有效视口不符")
+    platform = platform_for_observation(observed, result.get("entry"))
+    jitter = int(getattr(platform, "SCROLL_END_JITTER_PX", 0))
+    last_viewport, _ = capture_viewport(observed, viewport)
+    _verify_end_probes(result, attempt, crop_image(observed.png, last_viewport), last_viewport,
+                       last_frame=observations[-1], jitter=jitter)
 
 
 def verify_capture_images(result, debug, delivery, *, match_overlap_fn=None, match_product_overlap_fn=None):
@@ -61,6 +177,11 @@ def verify_capture_images(result, debug, delivery, *, match_overlap_fn=None, mat
     _match_product_overlap = match_product_overlap_fn or match_product_overlap
     debug, delivery = Path(debug).resolve(), Path(delivery).resolve()
     verify_direct_capture_identity(result, debug)
+    if "frame_observations" in result or "end_observations" in result:
+        try:
+            _verify_body_observations(result, debug)
+        except (KeyError, TypeError, IndexError, AttributeError, OSError) as error:
+            raise CaptureError("原始正文观察缺失或格式错误") from error
     paths = result.get("image_paths")
     if (not isinstance(paths, list) or not paths or any(not isinstance(path, str) for path in paths)
             or len(set(paths)) != len(paths)):
@@ -135,6 +256,7 @@ def verify_capture_images(result, debug, delivery, *, match_overlap_fn=None, mat
                 if not _citation_detail_valid(detail_obs, item.get("list_title", ""), expected_pkg or detail_obs.package):
                     raise CaptureError("参考文献详情原始观察未通过有效内容检查")
                 expected_cd_paths.append(str(output))
+                bottom_obs = None
                 if item.get("bottom_observation") is not None:
                     if not isinstance(item["bottom_observation"], str):
                         raise CaptureError("参考文献详情底部观察路径无效")
@@ -145,10 +267,8 @@ def verify_capture_images(result, debug, delivery, *, match_overlap_fn=None, mat
                     bottom_obs = load_observation(bottom_dir)
                     if not bottom_out.is_file() or bottom_out.read_bytes() != bottom_obs.png:
                         raise CaptureError("参考文献详情底部交付截图与原始观察不一致")
-                    if (bottom_obs.package != (expected_pkg or detail_obs.package)
-                            or _citation_detail_error(bottom_obs) or _citation_detail_loading(bottom_obs)):
-                        raise CaptureError("参考文献详情底部原始观察未通过有效内容检查")
                     expected_cd_paths.append(str(bottom_out))
+                verify_citation_end(item, detail_obs, bottom_obs)
             if cd_paths != expected_cd_paths:
                 raise CaptureError("参考文献详情图片清单与已验证条目不匹配")
             citation_detail_paths = list(cd_paths)
@@ -169,8 +289,8 @@ def verify_capture_images(result, debug, delivery, *, match_overlap_fn=None, mat
         viewport = result["geometry"]["viewport_physical"]
         if any(not stable(a.png, b.png, bounds=viewport) for a, b in zip(observations, observations[1:])):
             raise CaptureError("回答顶部尚未稳定")
-        first = crop(observations[-1].png, result["frame_viewports"][0]["viewport_physical"])
-        if _image(first).tobytes() != _image(Path(result["frame_files"][0]).read_bytes()).tobytes():
+        first = crop_image(observations[-1].png, result["frame_viewports"][0]["viewport_physical"])
+        if not same_pixels(first, _image(Path(result["frame_files"][0]).read_bytes())):
             raise CaptureError("首帧不对应已验证的回答顶部")
     citation_sheet = result.get("citation_sheet")
     citation_sheet_paths = []
@@ -199,11 +319,23 @@ def verify_capture_images(result, debug, delivery, *, match_overlap_fn=None, mat
                 or len(files) != metadata["frame_count"] or not isinstance(seams, list) or len(seams) != len(files) - 1):
             raise CaptureError("原始帧文件或接缝记录不完整")
         frames = []
+        attempt = Path(files[0]).resolve().parent
         for file in files:
             path = Path(file).resolve()
-            if not path.is_relative_to(debug) or path.suffix != ".png":
+            if not path.is_relative_to(debug) or path.parent != attempt or path.suffix != ".png":
                 raise CaptureError("原始帧不属于本题调试目录")
             frames.append(path.read_bytes())
+        if metadata is products and "end_observations" in products:
+            left, top, right, bottom = products["viewport_physical"]
+            if attempt != Path(result["frame_files"][0]).resolve().parent:
+                raise CaptureError("药品与正文不属于同一次采集")
+            # The first product frame may include the fixed drawer title.
+            previous = _image(frames[-1])
+            if previous.width != right - left or previous.height < bottom - top:
+                raise CaptureError("药品末帧视口不完整")
+            prior = crop_image(frames[-1], (0, previous.height - (bottom - top), previous.width, previous.height))
+            _verify_end_probes(products, attempt, prior, (left, top, right, bottom),
+                               last_frame=products.get("last_frame_observation"), products=True)
         overlaps = []
         for index, seam in enumerate(seams):
             if not isinstance(seam, dict) or seam.get("verified") is not True or type(seam.get("overlap")) is not int:

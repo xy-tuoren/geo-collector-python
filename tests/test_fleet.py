@@ -188,6 +188,15 @@ def test_same_second_new_run_creates_distinct_directories(tmp_path, monkeypatch)
     assert d3.name == "batch_20261124-223000_2"
 
 
+def test_missing_worker_checkpoint_cannot_open_second_dispatch_budget(tmp_path):
+    shard = fleet.build_shards(["dev"], ["xiaohe"], [{"index": 1, "text": "原题"}])[0]
+    write_json(tmp_path / "fleet.json", {"rule_root": str(tmp_path / "rules"), "shards": [shard],
+                                       "devices": [{"serial": "dev", "run_directory": str(tmp_path / "missing")}]})
+    options = cli.parser().parse_args(["resume", str(tmp_path), "--no-screen"])
+    with pytest.raises(ValueError, match="断点"):
+        fleet.resume_fleet(options, tmp_path, spawn=lambda *_: pytest.fail("不能新建分片重发"))
+
+
 def test_fleet_run_verify_and_resume_end_to_end(tmp_path, monkeypatch, capsys):
     monkeypatch.setattr(Path, "home", classmethod(lambda cls: tmp_path))
     qfile = tmp_path / "questions.txt"

@@ -3,13 +3,12 @@ from __future__ import annotations
 
 import math
 import re
-import time
 
 import numpy as np
 
-from ..device import DeviceError, map_bounds
+from ..device import map_bounds
 from ..images import CaptureError
-from .common import edit, exact, label_taps, nodes, tap
+from .common import confirm_chat_submission, edit, exact, label_taps, nodes, tap
 
 
 ID = "kimi"
@@ -29,6 +28,7 @@ CITATION_SHEET_FIXED_VIEWPORT = True
 COMPOSER_PLACEHOLDER_PATTERNS = ("尽管问",)
 PREFER_ACCESSIBILITY_INPUT = True
 ALLOW_UNFOCUSED_SEND_READBACK = True
+UNFOCUSED_EDITOR_TOP_LIMIT = .75
 INPUT_HINTS = ("尽管问|发送消息|输入问题",)
 SEND_HINTS = ("发送讯息", "发送")
 ANSWER_PAGE_ERROR = "Kimi当前不是可验证的对话页面，不能继续滚动"
@@ -165,6 +165,17 @@ def answer_ready(observation) -> bool:
         for n in nodes(observation)
     )
     return has_header and _has_composer(observation)
+
+
+def quota_exhausted(page_nodes) -> bool:
+    """Match a native failure message below the retry affordance, not a quoted question."""
+    items = [n for n in page_nodes if n.get("package") == PACKAGE and len(n.get("bounds") or []) == 4]
+    retries = [n["bounds"][3] for n in items if n.get("description") == "重新发送"]
+    return bool(retries and any(
+        n["bounds"][1] >= max(retries)
+        and re.fullmatch(r"额度已用尽\s*去升级", (n.get("text") or "").strip())
+        for n in items
+    ))
 
 
 def overload_error_visible(observation) -> bool:
@@ -534,84 +545,6 @@ def send_defaults():
     ]
 
 
-def _editor_ready(observation, question: str) -> bool:
-    """Kimi Compose EditText reports focused=False even while the soft keyboard is raised."""
-    if observation.package != PACKAGE:
-        return False
-    editor = edit(observation, ID, focused=False)
-    if editor is None:
-        return False
-    lh = observation.logical_size[1]
-    if editor.get("focused"):
-        return True
-    if editor["bounds"][1] < lh * 0.75:
-        return True
-    if exact(editor.get("text", "")) == exact(question):
-        return True
-    return False
-
-
-def submit(engine, task):
-    from ..workflow import _phase
-
-    question = task["text"]
-    observation = engine.perform(
-        "kimi.focus_input",
-        "聚焦唯一的Kimi问题输入框",
-        PACKAGE,
-        lambda current: _editor_ready(current, question),
-        defaults=focus_defaults(),
-        hints=INPUT_HINTS,
-    )
-    editor = edit(observation, ID, focused=False)
-    if editor is None:
-        raise DeviceError("未确认唯一的Kimi输入框，已停止输入。")
-    if str(editor.get("text", "")) != question:
-        engine.device.input_text(question, expected_package=PACKAGE, clear=True, prefer_accessibility=True)
-        observation = engine.observe()
-        editor = edit(observation, ID, focused=False)
-        if editor is None or str(editor.get("text", "")) != question:
-            raise DeviceError("输入后无法完整回读原题，未执行发送。")
-    engine.log("question_input_verified", characters=len(question), entry_id=ID)
-
-    def before_send():
-        current = engine.observe()
-        field = edit(current, ID, focused=False)
-        if current.package != PACKAGE or field is None or str(field.get("text", "")) != question:
-            raise DeviceError("发送前原题或输入框已变化，未执行发送。")
-        _phase(engine, task, "submitting")
-
-    confirm_started_at = [0.0]
-    confirm_tried = [False]
-
-    def post_send_check(current):
-        if sent(current, task):
-            return True
-        if (not confirm_tried[0]
-                and task.get("phase") == "submitting"
-                and auto_scrolled_after_send(current, task)):
-            if confirm_started_at[0] == 0.0:
-                confirm_started_at[0] = time.monotonic()
-            if time.monotonic() - confirm_started_at[0] >= 1.2:
-                confirm_tried[0] = True
-                confirmed = confirm_submission(engine, task, current)
-                return sent(confirmed, task)
-        return False
-
-    engine.perform(
-        "kimi.send",
-        "提交已经完整回读的问题，并确认该完整问题已出现",
-        PACKAGE,
-        post_send_check,
-        defaults=send_defaults(),
-        hints=SEND_HINTS,
-        risk="send",
-        force=True,
-        before_action=before_send,
-    )
-    _phase(engine, task, "submitted")
-
-
 def sent(observation, task) -> bool:
     if not answer_ready(observation):
         return False
@@ -639,18 +572,7 @@ def auto_scrolled_after_send(observation, task) -> bool:
 
 
 def confirm_submission(engine, task, observation):
-    """Read-only upward scroll when a fast/long answer already pushed the question bubble off-screen."""
-    current = observation
-    lw, lh = current.logical_size
-    for step in range(4):
-        if sent(current, task):
-            return current
-        engine.device.swipe((lw * 0.78, lh * 0.25), (lw * 0.78, lh * 0.72), duration=0.35, expected_package=PACKAGE)
-        current = engine.observe()
-        if sent(current, task):
-            engine.log("kimi_submission_confirmed_by_scroll", scrolls=step + 1, replayed=False)
-            return current
-    return current
+    return confirm_chat_submission(engine, task, observation, ID)
 
 
 def can_enter_current(observation, task) -> bool:
@@ -761,6 +683,8 @@ def capture_viewport_adjust(observation, base):
 
 def completion_check(observation, viewport_physical, base_loading: bool) -> tuple[bool, bool, bool]:
     if overload_error_visible(observation):
+        if quota_exhausted(observation.nodes):
+            raise CaptureError("Kimi提示额度已用尽，未生成有效回答，不能重新发送")
         raise CaptureError("Kimi提示当前排队人数过多（需会员优先队列或稍后重试），未生成有效回答")
     loading = base_loading or loading_visible(observation)
     complete = answer_complete_visible(observation)

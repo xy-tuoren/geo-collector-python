@@ -297,6 +297,7 @@ def test_screen_cli_background_and_foreground_launch(tmp_path, monkeypatch):
 
 
 def test_run_with_screen_flag_starts_and_cleans_up_on_success_and_needs_repair(tmp_path, monkeypatch):
+    monkeypatch.setattr(screen, "select_adb_device", lambda **kw: ("/opt/adb", "SER-99"))
     monkeypatch.setattr(Path, "home", classmethod(lambda cls: tmp_path))
     mirror_events = []
 
@@ -355,6 +356,7 @@ def test_run_with_screen_flag_starts_and_cleans_up_on_success_and_needs_repair(t
 
 
 def test_screen_opt_out_flag_preference_and_env_killswitch(tmp_path, monkeypatch, capsys):
+    monkeypatch.setattr(screen, "select_adb_device", lambda **kw: ("/opt/adb", "SER-NO-POP"))
     pref_path = tmp_path / "screen-preference.json"
     monkeypatch.setattr(screen, "screen_preference_path", lambda pref_file=None: pref_path)
     monkeypatch.delenv("GEO_COLLECT_SCREEN", raising=False)

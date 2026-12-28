@@ -88,6 +88,34 @@ def test_doubao_settled_skips_eager_ocr(tmp_path, monkeypatch):
     assert cli.verify_run(run_dir)["complete"] is True
 
 
+def test_damaged_delivery_hands_back_to_capture_review_before_batch_publication(tmp_path, monkeypatch):
+    from geo_collector.storage import read_json
+
+    phone = SyntheticDoubaoPhone()
+    phone.stage, phone.voice_mode = "answer", False
+    phone.question, phone.has_references = "测试当前回答", False
+    root = tmp_path / "batch"
+    question = {"index": 1, "text": phone.question}
+    state = {"mode": "current", "serial": phone.serial, "entries": ["doubao"], "questions": [question],
+             "tasks": [{**question, "entry": "doubao", "status": "pending", "phase": "start"}],
+             "cursor": 0, "status": "pending", "rule_root": str(tmp_path / "rules")}
+    write = Path.write_bytes
+
+    def corrupt_delivery(path, data):
+        if path.is_relative_to(root / "交付图片"):
+            data = _png_bytes()
+        return write(path, data)
+
+    monkeypatch.setattr(Path, "write_bytes", corrupt_delivery)
+    with pytest.raises(NeedsRepair) as paused:
+        run_questions(phone, RuleStore(tmp_path / "rules"), root, state)
+    request = read_json(Path(paused.value.request))
+    assert request["step"] == "capture.review" and "原始帧" in request["reason"]
+    assert state["body_resume"]["frame_files"] and state["tasks"][0]["phase"] == "capture"
+    assert not list(root.rglob("answer.json")) and not list(root.rglob("capture.json"))
+    assert not cli.verify_run(root)["complete"]
+
+
 def test_repair_plan_accepts_inline_json_and_file_path(tmp_path):
     inline = '{"actions":[{"type":"tap","target":{"kind":"node","attr":"text","value":"发送"}}]}'
     parsed = cli._parse_plan_arg(inline)
@@ -129,7 +157,19 @@ def test_continue_on_error_and_retry_failed_workflow(tmp_path, monkeypatch):
         return orig_capture_run(self, question, *args, **kwargs)
 
     monkeypatch.setattr(cap_mod.AnswerCapture, "run", flaky_capture_run)
-    phone = SyntheticDoubaoPhone()
+
+    class CountingPhone(SyntheticDoubaoPhone):
+        def __init__(self):
+            super().__init__()
+            self.dispatched = []
+
+        def tap(self, *args, **kwargs):
+            draft = self.draft
+            super().tap(*args, **kwargs)
+            if draft and not self.draft and self.stage == "answer":
+                self.dispatched.append(draft)
+
+    phone = CountingPhone()
     run_dir = tmp_path / "batch-continue"
     questions = [
         {"index": 1, "text": "第一题测试"},
@@ -168,10 +208,19 @@ def test_continue_on_error_and_retry_failed_workflow(tmp_path, monkeypatch):
     assert [t["status"] for t in run_state["tasks"]] == ["complete", "pending", "complete"]
     assert run_state["tasks"][1]["retry_count"] == 1
 
+    # The user has returned to the original answer. Retry must only collect it.
+    phone.question = questions[1]["text"]
+    phone.offset = 0.0
     run_questions(phone, store, run_dir, run_state, continue_on_error=False)
+    assert phone.dispatched == [q["text"] for q in questions]
     assert run_state["status"] == "complete"
     v2 = cli.verify_run(run_dir)
     assert v2["complete"] is True and v2["captured"] == 3 and not v2["problems"]
+    from geo_collector.log_summary import run_statistics
+
+    # The retry of q2 only collected a previously submitted answer.
+    entry = run_statistics(run_dir)["by_entry"]["doubao"]
+    assert entry["captured"] == 3 and entry["timed_captures"] == 2
 
 
 def test_continue_on_error_stops_after_three_consecutive_failures_and_protects_submitting(tmp_path):
@@ -265,6 +314,7 @@ def test_handoff_blind_resume_guard_and_on_demand_ocr(tmp_path):
     assert h2["repeat_count"] == 2
     assert h2["stop_blind_resume"] is True
     assert "严禁继续盲目空转" in h2["warning"]
+    assert "询问用户" not in h2["warning"] and "Agent" in h2["warning"]
 
 
 def test_entries_includes_version_and_status_computes_eta(tmp_path):

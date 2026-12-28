@@ -18,7 +18,7 @@ CONTRACT = {
                    "不能用Agent声明代替原题、像素接缝、图片就绪和到底证据", "整题通过后才启用学习的流程和页面角色",
                    "未发现入口必须保存已确认原题和已加载首屏的观察，不能将加载失败当无入口或宣称全局不存在"],
     "execution": "验收结果固定，内置动作顺序只是默认方法；Agent可围绕缺失证据选择导航、页面识别或有记录的恢复，整题通过后复用已验证路径",
-    "agent_loop": "run/resume 退出码20 → `handoff` 读取目标、证据、候选和 SHA256 → `repair --preview` 离线试验，再提交能解释现场的方案 → `teach status|tap|swipe|back|perception|interrupt` 逐步驱动手机（CLI记录每跳页面证据）或 repair/recover → resume 验收；verify通过才结束",
+    "agent_loop": "run/resume 退出码20 → handoff 读取目标、证据、候选和 SHA256 → 依据 allowed_resolutions 逐步 teach 或用 repair --preview --strict 离线试验具体方案，再 repair/recover → resume 复验，verify 通过才结束",
     "unattended": "正常采集本地连续执行，默认只返回结果或退出码20；已验证规则直接本地复用，不调用任何内置模型",
 }
 ROLES = {
@@ -31,18 +31,23 @@ _MULTI_MATCH_ROLES = {"question", "citations_rows", "completion_marker", "floati
 # These are result requirements, not an executable workflow or Agent assertions.
 SESSION_STEP = "douyin-direct.session_boundary"
 BEFORE_SEND = "douyin-direct.before_send"
+RESTORE_ANSWER = "capture.restore_answer"
 SESSION_EVIDENCE = ["当前小荷小程序、单次新会话确认和最新会话分隔",
                     "分隔以下为空白，或只有可复验的系统欢迎卡且没有用户发言、其他回答或遮挡"]
 SESSION_HINTS = ["已开始新会话", "已开始新对话", "AI医生", "你可以这样问我", "系统欢迎卡"]
 
 CAPTURE_OBJECTIVES = {
+    RESTORE_ANSWER: ("找回已提交的原题对话", ["同一题的发送凭据", "原应用内最新用户气泡完整匹配原题", "重新验证生成结束、首屏和末屏"]),
     "xiaohe.new_session": ("进入没有旧回答的小荷新会话首页", ["小荷前台应用", "唯一空输入框且正文视口无历史问答残留"]),
     "doubao.text_mode": ("将豆包从语音模式切换为文本输入模式", ["豆包前台应用", "底部出现唯一文本输入框"]),
     "doubao.new_session": ("进入没有旧回答的豆包新对话首页", ["豆包前台应用", "唯一空文本输入框且消息视口无历史问答残留"]),
+    "doubao.before_send": ("核实豆包新会话与完整原题草稿", ["唯一文本输入框精确回读本题", "无加载、遮挡或历史消息"]),
     "qianwen.new_session": ("进入没有旧回答的千问新对话首页", ["千问前台应用", "顶部导航与底部输入栏可见且无历史问答残留"]),
     "qianwen.mode_switch": ("切换千问顶部模式（快速 / 千问Go!）", ["千问前台应用", "目标模式标签处于选中状态"]),
     "qianwen.deep_thinking": ("切换千问底部思考研究开关", ["千问前台应用", "思考研究胶囊高亮状态与目标一致"]),
     "kimi.new_session": ("进入没有旧回答的Kimi新会话首页", ["Kimi前台应用", "顶部导航与底部输入栏可见且无历史问答残留"]),
+    "yuanbao.new_session": ("进入没有旧回答的腾讯元宝新对话首页", ["腾讯元宝前台应用", "顶部导航与底部输入栏可见且无历史问答残留"]),
+    "wenxin.new_session": ("进入没有旧回答的文心APP新对话首页", ["文心APP前台应用", "顶部导航与底部输入栏可见且无历史问答残留"]),
     "baidu-wenxin.open_entry": ("从百度底部中间入口打开文心助手对话页", ["百度前台应用", "顶部显示文心助手且底部文本输入框可见"]),
     "baidu-wenxin.new_session": ("进入没有旧回答的百度文心助手新对话页", ["百度前台应用", "顶部显示文心助手且正文视口无历史问答残留"]),
     "baidu-health.open_tab": ("切换到百度底部“健康”标签页", ["百度前台应用", "百度健康搜索入口卡片可见"]),
@@ -57,6 +62,9 @@ CAPTURE_OBJECTIVES = {
     "douyin-direct.open_chat": ("从小荷小程序首页进入对话输入页", ["可见小荷AI医生品牌与底部对话输入区"]),
     "douyin-direct.new_session": ("点击开启新会话控件打开确认弹窗", ["出现开启新会话及结束当前咨询确认弹窗"]),
     "douyin-direct.confirm_session": ("单次确认开启新会话", ["确认弹窗消失且回到小荷小程序对话页"]),
+    "douyin-direct.send": ("只读核实小荷直达原题是否已提交", [
+        "原始新会话、完整草稿与单次发送记录", "同一小程序内输入框已清空且回答视口稳定",
+        "从最新回答末尾连续回溯，遇到的首个用户气泡完整匹配原题"]),
     "douyin-direct.text_mode": ("切换到底部文字输入模式", ["底部出现唯一可聚焦文字输入框"]),
     "douyin-direct.close_products": ("离开上一题药品列表", ["没有药品抽屉", "已确认小荷首页或对话页"]),
     "douyin-direct.return_to_chat": ("从小荷首页返回对话", ["小荷品牌和唯一对话输入区", "没有药品抽屉"]),
@@ -94,44 +102,18 @@ def repair_context(state, step, reason):
                     pair = resolved
                     break
     title, required = pair if pair is not None else (objective_id, [])
-    readonly = step in {"capture.review", "products.images_wait", BEFORE_SEND} or step.endswith(".results_ready") or step.startswith("layout.")
-    resolutions = ["resume"]
-    if step != "products.images_wait" and not step.endswith(".results_ready"):
-        if step == "capture.review":
-            resolutions.extend(["repair.perception", "repair.layout", "repair.profile"])
-        else:
-            resolutions.append("repair.layout" if step.startswith("layout.") else "repair.perception")
-    if not readonly and step != "page.perception" and not step.endswith(".send"):
-        resolutions.extend(["teach.explore", "repair.explore"])
-    task = next((task for task in state.get("tasks", []) if (task["entry"], task["index"]) == (state.get("entry"), state.get("index"))), None)
-    recoverable = (state.get("phase") in {"submitted", "capture"}
-                   and step.startswith(("capture.", "citation.", "layout.", "network.", "products.images_wait")))
-    if recoverable:
-        resolutions.append("recover.retry-current")
-        if not state.get("products_resume"):
-            can_recapture = bool(state.get("body_resume")) and (
-                state.get("entry") != "douyin-direct" or (task and task.get("direct_submission"))
-            )
-            if can_recapture:
-                resolutions.append("recover.recapture-body")
-            from .platforms import PLATFORMS
-            if getattr(PLATFORMS.get(state.get("entry")), "REENTER_SUPPORTED", False):
-                resolutions.append("recover.reenter-answer")
-            if state.get("mode") != "current":
-                resolutions.append("recover.restart-app")
-    inflight = state.get("inflight")
-    send_inflight = isinstance(inflight, dict) and inflight.get("risk") == "send"
-    if (state.get("mode") != "current"
-            and len(state.get("tasks", [])) > 1
-            and task is not None
-            and task.get("phase") != "submitting"
-            and not send_inflight
-            and not step.endswith(".send")):
-        resolutions.append("recover.skip-current")
+    from .recovery_policy import goal_resolutions
+    task = next((task for task in state.get("tasks", []) if (task["entry"], task["index"]) ==
+                 (state.get("entry"), state.get("index"))), None)
+    resolutions = goal_resolutions(state, step, task)
     checkpoint = {"preparation": state.get("capture_preparation", {}).get("stage"),
                   "body_frames": len(state.get("body_resume", {}).get("frame_files", [])),
                   "products_phase": state.get("products_resume", {}).get("phase")}
     missing = [str(reason)]
+    if step == RESTORE_ANSWER:
+        missing.insert(0, "从原应用的对话列表定位本题。一次仅允许一个临时动作，不保存历史标题，不输入、不提交、不新建会话。")
+    if step in {"doubao.new_session", "doubao.before_send"}:
+        missing.insert(0, "在消息列表内核对独立欢迎标题。标题 ID 变化可用 session_welcome 重绑，仍需排除旧消息、其他草稿和遮挡。")
     if step in {SESSION_STEP, BEFORE_SEND} and task:
         progress = task.get("direct_open", {})
         checkpoint.update(session_stage=progress.get("stage"), confirmation_dispatched=bool(progress.get("confirmation_dispatched")),
@@ -252,16 +234,28 @@ def _is_transient_retry_hop(hop):
     return bool(text and _TRANSIENT_RETRY.fullmatch(text))
 
 
+_GENERIC_GUARD_ANCHORS = frozenset({("node", "resource_id", "android:id/content")})
+
+
+def _has_specific_anchors(guard) -> bool:
+    anchors = (guard or {}).get("anchors") or []
+    return any(
+        isinstance(anchor, dict)
+        and (anchor.get("kind"), anchor.get("attr"), anchor.get("value")) not in _GENERIC_GUARD_ANCHORS
+        for anchor in anchors
+    )
+
+
 def prune_route(route):
     """Eliminate state self-loops and transient retry hops before persisting a route."""
     if not route:
         return []
     filtered = [hop for index, hop in enumerate(route)
                 if not (len(route) > 1 and index < len(route) - 1 and _is_transient_retry_hop(hop))
-                and not (len(route) > 1 and hop["before"].get("anchors") and hop["before"] == hop["after"])]
+                and not (len(route) > 1 and _has_specific_anchors(hop["before"]) and hop["before"] == hop["after"])]
     pruned = []
     for hop in (filtered or route):
-        if hop["before"].get("anchors"):
+        if _has_specific_anchors(hop["before"]):
             for index, prior in enumerate(pruned):
                 if prior["before"] == hop["before"]:
                     pruned = pruned[:index]

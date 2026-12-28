@@ -24,6 +24,8 @@ import numpy as np
 from PIL import Image
 import uiautomator2 as u2
 
+from .images import _image
+
 
 class DeviceError(RuntimeError):
     """An observation or action cannot be performed safely."""
@@ -39,6 +41,30 @@ class ForegroundUnavailable(DeviceError):
 
 class ObservationChanged(DeviceError):
     """Read-only snapshot crossed an app transition or a transient toast."""
+
+
+class NotificationVisible(ObservationChanged):
+    """Android can route a touch to a heads-up banner without changing focus."""
+
+
+def _notification_covers(block, size, point=None):
+    if not re.search(r"Window\{[^\n}]*\b(?:NotificationShade|HeadsUp)\b|ty=NOTIFICATION_SHADE\b", block):
+        return False
+    if re.search(r"\bisVisible=false\b|\bmHasSurface=false\b|\bmViewVisibility=0x[48]\b", block):
+        return False
+    match = re.search(r"touchable region=SkRegion\(([^\n]*)\)", block)
+    if not match:
+        return False
+    rects = re.findall(r"\((-?\d+),(-?\d+),(-?\d+),(-?\d+)\)", match[1])
+    for rect in rects:
+        left, top, right, bottom = map(int, rect)
+        if point is not None:
+            if left <= point[0] < right and top <= point[1] < bottom:
+                return True
+        # Ignore a normal status strip and the narrow camera cutout.
+        elif bottom > size[1] * .07 and right - left > size[0] * .25:
+            return True
+    return False
 
 
 @dataclass
@@ -304,6 +330,40 @@ class Device:
         except ForegroundUnavailable:
             return _window_foreground(self._shell("dumpsys", "window", "displays"))
 
+    def notification_intercepted(self, started, expected, other):
+        """Read only the system server's transition markers. Never persist notification data."""
+        now = time.time()
+        if (type(started) not in (float, int) or not 0 <= now - started <= 3600
+                or not other or not expected or other == expected):
+            return False
+        try:
+            pid = self._shell("pidof", "system_server").strip()
+            before = time.time()
+            ms = self._shell("date", "+%s%3N").strip()
+            after = time.time()
+            if not pid.isdecimal() or not re.fullmatch(r"\d{13}", ms) or not 0 <= after - before <= .25:
+                return False
+            dispatch = started + int(ms) / 1000 - (before + after) / 2
+            stream = self._shell("logcat", "-b", "events", "-d", "-v", "epoch", "--pid=" + pid,
+                                 "-T", f"{dispatch:.3f}", "notification_clicked:I",
+                                 "wm_pause_activity:I", "wm_set_resumed_activity:I", "*:S")
+        except (DeviceError, OSError, ValueError):
+            return False
+        events = []
+        for line in stream.splitlines():
+            m = re.match(r"\s*(\d+\.\d+)\s+(\d+)\s+\d+\s+I\s+(\w+)\s*:\s*(.*)", line)
+            if m and m[2] == pid and 0 <= (elapsed := float(m[1]) - dispatch) <= 1.25:
+                events.append((elapsed, m[3], m[4]))
+        clicks = [row for row in events if row[1] == "notification_clicked"]
+        paused = next((row for row in events if row[1] == "wm_pause_activity"), None)
+        resumed = next((row for row in events if row[1] == "wm_set_resumed_activity"), None)
+        return bool(len(clicks) == 1 and paused and resumed
+                    and clicks[0][2].startswith(f"[0|{other}|")
+                    and re.match(r"\[0,\d+," + re.escape(expected) + "/", paused[2])
+                    and resumed[2].startswith(f"[0,{other}/")
+                    and paused[0] <= resumed[0] and abs(paused[0] - clicks[0][0]) <= .25
+                    and abs(resumed[0] - clicks[0][0]) <= .25)
+
     def screenshot(self):
         self._open()
         png = None
@@ -345,7 +405,7 @@ class Device:
                 self._fast_probe = False
         return self.screenshot()
 
-    def _state(self, expected_package=None, *, post_check=False):
+    def _state(self, expected_package=None, *, post_check=False, tap_point=None):
         self._open()
         info = self._device.info
         logical_size, rotation = _logical_geometry(info)
@@ -403,16 +463,24 @@ class Device:
         for block in re.split(r"(?=\s*Window #\d+ Window\{)", windows):
             if package + "/" in block and re.search(r"(?:mWindowingMode|windowingMode)=(?:[3456]\b|split|freeform|multi-window)", block):
                 raise DeviceError("前台应用处于分屏或浮窗布局，已停止UI操作。")
+            if (tap_point is not None or expected_package is None) and _notification_covers(block, logical_size, tap_point):
+                raise NotificationVisible("系统通知遮挡了当前页面或点击位置，未执行操作。")
         if expected_package is not None and package != expected_package:
             raise DeviceError(f"前台应用不匹配：预期{expected_package}，实际{package}；未执行操作。")
         return logical_size, rotation, package, activity
 
     def observe(self, ocr=False):
-        for attempt in range(3):
+        changes = 0
+        for attempt in range(13):
             try:
                 return self._observe_once(ocr)
+            except NotificationVisible:
+                if attempt == 12:
+                    raise
+                time.sleep(.5)
             except ObservationChanged:
-                if attempt == 2:
+                changes += 1
+                if changes == 3 or attempt == 12:
                     raise
                 time.sleep(.2)
 
@@ -420,10 +488,14 @@ class Device:
         logical_size, rotation, package, activity = self._state()
         # Capture UI hierarchy strictly before screenshot so png is never older than xml.
         xml = self._device.dump_hierarchy(compressed=False, pretty=False, max_depth=70)
+        nodes = parse_nodes(xml)
+        if any(node["package"] == "com.android.systemui" and node["resource_id"].split("/")[-1] in {
+                "expandableNotificationRow", "status_bar_latest_event_content", "notification_main_column"
+        } for node in nodes):
+            raise NotificationVisible("页面被系统通知遮挡，等待通知移开。")
         png = self.screenshot()
         physical_size = _png_size(png)
         validate_geometry(logical_size, physical_size, rotation)
-        nodes = parse_nodes(xml)
         if not any(node["package"] == package for node in nodes):
             raise ObservationChanged("UI层级不属于前台应用，已拒绝混用不同页面的观察。")
         after_size, after_rotation, after_package, after_activity = self._state(post_check=True)
@@ -465,10 +537,9 @@ class Device:
         rgb_arr = None
         body_key = None
         if status_px > 0:
-            with Image.open(io.BytesIO(observation.png)) as image:
-                rgb_arr = np.asarray(image.convert("RGB"), dtype=np.uint8)
+            rgb_arr = np.asarray(_image(observation.png))
             body_digest = hashlib.blake2b(memoryview(rgb_arr[status_px:]), digest_size=16).digest()
-            body_key = b"body:" + body_digest
+            body_key = (rgb_arr.shape, status_px, body_digest)
             if body_key in self._ocr_cache:
                 self._ocr_cache.move_to_end(body_key)
                 observation.texts = deepcopy(self._ocr_cache[body_key])
@@ -488,8 +559,7 @@ class Device:
                 self._ocr = RapidOCR()
         is_rapidocr = getattr(type(self._ocr), "__module__", "").startswith("rapidocr")
         if is_rapidocr and rgb_arr is None:
-            with Image.open(io.BytesIO(observation.png)) as image:
-                rgb_arr = np.asarray(image.convert("RGB"), dtype=np.uint8)
+            rgb_arr = np.asarray(_image(observation.png))
         ocr_input = rgb_arr if (is_rapidocr and rgb_arr is not None) else observation.png
         result = self._ocr(ocr_input, use_det=True, use_cls=False, use_rec=True, text_score=0.5)
         boxes, texts, scores = (getattr(result, key, None) for key in ("boxes", "txts", "scores"))
@@ -522,10 +592,10 @@ class Device:
             self._ocr_cache.popitem(last=False)
         return observation.texts
 
-    def _guard(self, expected_package):
+    def _guard(self, expected_package, *, tap_point=None):
         if not isinstance(expected_package, str) or not re.fullmatch(r"[A-Za-z0-9_]+(?:\.[A-Za-z0-9_]+)+", expected_package):
             raise DeviceError("必须明确提供预期应用包名。")
-        logical_size, rotation, package, activity = self._state(expected_package)
+        logical_size, rotation, package, activity = self._state(expected_package, tap_point=tap_point)
         if self._last_window is not None and self._last_window != (package, activity):
             raise DeviceError("同一应用的页面已切换，请重新观察再操作。")
         if self._last_wm_size is not None:
@@ -586,8 +656,30 @@ class Device:
             time.sleep(min(.5, remaining))
 
     def tap(self, point, expected_package):
-        size = self._guard(expected_package)
+        size = self._guard(expected_package, tap_point=point)
         self._device.click(*self._action_point(point, size))
+
+    def input_editor(self, text, *, expected_package, editor):
+        """Write once to a verified native editor. Android may focus it during setText."""
+        resource = editor.get("resource_id") or ""
+        if (not isinstance(text, str) or not text or editor.get("package") != expected_package
+                or not resource.startswith(expected_package + ":id/") or not editor.get("enabled")
+                or editor.get("class_name") != "android.widget.EditText"):
+            raise DeviceError("无法核对原生输入框身份，未输入文本。")
+        self._guard(expected_package)
+        target = self._device(packageName=expected_package, resourceId=resource, enabled=True,
+                              className=editor["class_name"])
+        if target.count != 1:
+            raise DeviceError("原生输入框不能唯一定位，未修改草稿。")
+        info = target.info
+        bounds = tuple((info.get("bounds") or {}).get(k) for k in ("left", "top", "right", "bottom"))
+        if (bounds != tuple(editor["bounds"]) or info.get("focused") != editor.get("focused")
+                or (info.get("text") or "") != (editor.get("text") or "")):
+            raise DeviceError("原生输入框或原有文本已变化，未修改草稿。")
+        try:
+            target.set_text(text)
+        except Exception as error:
+            raise DeviceError(f"输入结果待回读，不自动重复输入（{type(error).__name__}）。") from error
 
     def input_text(self, text, expected_package, clear=True, *, prefer_accessibility=False):
         if not isinstance(text, str) or not text or not isinstance(clear, bool):
@@ -603,6 +695,18 @@ class Device:
                 if getattr(target, "exists", False):
                     target.set_text(text)
                     return
+            except Exception:
+                pass
+        if clear:
+            # Pre-clear via Accessibility ACTION_SET_TEXT before switching to AdbKeyboard:
+            # on Android 14 / MIUI EditTexts (e.g. Douyin search), send_keys(clear=True) can
+            # fail to delete existing query text when the caret starts at index 0.
+            try:
+                target = self._device(packageName=expected_package, className="android.widget.EditText", focused=True)
+                if not getattr(target, "exists", False):
+                    target = self._device(packageName=expected_package, className="android.widget.EditText")
+                if getattr(target, "exists", False):
+                    target.set_text("")
             except Exception:
                 pass
         original_ime = self._device.current_ime()

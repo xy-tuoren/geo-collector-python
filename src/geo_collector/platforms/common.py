@@ -70,6 +70,18 @@ def edits(observation, entry):
             if node.get("package") in ("", "com.moonshot.kimichat")
             and node.get("class_name", "").endswith("EditText")
         ]
+    if entry == "yuanbao":
+        return [
+            node for node in nodes(observation)
+            if node.get("package") in ("", "com.tencent.hunyuan.app.chat")
+            and node.get("class_name", "").endswith("EditText")
+        ]
+    if entry == "wenxin":
+        return [
+            node for node in nodes(observation)
+            if node.get("package") in ("", "com.baidu.newapp")
+            and node.get("class_name", "").endswith("EditText")
+        ]
     return [node for node in nodes(observation) if node.get("class_name", "").endswith("EditText")]
 
 
@@ -118,6 +130,42 @@ def exact_question_visible(observation, question):
         return question_bubble(observation, question, answer_viewport(observation)) is not None
     except CaptureError:
         return False
+
+
+def confirm_chat_submission(engine, task, observation, entry, *, x=.78, top=.25, duration=.35,
+                            scroll_points=None, max_scrolls=4):
+    """Bounded, read-only search for a question displaced by a long answer."""
+    from . import PLATFORMS
+    from ..device import validate_geometry
+    from ..evidence import Missing, Proven, submission_bubble
+    from ..tasks import require_confirmation
+    from ..triage import personal_screen
+
+    require_confirmation(engine.state, task)
+    platform = PLATFORMS[entry]
+    current = observation
+    for scrolls in range(max_scrolls + 1):
+        if (task["entry"] != entry or current.package != platform.PACKAGE or personal_screen(current)
+                or current.version != observation.version or current.activity != observation.activity
+                or current.logical_size != observation.logical_size or current.physical_size != observation.physical_size):
+            break
+        validate_geometry(current.logical_size, current.physical_size)
+        if not platform.answer_ready(current):
+            break
+        verdict = submission_bubble(current, task)
+        if isinstance(verdict, Proven) and scrolls:
+            engine.log(entry.replace("-", "_") + "_submission_confirmed_by_scroll", scrolls=scrolls, replayed=False)
+        if (not isinstance(verdict, Missing) or scrolls == max_scrolls
+                or not platform.auto_scrolled_after_send(current, task)):
+            break
+        width, height = current.logical_size
+        points = (scroll_points(current, scrolls) if scroll_points else
+                  ((width * x, height * top), (width * x, height * .72)))
+        engine.device.swipe(*points, duration=duration, expected_package=platform.PACKAGE)
+        previous, current = current, engine.observe()
+        if previous.png == current.png:
+            break
+    return current
 
 
 def _open_search_entry(engine, task, observation, platform):

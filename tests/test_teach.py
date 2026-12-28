@@ -91,6 +91,30 @@ def test_teach_records_each_observed_hop_and_resume_verifies_without_a_response_
     assert len(replay.device.actions) == 2 and replay.state.get("agent_requests", 0) == 0
 
 
+def test_a_submitted_step_only_offers_resume_and_still_consumes_the_response(tmp_path, monkeypatch):
+    from geo_collector.handoff import handoff_summary
+    from geo_collector.recovery import submit_repair
+
+    monkeypatch.setattr("geo_collector.recovery.time.sleep", lambda _: None)
+    store, phone, root = RuleStore(tmp_path / "rules"), FakeDevice(observation(), observation(ready=True)), tmp_path / "run"
+    engine = StepEngine(phone, store, root, run_state())
+    file = stop(engine)
+    plan = {"actions": [{"type": "tap", "target": parse_target(node="text=打开")}], "explore": True}
+    sha = read_json(file)["sha256"]
+    submit_repair(file, sha256=sha, plan=plan)
+    pending = handoff_summary(root)
+    assert pending["allowed_resolutions"] == ["resume"] and pending["response_pending"]
+    assert not pending["uncertain"] and not phone.actions
+    status = TeachSession(phone, store, root, engine.state).status(observe=False)
+    assert status["request"]["allowed_resolutions"] == ["resume"]
+    assert "resume" in status["next"]
+    assert submit_repair(file, sha256=sha, preview=True)["allowed_resolutions"] == ["resume"]
+    with pytest.raises(FileExistsError):
+        submit_repair(file, sha256=sha, plan=plan)
+    assert is_ready(engine.perform("goal.open", "进入目标页", PACKAGE, is_ready))
+    assert len(phone.actions) == 1
+
+
 def test_replayed_route_waits_for_delayed_final_postcondition(tmp_path, monkeypatch):
     monkeypatch.setattr("geo_collector.recovery.time.sleep", lambda _: None)
     before, transition, ready = observation(), observation(color="gray"), observation(color="gray", ready=True)
@@ -120,6 +144,209 @@ def test_replayed_route_waits_for_delayed_final_postcondition(tmp_path, monkeypa
     result = StepEngine(phone, store, tmp_path / "run", run_state()).perform(
         "goal.open", "进入目标页", PACKAGE, is_ready)
     assert is_ready(result) and len(phone.actions) == 1
+
+
+@pytest.mark.parametrize("mode", ["teach", "replay"])
+@pytest.mark.parametrize("transition", ["spinner", "inactive_tree"])
+def test_transient_loading_does_not_become_a_route_guard_or_invalidate_a_route(tmp_path, monkeypatch, mode, transition):
+    monkeypatch.setattr("geo_collector.recovery.time.sleep", lambda _: None)
+
+    class LoadingPhone(Phone):
+        reads = 0
+
+        def observe(self, *, ocr):
+            if self.stage == 1:
+                self.reads += 1
+                if self.reads <= 2:
+                    if transition == "inactive_tree":
+                        # The shell can already have the final Activity and ID, but no live controls.
+                        return replace(self.current, nodes=[{**self.current.nodes[0], "enabled": False, "clickable": False}])
+                    return replace(observation(), activity="Loading", nodes=[
+                        {"resource_id": "app:id/spinner", "class_name": "android.widget.ProgressBar",
+                         "text": "加载中", "bounds": [20, 50, 90, 90]}])
+            return self.current
+
+    store, root, state = RuleStore(tmp_path / "rules"), tmp_path / "run", run_state()
+    source = Phone()
+    first = {"type": "tap", "target": parse_target(node="text=打开")}
+    second = {"type": "tap", "target": parse_target(node="resource_id=next")}
+    before = page_guard(source.current)
+    source.tap((45, 120))
+    intermediate = page_guard(source.current)
+    source.tap((55, 70))
+    expected = [{"action": first, "before": before, "after": intermediate},
+                {"action": second, "before": intermediate, "after": page_guard(source.current)}]
+    phone = LoadingPhone()
+    phone.current.nodes[0]["clickable"] = True
+    engine = StepEngine(phone, store, root, state)
+    if mode == "teach":
+        stop(engine)
+        session = TeachSession(phone, store, root, state)
+        outcome = session.act(first)
+        assert outcome["page"]["activity"] == "Second"
+        assert outcome["page"]["controls_total"] == 1
+        session.act(second)
+        assert state["exploration"]["route"] == expected
+    else:
+        store.promote(PACKAGE, "goal.open", {"route": expected}, observation(), "agent")
+    assert is_ready(engine.perform("goal.open", "进入目标页", PACKAGE, is_ready))
+    assert phone.actions == [(45.0, 120.0), (55.0, 70.0)]
+    assert phone.reads == (4 if mode == "teach" else 3)
+    assert state.get("agent_requests", 0) == int(mode == "teach")
+    if mode == "replay":
+        assert store.get(PACKAGE, "goal.open")["failures"] == 0
+
+
+def test_teach_does_not_report_or_learn_a_login_redirect(tmp_path, monkeypatch):
+    monkeypatch.setattr("geo_collector.recovery.time.sleep", lambda _: None)
+    login = replace(observation(ready=True), activity="app.LoginActivity", nodes=[
+        {"text": "验证码输入区", "class_name": "android.widget.EditText", "bounds": [10, 50, 100, 80]}])
+    phone, store, state = FakeDevice(observation(), login), RuleStore(tmp_path / "rules"), run_state()
+    engine = StepEngine(phone, store, tmp_path, state)
+    stop(engine)
+    session = TeachSession(phone, store, tmp_path, state)
+    answer = session.act({"type": "tap", "target": parse_target(node="text=打开")})
+    assert answer["personal_screen"] and not answer["goal_check"] and not answer["recorded"]
+    assert "验证码输入区" not in str(answer) and not answer.get("page") and not answer.get("after")
+    assert read_json(stop(engine))["allowed_resolutions"] == ["resume"]
+    phone.current = observation(ready=True)
+    assert is_ready(engine.perform("goal.open", "进入目标页", PACKAGE, is_ready))
+    engine.commit_flows()
+    assert len(phone.actions) == 1 and not store.health()
+
+
+def test_departure_during_teaching_preserves_the_spent_action_across_processes(tmp_path, monkeypatch):
+    from geo_collector.handoff import handoff_summary
+
+    monkeypatch.setattr("geo_collector.recovery.time.sleep", lambda _: None)
+    phone = FakeDevice(observation(), replace(observation(), package="other.app"))
+    root, store = tmp_path / "run", RuleStore(tmp_path / "rules")
+    engine = StepEngine(phone, store, root, run_state())
+    file = stop(engine)
+    with pytest.raises(NeedsRepair):
+        TeachSession(phone, store, root, engine.state).act({"type": "tap", "target": parse_target(node="text=打开")})
+    state = read_json(root / "调试产物/run.json")
+    assert state["exploration"]["dispatched"] and read_json(file)["status"] == "dispatched"
+    info = handoff_summary(root)
+    assert info["uncertain"] and info["allowed_resolutions"] == ["resume"]
+    assert not info["screenshot"] and not info["candidates"]
+    phone.current = observation()
+    session = TeachSession(phone, store, root, state)
+    with pytest.raises(ValueError, match="不确定"):
+        session.act({"type": "back"})
+    phone.current = observation(ready=True)
+    assert is_ready(session.engine.perform("goal.open", "进入目标页", PACKAGE, is_ready))
+    assert len(phone.actions) == 1 and not state.get("flow_candidates")
+
+
+@pytest.mark.parametrize("alternates,limit", [(False, 3), (True, 4)])
+def test_stop_navigation_loops_across_processes_but_keep_read_only_resume(tmp_path, monkeypatch, alternates, limit):
+    from geo_collector.handoff import handoff_summary
+    from geo_collector.recovery import submit_repair
+
+    class MovingClock(FakeDevice):
+        def tap(self, point, **kwargs):
+            self.actions.append(tuple(point))
+            tick = len(self.actions)
+            page = observation(color=(tick * 10, 30, 40))
+            page.nodes.append({"text": f"广告 {tick} 秒", "bounds": [40, 250, 118, 286]})
+            self.current = replace(page, activity="B" if alternates and tick % 2 else "MainActivity")
+
+    monkeypatch.setattr("geo_collector.teach.time.sleep", lambda _: None)
+    store, phone, run_dir = RuleStore(tmp_path / "rules"), MovingClock(observation()), tmp_path / "run"
+    stop(StepEngine(phone, store, run_dir, run_state()))
+    action = {"type": "tap", "target": parse_target(node="text=打开")}
+    def reopen():
+        return TeachSession(phone, store, run_dir, read_json(run_dir / "调试产物/run.json"))
+    for _ in range(limit):
+        reply = reopen().act(action)
+    with pytest.raises(ValueError, match="循环|无进展"):
+        reopen().act(action)
+    assert len(phone.actions) == limit and reply["progress"]["blocked"]
+    file = stop(reopen().engine)
+    handoff = handoff_summary(run_dir)
+    assert handoff["progress"]["reason"] == ("loop" if alternates else "unchanged")
+    assert "repair.explore" not in handoff["allowed_resolutions"]
+    with pytest.raises(ValueError, match="进展|循环|探索"):
+        submit_repair(file, sha256=handoff["sha256"], plan={"actions": [action], "explore": True})
+    assert not (file.parent / "response.json").exists()
+    phone.current = observation(ready=True)
+    assert is_ready(reopen().engine.perform("goal.open", "进入目标页", PACKAGE, is_ready))
+    assert len(phone.actions) == limit
+
+
+def test_progress_counts_transient_hops_and_rejections_separately(tmp_path, monkeypatch):
+    monkeypatch.setattr("geo_collector.teach.time.sleep", lambda _: None)
+    store, phone = RuleStore(tmp_path / "rules"), FakeDevice(observation())
+    session = TeachSession(phone, store, tmp_path, run_state())
+    stop(session.engine)
+    with pytest.raises(RuntimeError):
+        session.act({"type": "tap", "target": parse_target(node="text=不存在")})
+    for _ in range(3):
+        reply = session.act({"type": "tap", "target": parse_target(node="text=打开")}, transient=True)
+        stop(session.engine)
+    assert reply["progress"]["actions"] == 3 and reply["progress"]["rejections"] == 1
+    assert reply["progress"]["blocked"] and "exploration" not in session.state
+    with pytest.raises(ValueError, match="无进展"):
+        session.act({"type": "tap", "target": parse_target(node="text=打开")}, transient=True)
+    assert len(phone.actions) == 3
+
+
+def test_progress_counts_new_semantic_buttons_in_one_activity_without_ids(tmp_path, monkeypatch):
+    class Menu(FakeDevice):
+        def tap(self, point, **kwargs):
+            self.actions.append(tuple(point))
+            self.current = observation()
+            self.current.nodes.append({"class_name": "android.widget.Button", "clickable": True,
+                                       "text": ["工具", "对话管理", "历史记录", "空白会话"][len(self.actions) - 1],
+                                       "bounds": [50, 230, 150, 280]})
+
+    monkeypatch.setattr("geo_collector.teach.time.sleep", lambda _: None)
+    session = TeachSession(Menu(observation()), RuleStore(tmp_path / "rules"), tmp_path, run_state())
+    stop(session.engine)
+    for _ in range(4):
+        result = session.act({"type": "tap", "target": parse_target(node="text=打开")})
+        assert not result["progress"]["blocked"]
+        assert result["revision"] == read_json(tmp_path / "调试产物/run.json").get("revision", 0)
+
+
+def test_teach_cannot_compete_with_an_already_submitted_proposal(tmp_path):
+    from geo_collector.recovery import submit_repair
+    from geo_collector.tasks import bind_tasks
+
+    phone, store, state = Phone(), RuleStore(tmp_path / "rules"), run_state()
+    bind_tasks(state, "phone")
+    file = stop(StepEngine(phone, store, tmp_path, state))
+    action = {"type": "tap", "target": parse_target(node="text=打开")}
+    submit_repair(file, sha256=read_json(file)["sha256"], plan={"actions": [action], "explore": True})
+    run_file = tmp_path / "调试产物" / "run.json"
+    before = run_file.read_bytes()
+    session = TeachSession(phone, store, tmp_path, state)
+    with pytest.raises(ValueError, match="已提交"):
+        session.act(action)
+    assert not phone.actions and before == run_file.read_bytes()
+
+
+def test_real_task_interrupt_is_provisional_until_acceptance(tmp_path, monkeypatch):
+    from geo_collector.tasks import bind_tasks
+
+    monkeypatch.setattr("geo_collector.teach.time.sleep", lambda _: None)
+    state, store = run_state(), RuleStore(tmp_path / "rules")
+    bind_tasks(state, "phone")
+    page = observation()
+    dialog = replace(page, nodes=[*page.nodes, {"text": "稍后再说", "bounds": [20, 350, 160, 380], "clickable": True},
+                                  {"text": "版本更新", "bounds": [20, 220, 160, 250]}])
+    phone = FakeDevice(dialog, page)
+    stop(StepEngine(phone, store, tmp_path, state))
+    session = TeachSession(phone, store, tmp_path, state)
+    reply = session.interrupt("update", parse_target(node="text=版本更新"),
+                              [{"type": "tap", "target": parse_target(node="text=稍后再说")}], PACKAGE)
+    assert not reply["promoted"] and len(phone.actions) == 1
+    assert store.get(PACKAGE, "interrupt.update") is None
+    assert state["tasks"][0]["checkpoint"]["flow_candidates"]["interrupt.update"]
+    with pytest.raises(ValueError, match="验收"):
+        session.engine.commit_flows()
+    assert store.get(PACKAGE, "interrupt.update") is None
 
 
 def test_teach_refuses_actions_on_readonly_or_uncertain_requests_and_send_labels(tmp_path, monkeypatch):
@@ -200,7 +427,8 @@ def test_all_teaching_navigation_preserves_blocked_checkpoints(tmp_path, checkpo
         # A completed teaching hop already removed pending_request before this crash.
         state["exploration"] = {"step": "goal.open", "route": [], "dispatched": {"action": {"type": "back"}}}
     else:
-        request = {"step": checkpoint if "." in checkpoint else "goal.open", "package": PACKAGE, "status": "pending"}
+        request = {"step": checkpoint if "." in checkpoint else "goal.open", "package": PACKAGE, "status": "pending",
+                   "entry": state["entry"], "question_index": state["index"]}
         if checkpoint in {"uncertain_send", "uncertain_action", "readonly"}:
             request[checkpoint] = True
         file = tmp_path / "request.json"

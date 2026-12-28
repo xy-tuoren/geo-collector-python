@@ -5,8 +5,10 @@ import math
 import re
 
 from ..device import map_bounds
+from ..evidence import Conflict, Missing, Proven, submission_bubble
 from ..images import CaptureError
-from .common import edit, exact, label_taps, nodes, tap
+from ..triage import personal_screen
+from .common import confirm_chat_submission, edit, exact, label_taps, nodes, tap
 
 
 ID = "doubao"
@@ -14,6 +16,7 @@ PACKAGE = "com.larus.nova"
 REENTER_SUPPORTED = False
 ENTRY_STEP = None
 SESSION_STEP_KIND = "new_session"
+SESSION_ROLES = {"doubao.new_session": ("session_welcome",), "doubao.before_send": ("session_welcome",)}
 SUPPORTS_GUIDE_OVERLAY = False
 SUPPORTS_PRODUCTS = False
 NEEDS_BODY_OCR = False
@@ -60,6 +63,81 @@ def _inside_vertical(outer, inner) -> bool:
 def is_placeholder_text(text: str) -> bool:
     cleaned = str(text or "").strip()
     return not cleaned or bool(_PLACEHOLDER_RE.fullmatch(cleaned))
+
+
+def has_chat_draft(observation) -> bool:
+    return any(node.get("resource_id") == PACKAGE + ":id/input_text"
+               and not is_placeholder_text(node.get("text")) for node in nodes(observation))
+
+
+def new_session_menu(observation):
+    """Identify an open native sidebar, never the underlying chat or a history title."""
+    if (observation.package != PACKAGE or personal_screen(observation) or loading_visible(observation)
+            or has_chat_draft(observation) or _by_id(observation, "action_send")
+            or _by_id(observation, "side_bar_create_conversation")):
+        return None
+    native = [n for n in nodes(observation) if n.get("package") == PACKAGE]
+
+    def unique(name):
+        found = [n for n in native if n.get("resource_id") == PACKAGE + ":id/" + name]
+        return found[0] if len(found) == 1 else None
+
+    panel, title = unique("side_bar_container"), unique("side_bar_merged_main_title")
+    targets = [n for n in native if n.get("text") == "新对话"]
+    if (not panel or not title or title.get("text") != "豆包" or len(targets) != 1
+            or _short_id(targets[0]) != "tv_item_hint"):
+        return None
+    rows = [n for n in native if _short_id(n) == "container" and n.get("clickable")
+            and _contains(panel["bounds"], n["bounds"]) and _contains(n["bounds"], targets[0]["bounds"])]
+    if len(rows) != 1 or not _contains(panel["bounds"], title["bounds"]):
+        return None
+    left, top, right, bottom = rows[0]["bounds"]
+    if not title["bounds"][3] <= top < bottom <= observation.logical_size[1] * .3:
+        return None
+    return map_bounds((left, title["bounds"][1], right, bottom), observation.logical_size, observation.physical_size)
+
+
+def chat_with_new_session_button(observation):
+    """A dismissed drawer needs a new proposal against the visible native toolbar."""
+    if (observation.package != PACKAGE or not answer_ready(observation) or personal_screen(observation)
+            or loading_visible(observation) or has_chat_draft(observation) or _by_id(observation, "action_send")
+            or _by_id(observation, "side_bar_container")):
+        return False
+    header = _by_id(observation, "title_container")
+    buttons = [n for n in nodes(observation) if _short_id(n) == "larus_chat_top_left_create_new_cvs"]
+    return bool(header and len(buttons) == 1 and buttons[0].get("package") == PACKAGE
+                and buttons[0].get("clickable") and buttons[0].get("description") == "创建新对话"
+                and _contains(header["bounds"], buttons[0]["bounds"]))
+
+
+def restore_navigation(observation, task, *, locating):
+    """Recognize native controls only. A generated history title is never a question ID."""
+    if (not answer_ready(observation) or personal_screen(observation)
+            or loading_visible(observation) or has_chat_draft(observation)
+            or _by_id(observation, "side_bar_container") or _by_id(observation, "action_send")):
+        return None
+    editor = edit(observation, ID)
+    if not editor or editor.get("focused") or any(
+            n.get("class_name", "").endswith("EditText") and n != editor for n in nodes(observation)):
+        return None
+    messages = message_list_node(observation)
+    if not isinstance(submission_bubble(observation, task), Missing):
+        return None
+    if not locating:
+        # On reconnect the native topics page can replace the submitted thread.
+        # Both the semantic label and the actual toolbar hit target must agree.
+        header, topic = _by_id(observation, "title_container"), _by_id(observation, "topic_text")
+        buttons = [n for n in nodes(observation) if n.get("description") == "对话列表"]
+        if (not header or not topic or not _contains(messages["bounds"], topic["bounds"])
+                or len(buttons) != 1 or _short_id(buttons[0]) != "back_icon" or not buttons[0].get("clickable")
+                or not _contains(header["bounds"], buttons[0]["bounds"])):
+            return None
+        return tap("description", "对话列表")["actions"][0]
+    if not messages.get("scrollable") or _by_id(observation, "topic_text"):
+        return None
+    height = messages["bounds"][3] - messages["bounds"][1]
+    return {"type": "swipe", "direction": "up", "distance_fraction": .70 * height / observation.logical_size[1],
+            "target": {"kind": "node", "attr": "resource_id", "value": messages["resource_id"], "offset": [.82, .13]}}
 
 
 def message_list_node(observation):
@@ -173,7 +251,8 @@ def _welcome_kind(observation) -> str | None:
     msg_list = message_list_node(observation)
     if msg_list is None:
         return None
-    if _by_id(observation, "larus_mode_switch_welcome_title") is not None:
+    welcome = _by_id(observation, "larus_mode_switch_welcome_title")
+    if welcome is not None and _contains(msg_list["bounds"], welcome["bounds"]) and not welcome.get("clickable"):
         return "welcome_title"
     avatar = _by_id(observation, "onboarding")
     if avatar is not None and avatar.get("class_name") == "android.widget.ImageView" and _contains(msg_list["bounds"], avatar["bounds"]):
@@ -219,19 +298,98 @@ def _has_existing_messages(observation) -> bool:
     return False
 
 
-def clean_session(observation, expected_draft: str | None = None) -> bool:
-    """Confirm Doubao is on a clean new conversation with text input ready."""
+def _learned_welcome(observation, message_list, question):
+    from ..goals import role_nodes
+    from ..images import _image
+    import numpy as np
+
+    headers = role_nodes(observation, "session_welcome")
+    if not headers:
+        return Missing("尚未找到可验证的豆包新会话欢迎标题", ("session_welcome",))
+    if len(headers) != 1:
+        return Conflict("欢迎标题不唯一")
+    title = headers[0]
+    box, window = title["bounds"], message_list["bounds"]
+    label = str(title.get("text") or "").strip()
+    w, h = observation.logical_size
+    if (not _contains(window, box) or title.get("clickable") or title.get("focused")
+            or title.get("class_name", "").endswith(("Button", "EditText"))
+            or not title.get("enabled", True) or not (box[0] < w * .5 < box[2])
+            or not h * .012 <= box[3]-box[1] <= h * .14 or label == question
+            or not re.fullmatch(r"(?:嗨|你好|欢迎|有什么|想聊|今天|现在|我能|需要|很高兴|可以|请问|开始|聊聊|Hi|Hello).{1,38}", label, re.I)
+            or not re.search(r"聊|帮|欢迎|问我|豆包|对话|你好|需要什么", label)):
+        return Conflict("锚点不是消息区内独立且居中的欢迎标题")
+    for item in observation.nodes:
+        if item is title or item is message_list:
+            continue
+        b = item["bounds"]
+        if b[3] <= window[1] or b[1] >= window[3]:
+            continue
+        if (item.get("text") == label and _contains(box, b) and not item.get("clickable")):
+            continue
+        if (item.get("clickable") or item.get("focused") or item.get("text") or item.get("description")
+                or item.get("package") not in (None, "", PACKAGE)):
+            return Conflict("欢迎区存在其他消息、遮挡或交互控件")
+    # The hierarchy alone cannot exclude a canvas-rendered history or overlay.
+    l, t, r, b = map_bounds(window, observation.logical_size, observation.physical_size)
+    x1, y1, x2, y2 = map_bounds(box, observation.logical_size, observation.physical_size)
+    pixels = np.array(_image(observation.png).crop((l, t, r, b)).convert("L"), dtype=np.int16)
+    background = np.median(pixels)
+    pixels[max(0, y1-t-2):y2-t+2, max(0, x1-l-2):x2-l+2] = background
+    if np.mean(np.abs(pixels - background) > 20) > .002:
+        return Conflict("欢迎标题之外存在未识别的正文或遮挡像素")
+    return Proven("learned_welcome", ("session_welcome",))
+
+
+def assess_session(observation, expected_draft=None, *, step="doubao.new_session", baseline=None):
+    if observation.package != PACKAGE:
+        return Conflict("当前应用不是豆包")
     if not answer_ready(observation):
-        return False
+        return Missing("尚未确认豆包对话窗口及消息列表")
     editor = edit(observation, ID)
-    if editor is None:
-        return False
+    editors = [n for n in nodes(observation) if n.get("class_name", "").endswith("EditText")]
+    if editor is None or len(editors) != 1:
+        return Conflict("文本输入框不唯一")
     draft = str(editor.get("text") or "")
     if not is_placeholder_text(draft) and not (expected_draft is not None and draft == expected_draft):
-        return False
+        return Conflict("输入框中有其他草稿")
+    if step == "doubao.before_send" and (not expected_draft or draft != expected_draft):
+        return Conflict("发送前无法完整回读本题")
     if loading_visible(observation) or _has_existing_messages(observation):
-        return False
-    return _welcome_kind(observation) is not None
+        return Conflict("正在加载或已有历史消息")
+    if kind := _welcome_kind(observation):
+        return Proven(kind)
+    return _learned_welcome(observation, message_list_node(observation), expected_draft)
+
+
+def clean_session(observation, expected_draft: str | None = None) -> bool:
+    return isinstance(assess_session(observation, expected_draft), Proven)
+
+
+def can_input_editor(scene):
+    editor = edit(scene, ID)
+    return bool(editor and editor.get("package") == PACKAGE and not personal_screen(scene)
+                and not editor.get("focused") and _short_id(editor) == "input_text"
+                and editor.get("class_name") == "android.widget.EditText"
+                and not _by_id(scene, "action_send") and not _by_id(scene, "side_bar_container")
+                and is_placeholder_text(editor.get("text")))
+
+
+def reveal_session(engine, task, scene):
+    """The keyboard can shrink an empty message list until the welcome title disappears."""
+    device = engine.device
+    if (task.get("phase") != "input" or task.get("submission") != {"status": "unattempted"}
+            or not task.get("session_evidence") or personal_screen(scene)
+            or engine.state.get("inflight") or engine.state.get("pending_request") or engine.state.get("exploration")
+            or not isinstance(assess_session(scene, task["text"]), Missing)
+            or not message_list_node(scene) or not edit(scene, ID, focused=True)
+            or not callable(getattr(device, "hide_keyboard", None))
+            or not callable(getattr(device, "keyboard_visible", None)) or not device.keyboard_visible()):
+        return scene
+    if not device.hide_keyboard(expected_package=PACKAGE):
+        return scene
+    engine.log("session_keyboard_dismissed")
+    return engine.observe()
 
 
 def reference_title_node(observation):
@@ -399,7 +557,7 @@ def open(engine, task):
         tap("resource_id", f"{PACKAGE}:id/larus_chat_top_left_create_new_cvs"),
         *label_taps(["创建新对话", "开启新对话", "新对话", "开启新会话"]),
     ]
-    engine.perform(
+    verified = engine.perform(
         "doubao.new_session",
         "进入没有旧回答的豆包新对话首页并确认文本输入框就绪",
         PACKAGE,
@@ -407,6 +565,14 @@ def open(engine, task):
         defaults=defaults,
         hints=["创建新对话|开启新对话|新对话"],
     )
+    verdict = assess_session(verified, task["text"])
+    if not isinstance(verdict, Proven):
+        raise CaptureError("豆包新会话缺少独立证据")
+    task["session_evidence"] = verdict.evidence
+
+
+def validate_draft(observation, task):
+    return isinstance(assess_session(observation, task["text"], step="doubao.before_send"), Proven)
 
 
 def focus_defaults():
@@ -425,25 +591,26 @@ def send_defaults():
 
 
 def sent(observation, task) -> bool:
-    if observation.package != PACKAGE:
-        return False
-    from ..capture_state import answer_viewport, question_bubble
-    from ..images import CaptureError
-    try:
-        return question_bubble(observation, task["text"], answer_viewport(observation)) is not None
-    except CaptureError:
-        return False
+    return (observation.package == PACKAGE and not personal_screen(observation) and not has_chat_draft(observation)
+            and isinstance(submission_bubble(observation, task), Proven))
 
 
 def auto_scrolled_after_send(observation, task) -> bool:
-    if observation.package != PACKAGE or sent(observation, task):
+    if observation.package != PACKAGE or personal_screen(observation) or has_chat_draft(observation):
         return False
     editor = edit(observation, ID)
     if editor is None or not is_placeholder_text(editor.get("text", "")):
         return False
     if clean_session(observation):
         return False
-    return message_list_node(observation) is not None
+    return message_list_node(observation) is not None and isinstance(submission_bubble(observation, task), Missing)
+
+
+def _submission_scroll(scene, step):
+    box = message_list_node(scene)["bounds"]
+    height = box[3] - box[1]
+    x = box[0] + (box[2] - box[0]) * (0.72 if step % 2 else 0.84)
+    return (x, box[1] + height * 0.22), (x, box[1] + height * 0.75)
 
 
 def confirm_submission(engine, task, observation=None):
@@ -451,22 +618,7 @@ def confirm_submission(engine, task, observation=None):
     current = observation if observation is not None else engine.observe()
     if task.get("phase") != "submitting" or current.package != PACKAGE:
         return current
-    if sent(current, task) or not auto_scrolled_after_send(current, task):
-        return current
-    msg_list = message_list_node(current)
-    if msg_list is None:
-        return current
-    box = msg_list["bounds"]
-    height = box[3] - box[1]
-    for step in range(5):
-        x = box[0] + (box[2] - box[0]) * (0.72 if step % 2 else 0.84)
-        engine.device.swipe((x, box[1] + height * 0.22), (x, box[1] + height * 0.75), duration=0.35, expected_package=PACKAGE)
-        after = engine.observe()
-        if sent(after, task):
-            engine.log("doubao_submission_confirmed_by_scroll", scrolls=step + 1, replayed=False)
-            return after
-        current = after
-    return current
+    return confirm_chat_submission(engine, task, current, ID, scroll_points=_submission_scroll, max_scrolls=5)
 
 
 def goal_check(step, task):

@@ -63,6 +63,16 @@ def _paused_run(tmp_path, *, package=DOUYIN, entry="douyin-direct", activity="Se
     return root, rules, req_file, obs
 
 
+def test_repeated_publication_never_reactivates_a_disabled_lesson(tmp_path):
+    store = LessonStore(tmp_path)
+    spec = {"entry": "doubao", "note": "先核对新会话和输入框"}
+    entry = store.add(spec, adoption_id="publication-1")
+    store.disable(entry["id"])
+    store.add(spec, adoption_id="publication-1")
+    assert store.list() == []
+    assert len(store.list(include_inactive=True)) == 1
+
+
 def test_lesson_store_lifecycle_strict_recall_and_decay(tmp_path):
     store = LessonStore(tmp_path / "rules")
     saved = store.add({
@@ -148,6 +158,153 @@ def test_offline_teach_lesson_staging_promotion_and_cli_commands(tmp_path, monke
     cli.execute(cli.parser().parse_args(["lessons", "enable", promoted[0]["id"], "--rule-dir", str(rules)]))
     fb = cli.execute(cli.parser().parse_args(["lessons", "feedback", promoted[0]["id"], "--outcome", "success", "--rule-dir", str(rules)]))
     assert fb["lesson"]["successes"] == 1
+
+
+def test_offline_lesson_obeys_batch_revision_and_dies_with_its_skipped_task(tmp_path):
+    from geo_collector.tasks import bind_tasks, save_run
+    from geo_collector.workflow import recover_current
+    from types import SimpleNamespace
+
+    root, rules, file, _ = _paused_run(tmp_path, allowed=["resume", "recover.skip-current"])
+    run_file = root / "调试产物" / "run.json"
+    state = read_json(run_file)
+    state["questions"].append({"index": 2, "text": "不同问题"})
+    state["tasks"].append({"entry": "douyin-direct", "index": 2, "text": "不同问题", "phase": "start", "status": "pending"})
+    bind_tasks(state, state["serial"])
+    save_run(root, state)
+    args = cli.parser().parse_args(["teach", str(root), "--revision", str(state["revision"]), "lesson",
+                                    "--note", "当前题的候选经验"])
+    cli.execute(args)
+    with pytest.raises(ValueError, match="修订"):
+        cli.execute(args)
+    state = read_json(run_file)
+    assert state["tasks"][0]["checkpoint"]["lesson_candidates"]
+    assert not state["tasks"][1]["checkpoint"].get("lesson_candidates")
+    recover_current(SimpleNamespace(serial=state["serial"]), RuleStore(rules), root, state, "skip-current", "测试隔离")
+    assert "lesson_candidates" not in state and not state["tasks"][0]["checkpoint"].get("lesson_candidates")
+    assert LessonStore(rules).list() == []
+
+
+@pytest.mark.parametrize("package,activity", [
+    ("com.oppo.launcher", "Launcher"),
+    ("com.android.systemui", "NotificationShade"),
+    ("example.unrelated", "other.LoginActivity"),
+])
+def test_off_target_handoff_keeps_foreign_ui_private_and_pauses_for_agent(tmp_path, package, activity):
+    from geo_collector.recovery import NeedsRepair
+    from geo_collector.workflow import _unskippable_safety_blocker
+    root, _, req_file, _ = _paused_run(
+        tmp_path, package=package, activity=activity, step="capture.review",
+        nodes=[{"package": package, "text": "登录", "clickable": True, "bounds": [70, 90, 150, 120]}],
+        texts=[{"text": "无关应用内容", "confidence": .99, "bounds": [20, 70, 250, 140]}])
+    req = read_json(req_file)
+    req.update(run_directory=str(root), resume_repeats=1)
+    write_json(req_file, req)
+    handoff = handoff_summary(root, query=".*")
+    assert handoff["triage"]["failure_class"] == "foreground_changed"
+    assert handoff["triage"]["recommended_action"] == "verify_foreground"
+    assert handoff["readonly"] and handoff["allowed_resolutions"] == ["resume"]
+    assert not handoff["candidates"] and not handoff["screenshot"]
+    assert not any(handoff["query_matches"].values()) and "无关应用内容" not in json.dumps(handoff, ensure_ascii=False)
+    assert "询问用户" not in handoff["warning"]
+    assert _unskippable_safety_blocker(NeedsRepair(req_file), {"phase": "capture"}, {})
+    req.update(uncertain_action=True, allowed_resolutions=["resume"])
+    write_json(req_file, req)
+    locked = handoff_summary(root)
+    assert locked["readonly"] and locked["allowed_resolutions"] == ["resume"]
+    assert locked["triage"]["recommended_action"] == "resume_only"
+
+
+def test_locked_screen_still_requires_personal_help():
+    auth = classify_failure({"package": DOUYIN}, {"package": "com.android.systemui", "activity": "KeyguardActivity"})
+    assert auth["failure_class"] == "user_action_required" and auth["recommended_action"] == "ask_user"
+
+
+def test_optional_login_link_or_question_text_does_not_send_the_agent_to_the_user(tmp_path):
+    from geo_collector.triage import personal_screen
+
+    root, _, _, scene = _paused_run(tmp_path, nodes=[
+        {"package": DOUYIN, "text": "登录", "clickable": True, "bounds": [280, 30, 340, 68]},
+        {"package": DOUYIN, "class_name": "android.widget.EditText", "text": "请输入验证码", "bounds": [20, 80, 320, 150]},
+    ])
+    assert not personal_screen(scene)
+    assert handoff_summary(root)["triage"]["recommended_action"] != "ask_user"
+
+
+@pytest.mark.parametrize("activity,protected", [
+    ("profile.AuthorActivity", False), ("author.AuthorProfileActivity", False),
+    ("account.AuthActivity", True), ("auth.AuthorizationActivity", True),
+    ("account.AuthorisationActivity", True), ("account.AuthenticationActivity", True),
+])
+def test_author_pages_and_authorization_windows_are_distinct(activity, protected):
+    from geo_collector.triage import personal_screen
+
+    frame = {"package": DOUYIN, "activity": f"{DOUYIN}.{activity}", "nodes": [], "texts": []}
+    assert personal_screen(frame) is protected
+    assert (classify_failure({"package": DOUYIN}, frame)["recommended_action"] == "ask_user") is protected
+
+
+def test_login_challenge_in_a_shared_activity_has_no_actionable_handoff(tmp_path):
+    from geo_collector.triage import personal_screen
+
+    root, _, _, scene = _paused_run(tmp_path, nodes=[
+        {"package": DOUYIN, "text": "短信登录", "bounds": [120, 220, 210, 275]},
+        {"package": DOUYIN, "text": "获取验证码", "clickable": True, "bounds": [110, 440, 240, 500]},
+    ])
+    assert personal_screen(scene)
+    info = handoff_summary(root, query=".*")
+    assert info["triage"]["failure_class"] == "user_action_required"
+    assert info["readonly"] and info["allowed_resolutions"] == ["resume"]
+    assert not info["candidates"] and not info["screenshot"] and not any(info["query_matches"].values())
+
+
+def test_foreign_scene_has_the_same_limits_for_inspection_preview_and_execution(tmp_path):
+    from types import SimpleNamespace
+    from geo_collector.recovery import submit_repair
+    from geo_collector.tasks import key_for
+    from geo_collector.teach import TeachSession
+    from geo_collector.workflow import TaskRunner
+
+    # An older request can list actions for the observed app instead of the task's app.
+    root, rules, file, _ = _paused_run(
+        tmp_path, package="other.app", allowed=["resume", "repair.explore", "teach.explore", "repair.perception"])
+    state = read_json(root / "调试产物/run.json")
+    device, store = SimpleNamespace(serial=state["serial"]), RuleStore(rules)
+    runner = TaskRunner(device, store, root, state)
+    info = handoff_summary(root)
+    assert info["allowed_resolutions"] == ["resume"]
+    assert runner.inspect(key_for(state, state["tasks"][0])).allowed_resolutions == ("resume",)
+    status = TeachSession(device, store, root, state).status(observe=False)
+    assert status["request"]["readonly"] and status["request"]["allowed_resolutions"] == ["resume"]
+    plan = {"actions": [{"type": "tap", "target": {"kind": "node", "attr": "text", "value": "重试"}}],
+            "explore": True}
+    before = file.read_bytes()
+    preview = submit_repair(file, sha256=info["sha256"], plan=plan, preview=True)
+    assert preview["allowed_resolutions"] == ["resume"] and preview["scene_check"] == "rejected"
+    with pytest.raises(ValueError):
+        submit_repair(file, sha256=info["sha256"], plan=plan)
+    assert file.read_bytes() == before and not (file.parent / "response.json").exists()
+
+
+@pytest.mark.parametrize("foreign_at_pause", [True, False])
+def test_live_teach_status_keeps_unrelated_windows_out_of_the_reply(tmp_path, foreign_at_pause):
+    from dataclasses import replace
+    from types import SimpleNamespace
+    from geo_collector.teach import TeachSession
+
+    root, rules, _, scene = _paused_run(tmp_path, package="other.app" if foreign_at_pause else DOUYIN)
+    current = replace(scene, package="other.app", nodes=[
+        {"package": "other.app", "text": "无关窗口内容", "clickable": True, "bounds": [10, 20, 100, 70]}])
+    state = read_json(root / "调试产物/run.json")
+    device = SimpleNamespace(serial=state["serial"], observe=lambda **kwargs: current)
+    session = TeachSession(device, RuleStore(rules), root, state)
+    status = session.status()
+    assert status.get("foreground_mismatch") and not status["goal_check"]
+    assert not status.get("scene") and not status.get("page")
+    assert not status["request"].get("screenshot") and not status["request"].get("observation")
+    assert status["request"]["allowed_resolutions"] == ["resume"]
+    assert "无关窗口内容" not in json.dumps(status, ensure_ascii=False)
+    assert not (root / "调试产物/teach").exists()
 
 
 def test_triage_separates_auth_transient_detector_and_ignores_medical_prose():

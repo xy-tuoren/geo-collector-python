@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from collections import OrderedDict
 from difflib import SequenceMatcher
+from functools import lru_cache
 import hashlib
 import logging
 import re
@@ -10,11 +11,12 @@ import unicodedata
 import xml.etree.ElementTree as ET
 
 import numpy as np
+from PIL import ImageStat
 
 from .carousels import product_carousels
 from .device import map_bounds, validate_geometry
 from .goals import role_labels, role_nodes
-from .images import CaptureError, _image, crop, match_overlap, stable
+from .images import CaptureError, _image, _match_overlap_images, crop_image, stable
 from .rules import normalized
 
 
@@ -207,7 +209,9 @@ def _roi_bubble_ocr(observation, box, expected: str) -> list[dict]:
             except TypeError:
                 _ROI_OCR_ENGINE = RapidOCR()
         src_img = _image(observation.png)
-        for pad, scale in ((8, 1), (20, 1), (8, 3)):
+        # A coloured background can change recognition of fine strokes. Read
+        # the unpadded bubble in luminance too, with the same exact-text gate.
+        for pad, scale, grayscale in ((8, 1, False), (0, 1, True), (20, 1, False), (8, 3, False)):
             cl = max(0, int(box[0]) - pad)
             ct = max(0, int(box[1]) - pad)
             cr = min(pw, int(box[2]) + pad)
@@ -216,6 +220,8 @@ def _roi_bubble_ocr(observation, box, expected: str) -> list[dict]:
             if rw < 24 or rh < 16:
                 continue
             cropped = src_img.crop((cl, ct, cr, cb))
+            if grayscale:
+                cropped = cropped.convert("L").convert("RGB")
             if scale > 1:
                 cropped = cropped.resize((rw * scale, rh * scale), Image.Resampling.BICUBIC)
             roi_arr = np.asarray(cropped, dtype=np.uint8)
@@ -531,7 +537,8 @@ def direct_scroll_seam(before, after, viewport, direction):
     regions = [(left, top, left + round(width * .40), bottom),
                (left + round(width * .62), top, right, bottom)]
     pairs = (after, before) if direction == "up" else (before, after)
-    seams = [match_overlap(crop(pairs[0].png, region), crop(pairs[1].png, region)) for region in regions]
+    seams = [_match_overlap_images(crop_image(pairs[0].png, region), crop_image(pairs[1].png, region))
+             for region in regions]
     if (abs(seams[0]["shift"] - seams[1]["shift"]) > 2
             or min(seam["overlap"] for seam in seams) < height * .30
             or not 0 < max(seam["shift"] for seam in seams) <= height * .70):
@@ -570,13 +577,13 @@ def _direct_scroll_button(observation, base):
                  and abs(sum(b[1::2]) - sum(box[1::2])) <= height * .12]
         if len(icons) != 1:
             continue
-        pixels = np.asarray(_image(crop(observation.png, physical)))
+        pixels = np.asarray(crop_image(observation.png, physical))
         yy, xx = np.indices(pixels.shape[:2])
         radius = np.sqrt(((xx + .5) / pixels.shape[1] - .5) ** 2 + ((yy + .5) / pixels.shape[0] - .5) ** 2)
         ring = (radius > .31) & (radius < .44)
         if np.mean(np.min(pixels, axis=2)[ring] > 245) < .96 or np.mean(pixels[radius > .6]) >= 250:
             continue
-        icon = np.asarray(_image(crop(observation.png, map_bounds(icons[0], observation.logical_size, observation.physical_size))))
+        icon = np.asarray(crop_image(observation.png, map_bounds(icons[0], observation.logical_size, observation.physical_size)))
         y, x = np.where(np.max(icon, axis=2) < 140)
         ih, iw = icon.shape[:2]
         if (not .06 <= len(x) / (ih * iw) <= .30 or not len(x)
@@ -820,14 +827,27 @@ def _citation_detail_error(observation):
     return any(CITATION_DETAIL_ERROR.search(_label(line)) for line in _physical_labels(observation))
 
 
+def citation_scroll_bounds(observation):
+    # The MiniApp detail header and fixed source button do not scroll.
+    width, height = observation.physical_size
+    return 0, int(height * .13), width, int(height * .83)
+
+
+@lru_cache(maxsize=2)
+def _citation_body_visible(png):
+    """Use the same lossless frame for the pre-OCR and final blank-page check."""
+    image = _image(png)
+    body = image.crop((0, int(image.height * .12), image.width, int(image.height * .88)))
+    return max(ImageStat.Stat(body).stddev) >= 8.0
+
+
 def _citation_detail_valid(observation, list_title, expected_package):
     if observation.package != expected_package or answer_page_ready(observation):
         return False
     if _citation_detail_loading(observation) or _citation_detail_error(observation):
         return False
-    w, h = observation.physical_size
-    body_crop = _image(observation.png).crop((0, int(h * .12), w, int(h * .88)))
-    if np.asarray(body_crop, dtype=np.float32).std(axis=(0, 1)).max() < 8.0:
+    _, h = observation.physical_size
+    if not _citation_body_visible(observation.png):
         return False
     labels = [_label(line) for line in _physical_labels(observation) if line["bounds"][1] >= h * .06]
     joined = " ".join(labels)

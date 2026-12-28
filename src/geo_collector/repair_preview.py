@@ -4,8 +4,10 @@ from __future__ import annotations
 from pathlib import Path
 import re
 
-from .goals import BEFORE_SEND, ROLES, SESSION_STEP, bind_roles, role_matches, validate_perception
+from .goals import BEFORE_SEND, RESTORE_ANSWER, ROLES, bind_roles, role_matches, validate_perception
+from .evidence import Conflict, Proven, assess, check_session_roles
 from .handoff import scene_candidates
+from .recovery_policy import restrict_request
 from .rules import LocateError, apply_layout, infer_target, locate, validate_recipe
 
 
@@ -14,6 +16,7 @@ class OfflineRejection(ValueError):
 
 
 def candidate_plan(request, observation, candidate, role, *, save_assets=False):
+    request = restrict_request(request, package=observation.package)
     inventory = {key: getattr(observation, key) for key in ('package', 'logical_size', 'physical_size', 'nodes', 'texts')}
     targets, candidates, _ = scene_candidates(request, inventory, limit=48, png_bytes=getattr(observation, 'png', None))
     allowed = set(request.get('allowed_resolutions') or [])
@@ -30,8 +33,9 @@ def candidate_plan(request, observation, candidate, role, *, save_assets=False):
         if target.get('kind') == 'icon_point':
             raise ValueError('纯画布无节点图标仅支持点击探索（去掉 --role），页面角色需绑定节点或文字候选')
         if role == 'session_welcome':
-            if request.get('step') not in {SESSION_STEP, BEFORE_SEND}:
-                raise ValueError('欢迎卡角色只用于直接提问的新会话核验')
+            # Older compact inventories identify the adapter by its qualified step.
+            entry = request.get("entry", request["step"].partition(".")[0])
+            check_session_roles(entry, request["step"], (role,))
             # The keyboard moves this heading vertically between boundary and send.
             # Uniqueness plus the independent whole-card verifier disambiguates it.
             target = {k: v for k, v in target.items() if k != 'region'}
@@ -47,7 +51,9 @@ def candidate_plan(request, observation, candidate, role, *, save_assets=False):
                 raise ValueError('products_entry 只能绑定可见的全部或更多药品列表入口，不能以药品名、购买或指南替代')
         plan = {'perception': {role: target}}
     else:
-        if request.get('readonly') or not allowed & {'teach.explore', 'repair.explore'}:
+        from .actions import controlled
+        selector = controlled(request['step']) and 'repair.selector' in allowed
+        if request.get('readonly') or not selector and not allowed & {'teach.explore', 'repair.explore'}:
             raise ValueError('当前目标不允许导航动作')
         if not isinstance(candidate, str) or candidate not in targets:
             raise ValueError('只能选择当前现场中已观察的候选')
@@ -66,32 +72,27 @@ def candidate_plan(request, observation, candidate, role, *, save_assets=False):
                 )
             except LocateError as error:
                 raise ValueError(f'纯图标视觉模板定位失败：{error}') from error
-            plan = {'actions': [{'type': 'tap', 'target': resolved}], 'explore': True}
-        else:
-            plan = {'actions': [{'type': 'tap', 'target': raw_target}], 'explore': True}
+            raw_target = resolved
+        plan = {'actions': [{'type': 'tap', 'target': raw_target}]}
+        if not selector:
+            plan['transient' if request['step'] == RESTORE_ANSWER else 'explore'] = True
     validate_recipe(plan)
     return plan
 
 
 def _screen_check(request, scene):
     from . import capture
-    from .platforms import douyin_direct as direct
     step = request['step']
     task = {'entry': request.get('entry'), 'text': request.get('question') or '', 'index': request.get('question_index')}
     if scene.package != request.get('package', scene.package):
         return False, ['前台应用与原请求不一致'], {}
-    if step in {SESSION_STEP, BEFORE_SEND} and task['entry'] == direct.ID:
-        if step == BEFORE_SEND:
-            baseline = (Path(request['run_directory']) / '调试产物' / direct.ID / f"{task['index']:03d}" / 'new-session'
-                        if request.get('run_directory') and isinstance(task['index'], int) else None)
-            _, fault = direct.draft_session_verdict(scene, task['text'], baseline)
-            missing = [fault] if fault else []
-            field = (direct.chat_state(scene) or {}).get('input') or {}
-            if not field.get('focused') or field.get('text') != task['text'] or not direct.send_target(scene):
-                missing.append('发送前需要完整原题、输入焦点及唯一发送控件')
-        else:
-            missing = direct.session_missing(scene, task['text'])
-        return not missing, missing, {}
+    verdict = assess(step, scene, task, run_directory=request.get("run_directory"))
+    if isinstance(verdict, Proven):
+        return True, [], {"evidence": verdict.evidence, "used_roles": list(verdict.used_roles)}
+    if isinstance(verdict, Conflict):
+        return False, [verdict.reason], {"conflict": True}
+    if verdict is not None:
+        return False, [verdict.required], {"supported_roles": list(verdict.roles)}
     if step in {'products.images_wait', 'layout.product_images'}:
         drawer = capture.drawer_state(scene)
         if not drawer or not drawer['expanded']:
@@ -127,13 +128,21 @@ def _screen_check(request, scene):
 
 
 def preview_plan(request, observation, plan=None, *, point_override=None):
-    from .recovery import check_exploration, validate_repair_plan
-    allowed = request.get('allowed_resolutions', ['resume'])
+    from .actions import controlled, guard_dispatch, guard_navigation
+    from .recovery import validate_repair_plan
+    request = restrict_request(request, package=observation.package)
+    allowed = request['allowed_resolutions']
     result = {'status': 'preview', 'request_id': request.get('request_id'), 'sha256': request.get('sha256'),
               'step': request['step'], 'scope': 'saved_frame', 'allowed_resolutions': allowed,
               'roles': {}, 'scene_check': 'requires_resume', 'missing_evidence': []}
     scene = observation
     try:
+        if request["step"] == "capture.review":
+            from .seams import review_pair
+            if diagnostic := review_pair(request):
+                result["seam"] = diagnostic
+                if diagnostic["pair_check"] == "invalid":
+                    raise ValueError(diagnostic["reason"])
         if plan is not None:
             if isinstance(plan, dict) and 'perception' in plan:
                 for role, target in validate_perception(plan)['perception'].items():
@@ -161,11 +170,13 @@ def preview_plan(request, observation, plan=None, *, point_override=None):
                     scene = apply_layout(plan, observation)
             else:
                 action = plan['actions'][0]
-                if not request['step'].endswith('.send'):
-                    point = (point_override if point_override is not None
-                             else locate(action['target'], scene, Path(request['rule_assets'])) if 'target' in action else None)
-                    state = {**request, 'products_resume': request.get('checkpoint', {}).get('products_phase')}
-                    check_exploration(action, point, scene, state)
+                point = (point_override if point_override is not None
+                         else locate(action['target'], scene, Path(request['rule_assets'])) if 'target' in action else None)
+                state = {**request, 'products_resume': request.get('checkpoint', {}).get('products_phase')}
+                if controlled(request['step']):
+                    guard_dispatch(request['step'], point, scene, state, Path(request['rule_assets']))
+                else:
+                    guard_navigation(action, point, scene, state)
                 if point_override is not None:
                     result['inferred_target'] = action.get('target')
                 result.update(next='submit_then_resume', missing_evidence=['首步定位通过。动作效果需要恢复后核验'])
@@ -173,7 +184,7 @@ def preview_plan(request, observation, plan=None, *, point_override=None):
         ok, missing, details = _screen_check(request, scene)
         result.update(scene_check={True: 'passed', False: 'failed', None: 'requires_resume'}[ok],
                       missing_evidence=missing, **details)
-        if ok is False and plan and 'perception' in plan:
+        if ok is False and plan:
             result['next'] = 'revise_or_inspect'
         elif plan:
             result['next'] = 'submit_then_resume'

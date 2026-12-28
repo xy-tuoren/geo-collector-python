@@ -27,6 +27,7 @@ from .capture_state import (
     TITLE_HINT,
     _answer_content_visible,
     _bubble_ocr,
+    _citation_body_visible,
     _citation_detail_error,
     _citation_detail_loading,
     _citation_detail_valid,
@@ -52,6 +53,7 @@ from .capture_state import (
     answer_viewport,
     capture_viewport,
     citation_detail_rows,
+    citation_scroll_bounds,
     citation_state,
     direct_question_bubble,
     direct_scroll_seam,
@@ -65,11 +67,12 @@ from .capture_state import (
     question_bubble,
     session_boundary,
 )
-from .capture_verify import verify_capture_images, verify_direct_capture_identity
+from .capture_verify import verify_capture_images, verify_citation_end, verify_direct_capture_identity
 from .carousels import ProductCarousels, product_carousels
 from .device import DeviceError, physical_to_logical, validate_geometry
 from .goals import role_labels, role_nodes
-from .images import CaptureError, _image, compose, crop, image_size, match_overlap, match_product_overlap, stable, stable_with_jitter
+from .images import CaptureError, SeamError, _image, compose, crop, crop_image, image_size, match_overlap, match_product_overlap, stable, stable_with_jitter
+from .seams import FailedPair
 from .recovery import load_observation, save_observation
 from .storage import read_json, write_json
 
@@ -182,13 +185,15 @@ class AnswerCapture:
         check, message = self.answer_page_check, self.answer_page_error
         if check is None and platform is not None:
             check, message = platform.answer_ready, platform.ANSWER_PAGE_ERROR
-        if check is not None and not check(observation) and not ocr:
+        ready = check is None or check(observation)
+        if not ready and not ocr:
             # Some mini-app headers are drawn without hierarchy text. Verify
             # their real screenshot before treating the page as a different app.
             self.device.recognize(observation)
             if hasattr(self.engine, "decorate"):
                 observation = self.engine.decorate(observation)
-        if check is not None and not check(observation):
+            ready = check(observation)
+        if not ready:
             if getattr(self, "_allow_citation_sheet", False) and getattr(platform, "HAS_CITATION_SHEET", False):
                 if _citation_sheet_state(observation, require_ocr=False) is not None:
                     return observation
@@ -274,6 +279,18 @@ class AnswerCapture:
     def _region(self, observation):
         return crop(observation.png, self.viewport)
 
+    def _retry_seam(self, scope, source, previous, frame, before_info, after_info, observation, distance, regions=None):
+        """Keep the exact inputs on the exception, even if a bounded backtrack follows."""
+        try:
+            matcher = match_product_overlap if scope == "products" else match_overlap
+            options = {"dynamic_regions": regions} if regions else {}
+            return matcher(previous, frame, expected_shift=distance, **options)
+        except SeamError as error:
+            error.pair = FailedPair(scope, Path(source), previous, frame, (before_info, after_info),
+                                    distance, list(regions or []), observation.physical_size,
+                                    observation.logical_size, observation.version)
+            raise
+
     def _answer_viewport(self, observation):
         def check(item):
             try:
@@ -316,7 +333,8 @@ class AnswerCapture:
             return fn(ref, self.viewport, navigation)
         return self.viewport
 
-    def _settled(self, initial=None, *, deadline=None, navigation=False, need_ocr=None):
+    def _settled(self, initial=None, *, deadline=None, navigation=False, need_ocr=None, first_probe=None,
+                 reuse_ocr_from=None, reuse_bounds=None):
         from .device import DeviceError
         started = self._clock()
         if need_ocr is None:
@@ -335,15 +353,18 @@ class AnswerCapture:
                     fast_probe = False
             return self.device.screenshot()
 
-        if fast_probe:
-            if initial is not None:
-                self._dismiss_guide(initial)
-            else:
-                # Brief post-scroll pause so inertial deceleration finishes before probe #1.
-                self._sleep(.15)
-            current = next_probe()
+        if initial is not None:
+            # A just-observed transition is the first sample only. Every
+            # successful settle still ends with a fresh guarded observation.
+            initial = self._dismiss_guide(initial)
+            current = initial.png
+        elif first_probe is not None:
+            # The seek already waited for deceleration and sampled this landing.
+            current = first_probe
         else:
-            current = self._dismiss_guide(initial).png if initial is not None else self.device.screenshot()
+            if fast_probe:
+                self._sleep(.08)
+            current = next_probe()
         expires = deadline if deadline is not None else started + self.settle_seconds
         probes, observations = 1, 0
         extended = deadline is not None
@@ -357,10 +378,10 @@ class AnswerCapture:
                 extended = True
                 expires = self._clock() + self.settle_seconds
                 self.engine.log("frame_settle_extended", seconds=round(self._clock() - started, 3), png_probes=probes)
-            self._sleep(.15 if fast_probe else .25)
+            self._sleep(.08 if fast_probe else .25)
             probe = next_probe()
             probes += 1
-            if type(current) is not type(probe) or not stable(current, probe, bounds=probe_bounds):
+            if not stable(current, probe, bounds=probe_bounds):
                 current = probe
                 continue
             # Fast probes (or ADB PNGs) confirm quiet pixels; final observation always
@@ -373,6 +394,11 @@ class AnswerCapture:
                 if stable(probe, after.png, bounds=check_bounds):
                     pair_ok = True
                     next_current = probe
+                elif isinstance(current, bytes):
+                    # An earlier lossless frame disagreed with the new one.
+                    # Settle again instead of trusting two lossy probes.
+                    pair_ok = False
+                    next_current = probe
                 else:
                     confirm = next_probe()
                     probes += 1
@@ -384,13 +410,24 @@ class AnswerCapture:
                 next_current = after.png
                 method = "adb_png_hierarchy_png"
             if pair_ok:
-                if need_ocr:
-                    self.device.recognize(after)
-                if hasattr(self.engine, "decorate"):
+                # A drawn MiniApp header may have required full OCR already
+                # during the foreground/page check on this exact observation.
+                if need_ocr and not after.texts:
+                    rb = reuse_bounds if reuse_bounds is not None else getattr(self, "viewport", None)
+                    jitter = int(getattr(self._platform(), "SCROLL_END_JITTER_PX", 0))
+                    if (reuse_ocr_from is not None and getattr(reuse_ocr_from, "texts", None)
+                            and rb is not None and after.physical_size == reuse_ocr_from.physical_size
+                            and stable_with_jitter(reuse_ocr_from.png, after.png, max_jitter=jitter, bounds=rb)):
+                        after.texts = [dict(item) for item in reuse_ocr_from.texts]
+                    else:
+                        self.device.recognize(after)
+                if need_ocr and hasattr(self.engine, "decorate"):
                     after = self.engine.decorate(after)
                 if not guide_visible(after):
                     self.engine.log("frame_settled", seconds=round(self._clock() - started, 3),
-                                    png_probes=probes, full_observations=observations,
+                                    png_probes=probes - int(initial is not None or first_probe is not None),
+                                    reused_initial=initial is not None, reused_seek_probe=first_probe is not None,
+                                    full_observations=observations,
                                     method=method, stable_pairs=2)
                     return after
                 after = self._dismiss_guide(after)
@@ -428,6 +465,18 @@ class AnswerCapture:
             return .43
         return min(.56, max(.43, min(s["shift"] for s in recent) / height + .08))
 
+    def _product_stride(self, seams, *, direct):
+        """Lengthen a drag only after two unambiguous, well-overlapped landings."""
+        base = .48 if direct else .43
+        height = self.viewport[3] - self.viewport[1]
+        recent = seams[-2:]
+        if len(recent) < 2 or any(
+            not s.get("verified") or len(s.get("unique_content_anchors", ())) < 2
+            or s["score"] < .99 or s["overlap"] < height * .40 for s in recent
+        ):
+            return base
+        return min(.54, max(base, min(s["shift"] for s in recent) / height + .08))
+
     def _complete(self, current, question):
         from .device import DeviceError
         deadline = self._clock() + self.generation_timeout_seconds
@@ -443,7 +492,9 @@ class AnswerCapture:
         explicit_complete = False
         end_observations = [self._save("tail-initial", current)] if direct else []
         while self._clock() < deadline:
+            check_started = self._clock()
             did_fast_seek = False
+            landing = None
             if (fast_seek and not fast_seek_done and unchanged == 0 and not explicit_complete
                     and (deadline - self._clock()) > max(20.0, self.settle_seconds * 2)):
                 fast_seek_done = True
@@ -467,6 +518,7 @@ class AnswerCapture:
                         if self._clock() >= deadline - max(18.0, self.settle_seconds * 1.5):
                             stop_reason = "deadline_guard"
                             break
+                        landing = None
                         self._swipe("down", .68, hop % 2 == 1)
                         did_fast_seek = True
                         hops += 1
@@ -485,7 +537,9 @@ class AnswerCapture:
                             fast_seek = False
                             stop_reason = "slow_probe"
                             break
-                        if type(before_probe) is type(after_probe) and stable(before_probe, after_probe, bounds=self.viewport):
+                        if type(before_probe) is type(after_probe):
+                            landing = after_probe
+                        if landing is not None and stable(before_probe, after_probe, bounds=self.viewport):
                             stop_reason = "stable"
                             break
                         before_probe = after_probe
@@ -499,7 +553,7 @@ class AnswerCapture:
             settle_deadline = deadline
             if (explicit_complete or unchanged >= 1) and deadline - self._clock() < self.settle_seconds:
                 settle_deadline = self._clock() + self.settle_seconds
-            after = self._settled(deadline=settle_deadline, navigation=use_nav)
+            after = self._settled(deadline=settle_deadline, navigation=use_nav, first_probe=landing)
             if network_error_visible(after):
                 after = self._recover_network(after)
             from .profiles import profile_completion_visible, profile_loading_visible
@@ -514,11 +568,13 @@ class AnswerCapture:
             if not loading and profile_completion_visible(after, self.viewport):
                 platform_complete = True
                 explicit_complete = True
+            marker_used = False
             if not loading and not explicit_complete:
                 for item in role_labels(after, "completion_marker"):
                     box = item["bounds"]
                     if self.viewport[1] <= box[1] < box[3] <= self.viewport[3]:
                         explicit_complete = True
+                        marker_used = True
                         break
             content_seen = content_seen or _answer_content_visible(after, self.viewport, question)
             compare_bounds = self._stability_bounds(after, navigation=use_nav)
@@ -534,11 +590,19 @@ class AnswerCapture:
             if content_seen and platform_complete and unchanged >= 2 and elapsed_quiet >= quiet_target:
                 self.engine.log("answer_generation_complete", probes=unchanged, quiet_seconds=elapsed_quiet, answer_content_confirmed=True)
                 self._latest_tail_evidence = self._save("generation-complete", current)
+                self._marker_used = marker_used
                 self._direct_tail_ready = self.engine.state.get("entry") == "douyin-direct"
                 self._direct_end_observations = end_observations[-3:]
                 return current
-            if content_seen and platform_complete and not loading and unchanged >= 1 and elapsed_quiet < quiet_target:
-                self._sleep(min(1.5, max(.2, quiet_target - elapsed_quiet)))
+            if content_seen and unchanged:
+                # Schedule the next real scroll near the end of the quiet
+                # window. Allow for part of the last round trip, never for
+                # extra seek hops. Only elapsed time above can certify it.
+                now = self._clock()
+                allowance = (now - check_started) / 2 if unchanged == 1 and not did_fast_seek else 0
+                wait = min(deadline, quiet_since + quiet_target - allowance) - now
+                if wait > 0:
+                    self._sleep(wait)
             else:
                 self._sleep(.2)
         raise CaptureError("未确认实际回答正文、仍在生成或未证明真实到底，拒绝提前采集")
@@ -588,6 +652,7 @@ class AnswerCapture:
             direction = "down" if fragment and fragment["clipped_bottom"] else "up"
             did_swipe = False
             bubble_near = False
+            landing = None
             if fast_seek and unchanged == 0:
                 seek_started = self._clock()
                 probe_bounds = self._stability_bounds(current, navigation=use_nav)
@@ -617,6 +682,7 @@ class AnswerCapture:
                         if self._clock() >= deadline:
                             stop_reason = "deadline"
                             break
+                        landing = None
                         self._swipe("up", seek_fraction, hop % 2 == 1, duration=seek_duration)
                         did_swipe = True
                         hops += 1
@@ -641,6 +707,7 @@ class AnswerCapture:
                             fast_seek = False
                             stop_reason = "probe_type_mismatch"
                             break
+                        landing = after_probe
                         if stable(before_probe, after_probe, bounds=probe_bounds):
                             stop_reason = "stable"
                             break
@@ -663,7 +730,7 @@ class AnswerCapture:
                 else:
                     stride = .12 if fragment else (.65 if source else .48)
                     self._swipe(direction, stride, unchanged > 0, duration=.38)
-            after = self._settled(navigation=use_nav)
+            after = self._settled(navigation=use_nav, first_probe=landing)
             if direct:
                 path = self._save("latest-question-backtrack", after)
                 seam = direct_scroll_seam(current, after, self.viewport, direction)
@@ -734,7 +801,7 @@ class AnswerCapture:
                 if (saved_target.get("question_visible") is False
                         and current.package == saved_obs.package
                         and (tuple(current.logical_size), tuple(current.physical_size)) == (tuple(saved_obs.logical_size), tuple(saved_obs.physical_size))
-                        and stable(self._region(saved_obs), self._region(current))):
+                        and stable(saved_obs.png, current.png, bounds=self.viewport)):
                     return current, saved_target
             current, target = self._top(current, question)
             if target.get("question_visible") is False:
@@ -947,7 +1014,7 @@ class AnswerCapture:
                             unchanged = 0
                             self._save("citation-sheet-expanded", after)
                             continue
-                    if after_vp == sheet_vp and stable(crop(current.png, sheet_vp), crop(after.png, sheet_vp)):
+                    if after_vp == sheet_vp and stable(current.png, after.png, bounds=sheet_vp):
                         unchanged += 1
                         current = after
                         continue
@@ -963,9 +1030,10 @@ class AnswerCapture:
                         after_vp = sheet_vp if (fixed_sheet_vp and abs(after_sheet["sheet_bounds"][1] - sheet_top_ref) <= after.physical_size[1] * .05) else tuple(after_sheet["viewport"])
                         frame = crop(after.png, after_vp)
                         try:
-                            seam = match_overlap(frames[-1], frame, expected_shift=distance)
+                            seam = self._retry_seam("citation_sheet", frame_files[-1], frames[-1], frame,
+                                                    frame_viewports[-1], {"viewport_physical": after_vp}, after, distance)
                         except CaptureError as seam_err:
-                            if "No matching overlap supported by multiple informative content bands" not in str(seam_err):
+                            if not isinstance(seam_err, SeamError) or seam_err.code != "weak_bands":
                                 raise
                             recovered = None
                             for back_step in range(1, 3):
@@ -1050,6 +1118,23 @@ class AnswerCapture:
         except Exception:
             pass
 
+    def _citation_probe(self, observed_at, interval):
+        # Space the samples from the observation, including time spent on OCR.
+        remaining = interval - (self._clock() - observed_at)
+        if remaining > 0:
+            self._sleep(remaining)
+        probe_fn = getattr(self.device, "probe_image", None)
+        if callable(probe_fn):
+            try:
+                probe = probe_fn()
+                if probe is not None:
+                    return probe
+            except DeviceError:
+                raise
+            except Exception:
+                pass
+        return self.device.screenshot()
+
     def _wait_citation_detail(self, source_obs, row, tap_point):
         timeout = self.settle_seconds if self.settle_seconds < 5.0 else max(self.settle_seconds, 18.0)
         started = self._clock()
@@ -1060,6 +1145,7 @@ class AnswerCapture:
         last_obs = source_obs
         while self._clock() < deadline:
             obs = self.device.observe(ocr=False)
+            observed_at = self._clock()
             self._last = obs
             last_obs = obs
             if obs.package != self.package:
@@ -1077,8 +1163,8 @@ class AnswerCapture:
             entered_detail = True
             w, h = obs.physical_size
             content_bounds = (0, int(h * .06), w, int(h * .96))
-            body_std = np.asarray(_image(obs.png).crop((0, int(h * .12), w, int(h * .88))), dtype=np.float32).std(axis=(0, 1)).max()
-            if body_std < 8.0:
+            if ((_citation_detail_loading(obs) and not _citation_detail_error(obs))
+                    or not _citation_body_visible(obs.png)):
                 self._sleep(.3)
                 continue
             self.device.recognize(obs)
@@ -1092,18 +1178,7 @@ class AnswerCapture:
                 self._last = obs
                 raise CaptureError(f"参考文献第{row['index']}篇详情页加载异常，拒绝交付异常截图")
             if _citation_detail_valid(obs, row["title"], self.package):
-                self._sleep(.20)
-                probe_fn = getattr(self.device, "probe_image", None)
-                probe = None
-                if callable(probe_fn):
-                    try:
-                        probe = probe_fn()
-                    except DeviceError:
-                        raise
-                    except Exception:
-                        probe = None
-                if probe is None:
-                    probe = self.device.screenshot()
+                probe = self._citation_probe(observed_at, .20)
                 if stable(obs.png, probe, bounds=content_bounds):
                     return obs
                 continue
@@ -1136,66 +1211,58 @@ class AnswerCapture:
         return True
 
     def _scroll_citation_detail_to_bottom(self, source_obs, detail_obs, row):
-        """Scroll a long citation detail page down to the very bottom so company attribution is captured."""
+        """Return the bottom frame and the independent scroll that confirmed it."""
         if not self._detail_needs_bottom_scroll(detail_obs):
-            return None
+            return None, None
         lw, lh = detail_obs.logical_size
-        pw, ph = detail_obs.physical_size
-        # Check region excludes status bar/header (<13%) and fixed '查看资料原文' bottom bar (>83%).
-        check_bounds = (0, int(ph * .13), pw, int(ph * .83))
+        check_bounds = citation_scroll_bounds(detail_obs)
         swipe_x = lw * .50
         start_y, end_y = lh * .74, lh * .20
-        prev_obs = detail_obs
-        moved = False
-        probe_fn = getattr(self.device, "probe_image", None)
+        previous = detail_obs
+        label = f"参考文献第{row['index']}篇详情页"
         for _ in range(8):
             self.device.swipe((swipe_x, start_y), (swipe_x, end_y), duration=.25, expected_package=self.package)
             self._sleep(.30)
-            cand = self.device.observe(ocr=False)
-            self._last = cand
-            if cand.package != self.package:
-                raise CaptureError(f"滚动参考文献第{row['index']}篇详情页期间前台应用发生变化，已停止采集")
-            validate_geometry(cand.logical_size, cand.physical_size)
-            if (tuple(cand.logical_size), tuple(cand.physical_size)) != self.geometry:
-                raise CaptureError(f"滚动参考文献第{row['index']}篇详情页期间窗口尺寸变化，停止采集")
-            if cand.activity == source_obs.activity and answer_page_ready(cand):
-                break
-            if cand.activity != detail_obs.activity:
-                break
-            if stable(prev_obs.png, cand.png, bounds=check_bounds):
-                break
-            # Wait briefly for inertial deceleration / overscroll bounce to settle before accepting.
-            for _ in range(4):
-                self._sleep(.18)
-                probe = None
-                if callable(probe_fn):
-                    try:
-                        probe = probe_fn()
-                    except DeviceError:
-                        raise
-                    except Exception:
-                        probe = None
-                if probe is None:
-                    probe = self.device.screenshot()
-                if stable(cand.png, probe, bounds=check_bounds):
+            for _ in range(5):
+                current = self.device.observe(ocr=False)
+                observed_at = self._clock()
+                self._last = current
+                if current.package != self.package:
+                    raise CaptureError(f"滚动{label}期间前台应用发生变化，已停止采集")
+                validate_geometry(current.logical_size, current.physical_size)
+                if ((tuple(current.logical_size), tuple(current.physical_size)) != self.geometry
+                        or current.activity != detail_obs.activity
+                        or current.activity == source_obs.activity and answer_page_ready(current)):
+                    raise CaptureError(f"滚动{label}期间窗口变化，未确认到底")
+                if _citation_detail_error(current):
+                    raise CaptureError(f"{label}出现加载异常")
+                if _citation_detail_loading(current) or not _citation_body_visible(current.png):
+                    self._sleep(.18)
+                    continue
+                # Only an actual subsequent scroll with no displacement proves
+                # the end. A read-only probe just checks the animation stopped.
+                at_end = stable(previous.png, current.png, bounds=check_bounds)
+                if at_end or stable(current.png, self._citation_probe(observed_at, .18), bounds=check_bounds):
                     break
-                cand = self.device.observe(ocr=False)
-                self._last = cand
-                if cand.package != self.package:
-                    raise CaptureError(f"滚动参考文献第{row['index']}篇详情页期间前台应用发生变化，已停止采集")
-            if stable(prev_obs.png, cand.png, bounds=check_bounds):
+            else:
+                raise CaptureError(f"{label}未稳定或仍在加载，未确认到底")
+            if at_end:
                 break
-            moved = True
-            prev_obs = cand
-        if not moved or stable(detail_obs.png, prev_obs.png, bounds=check_bounds):
-            return None
-        self.device.recognize(prev_obs)
+            previous = current
+        else:
+            raise CaptureError(f"{label}仍在滚动，未确认到底")
+        if previous is detail_obs:
+            return None, current
+        if stable(detail_obs.png, previous.png, bounds=check_bounds):
+            raise CaptureError(f"{label}滚动后回到原位，未确认到底")
+        self.device.recognize(previous)
         if hasattr(self.engine, "decorate"):
-            prev_obs = self.engine.decorate(prev_obs)
-        self._last = prev_obs
-        if _citation_detail_error(prev_obs):
-            raise CaptureError(f"参考文献第{row['index']}篇详情页滚到底部后出现加载异常")
-        return prev_obs
+            previous = self.engine.decorate(previous)
+        self._last = previous
+        if _citation_detail_error(previous) or _citation_detail_loading(previous):
+            raise CaptureError(f"{label}滚到底部后出现加载异常")
+        return previous, current
+
 
     def _return_from_citation_detail(self, detail_obs):
         timeout = max(self.settle_seconds, 1.0)
@@ -1209,6 +1276,7 @@ class AnswerCapture:
             self._sleep(.45 if first_poll else .3)
             first_poll = False
             obs = self.device.observe(ocr=False)
+            observed_at = self._clock()
             self._last = obs
             if obs.package != self.package:
                 raise CaptureError("从参考文献详情返回后前台应用发生变化")
@@ -1228,9 +1296,8 @@ class AnswerCapture:
             if back_in_answer:
                 probe_fn = getattr(self.device, "probe_image", None)
                 if callable(probe_fn) and not guide_visible(obs):
-                    self._sleep(.18)
                     try:
-                        probe = probe_fn()
+                        probe = self._citation_probe(observed_at, .18)
                         if stable(obs.png, probe, bounds=self._stability_bounds(obs)):
                             return obs
                     except DeviceError:
@@ -1268,13 +1335,13 @@ class AnswerCapture:
                     saved_obs = load_observation(obs_path)
                     if not _citation_detail_valid(saved_obs, item.get("list_title", ""), self.package):
                         continue
+                    b_obs = None
                     if item.get("bottom_observation"):
                         b_path = Path(item["bottom_observation"]).resolve()
                         if not b_path.is_relative_to(debug_root):
                             continue
                         b_obs = load_observation(b_path)
-                        if _citation_detail_error(b_obs):
-                            continue
+                    verify_citation_end(item, saved_obs, b_obs)
                     captured_by_index[int(item["index"])] = dict(item)
                 except (OSError, KeyError, TypeError, ValueError):
                     continue
@@ -1321,7 +1388,7 @@ class AnswerCapture:
                 self.device.tap(tap_logical, expected_package=self.package)
                 detail_obs = self._wait_citation_detail(current, row, tap_logical)
                 obs_dir = self._save(f"citation-detail-{row['index']:02d}", detail_obs)
-                bottom_obs = self._scroll_citation_detail_to_bottom(current, detail_obs, row)
+                bottom_obs, end_obs = self._scroll_citation_detail_to_bottom(current, detail_obs, row)
                 bottom_obs_dir = (
                     self._save(f"citation-detail-{row['index']:02d}-bottom", bottom_obs)
                     if bottom_obs is not None else None
@@ -1332,6 +1399,8 @@ class AnswerCapture:
                     "detail_title": _extract_citation_detail_title(detail_obs, row["title"]),
                     "observation": obs_dir,
                     **({"bottom_observation": bottom_obs_dir} if bottom_obs_dir is not None else {}),
+                    **({"end_observation": self._save(f"citation-end-{row['index']:02d}", end_obs)}
+                       if end_obs is not None else {}),
                     "scrolled_to_bottom": True,
                     "activity": detail_obs.activity,
                 }
@@ -1351,7 +1420,7 @@ class AnswerCapture:
                 break
             self._swipe("down", .32)
             after = self._settled()
-            if stable(self._region(current), self._region(after)):
+            if stable(current.png, after.png, bounds=self.viewport):
                 break
             current = after
             scrolled = True
@@ -1444,7 +1513,7 @@ class AnswerCapture:
             if not entry:
                 continue
             for frame, viewport in frames:
-                candidate = _image(crop(original.png, viewport))
+                candidate = crop_image(original.png, viewport)
                 if candidate.size == frame.size and candidate.tobytes() == frame.tobytes():
                     return {"observation": str(file.parent), "label": _label(entry), "bounds": list(entry["bounds"])}
         return None
@@ -1602,11 +1671,11 @@ class AnswerCapture:
             self._checkpoint_products(checkpoint)
             self.engine.log("products_drawer_opened", first_item_confirmed=True)
         if checkpoint["phase"] == "expand":
-            def expanded(item):
+            def expanded_state(item):
                 state = self._drawer_state(item) if item.package == self.package else None
-                return bool(state and state["expanded"] and state["first_item"] == checkpoint["first_item"])
+                return state if state and state["expanded"] and state["first_item"] == checkpoint["first_item"] else None
             current = self.engine.perform("products.expand", "仅从药品标题或拖拽柄向上展开到全屏；不能拖动药品内容，必须保留打开时的首项", self.package,
-                                          expanded,
+                                          lambda item: bool(expanded_state(item)),
                                           defaults=(
                                               {"actions": [{"type": "swipe", "direction": "down", "distance_fraction": .65,
                                                             "target": {"kind": "ocr", "pattern": DRAWER_TITLE, "region": [.25, .20, .75, .75]}}]},
@@ -1614,12 +1683,19 @@ class AnswerCapture:
                                                             "target": {"kind": "ocr", "pattern": DRAWER_TITLE}}]},
                                           ),
                                           hints=(DRAWER_TITLE,))
+            # Use the postcondition's list bounds for the independent settle.
+            # A moving panel gets another check in its final position.
+            opened = expanded_state(current)
+            if opened:
+                self.viewport = tuple(opened["viewport"])
             current = self._settled(current)
-            state = self._drawer_state(current)
-            if not expanded(current):
+            state = expanded_state(current)
+            if not state:
                 raise CaptureError("药品抽屉未全屏或展开丢失首项，不能从中途采集")
-            self.viewport = tuple(state["viewport"])
-            current, boxes = self._drawer_ready(self._settled(current))
+            if not opened or tuple(state["viewport"]) != self.viewport:
+                self.viewport = tuple(state["viewport"])
+                current = self._settled(current)
+            current, boxes = self._drawer_ready(current)
             state = self._drawer_state(current)
             first_settled = True
             if state["first_item"] != checkpoint["first_item"] or boxes[0][1] > state["first_item_bounds"][3] + current.physical_size[1] * .04:
@@ -1627,7 +1703,7 @@ class AnswerCapture:
             first = crop(current.png, (self.viewport[0], state["header"]["bounds"][1], self.viewport[2], self.viewport[3]))
             path = self.attempt / "product-frame-001.png"
             path.write_bytes(first)
-            self._save("products-fullscreen-first", current)
+            checkpoint["last_frame_observation"] = self._save("products-fullscreen-first", current)
             checkpoint.update(phase="list", viewport=list(self.viewport), frame_files=[str(path)],
                               image_regions_checked=len(boxes), moved=False, end_probes=0)
             self._checkpoint_products(checkpoint)
@@ -1642,16 +1718,22 @@ class AnswerCapture:
         # Finish/restore that row before comparing vertical list pixels.
         current = carousels.capture_visible(current)
 
-        def append(observation, distance=None, started=None):
+        def append(observation, distance=None, started=None, observed_at=None):
             frame = self._region(observation)
             try:
                 seam = match_product_overlap(frames[-1], frame, expected_shift=distance)
             except CaptureError:
                 self.engine.log("product_seam_retry", frame=len(frames) + 1)
+                checkpoint["short_scroll"] = True
                 observation, _ = self._drawer_ready(self._settled(observation))
-                self._save("product-seam-recapture", observation)
+                observed_at = self._save("product-seam-recapture", observation)
                 frame = self._region(observation)
-                seam = match_product_overlap(frames[-1], frame, expected_shift=distance)
+                left, _, right, bottom = self.viewport
+                # The first image includes the header above the scrolling viewport.
+                prev = (left, bottom - image_size(frames[-1])[1], right, bottom)
+                seam = self._retry_seam("products", checkpoint["frame_files"][-1], frames[-1], frame,
+                                        {"viewport_physical": prev}, {"viewport_physical": self.viewport},
+                                        observation, distance)
             if not seam["verified"] or seam["shift"] <= 0:
                 raise CaptureError("药品接缝未证明连续新增内容，不能跳过或堆叠视口")
             frames.append(frame)
@@ -1659,6 +1741,7 @@ class AnswerCapture:
             path = self.attempt / f"product-frame-{len(frames):03d}.png"
             path.write_bytes(frame)
             checkpoint["frame_files"].append(str(path))
+            checkpoint["last_frame_observation"] = observed_at or self._save("products-resume", observation)
             checkpoint.update(moved=True, end_probes=0)
             self._checkpoint_products(checkpoint)
             self.engine.log("product_frame_captured", frame=len(frames), seam=seam,
@@ -1667,42 +1750,40 @@ class AnswerCapture:
 
         # A resumed list may have completed its last swipe before checkpointing.
         # Verify that displacement before issuing another gesture.
-        previous_list = crop(frames[-1], (0, image_size(frames[-1])[1] - (self.viewport[3] - self.viewport[1]), image_size(frames[-1])[0], image_size(frames[-1])[1]))
-        if not stable(previous_list, self._region(current)):
+        width, height = image_size(frames[-1])
+        previous_list = crop_image(frames[-1], (0, height - (self.viewport[3] - self.viewport[1]), width, height))
+        if not stable(previous_list, crop_image(current.png, self.viewport)):
             current = append(current)
         unchanged = 0
-        conservative = self.engine.state.get("entry") == "douyin-direct"
-        had_seam_retry = False
+        end_observations = []
+        direct = self.engine.state.get("entry") == "douyin-direct"
+        fresh_start = len(seams)
         while unchanged < (2 if checkpoint["moved"] else 3):
             started = self._clock()
-            if conservative:
-                has_carousel = bool(product_carousels(current, self.viewport, include_static=False))
-                if has_carousel or had_seam_retry:
-                    # Tall horizontal medicine cards must enter one viewport in full;
-                    # a slow, short drag also avoids fling-dependent missing frames.
-                    distance = self._swipe("down", .35, alternate=unchanged > 0, duration=.9)
-                else:
-                    distance = self._swipe("down", .48, alternate=unchanged > 0, duration=.55)
+            if checkpoint.get("short_scroll") or product_carousels(current, self.viewport):
+                # Tall horizontal cards must enter a viewport in full.
+                distance = self._swipe("down", .35, alternate=unchanged > 0, duration=.9)
+                fresh_start = len(seams)
             else:
-                # Medicine drawers require >=2 independent unique card anchors per seam;
-                # use a controlled non-fling drag so tall RecyclerViews cannot overshoot.
-                distance = self._swipe("down", min(.45, self._stride(seams)), alternate=unchanged > 0, duration=.55)
-            after, boxes = self._drawer_ready(self._settled())
-            self._save("products-scroll", after)
+                recent = seams[fresh_start:] if not unchanged else ()
+                fraction = self._product_stride(recent, direct=direct)
+                # Keep the established non-fling velocity even on longer drags.
+                duration = .55 * max(1, fraction / (.48 if direct else .45))
+                distance = self._swipe("down", fraction, alternate=unchanged > 0, duration=duration)
+            after, boxes = self._drawer_ready(self._settled(reuse_ocr_from=current, reuse_bounds=self.viewport))
+            observed_at = self._save("products-scroll", after)
             checkpoint["image_regions_checked"] += len(boxes)
-            if stable(self._region(current), self._region(after)):
+            if stable(current.png, after.png, bounds=self.viewport):
                 unchanged += 1
+                end_observations.append({"observation": observed_at, "distance": distance})
                 checkpoint["end_probes"] = unchanged
                 self._checkpoint_products(checkpoint)
                 self.engine.log("products_end_probe", unchanged=unchanged, moved=checkpoint["moved"])
                 current = after
                 continue
             unchanged = 0
-            try:
-                current = append(after, distance, started)
-            except CaptureError:
-                had_seam_retry = True
-                raise
+            end_observations.clear()
+            current = append(after, distance, started, observed_at)
             current = carousels.capture_visible(current)
         current = carousels.capture_visible(current, final=True)
         self.engine.log("products_capture_complete", frames=len(frames), end_probes=unchanged, terminal_sequence=True)
@@ -1711,10 +1792,12 @@ class AnswerCapture:
                         "images_ready": True, "image_regions_checked": checkpoint["image_regions_checked"],
                         "seams_verified": True, "seams": seams, "frame_files": checkpoint["frame_files"],
                         "frame_count": len(frames), "end_probes": unchanged, "terminal_sequence": True,
+                        "end_observations": end_observations,
+                        "last_frame_observation": checkpoint.get("last_frame_observation"),
                         "restore_required": False, "post_scan_swipes": 0, "viewport_physical": list(self.viewport),
                         "panel_top_physical": self._drawer_state(current)["panel_top"],
                         "horizontal": checkpoint["horizontal"],
-                        "vertical_scroll_mode": "short_slow" if conservative else "adaptive"}
+                        "vertical_scroll_mode": "short_slow" if checkpoint.get("short_scroll") else "adaptive"}
 
     def _body(self, current, question, checkpoint=None, *, pre_captured_citation_sheet=None):
         resumed = checkpoint is not None
@@ -1864,6 +1947,8 @@ class AnswerCapture:
                           "frame_viewports": [{**first_info, "viewport_physical": list(first_bounds)}], "products": first_products,
                           "geometry": {"logical_size": list(self.geometry[0]), "physical_size": list(self.geometry[1]), "viewport_physical": list(self.viewport)},
                           "last_observation": self._save("first-frame", current), "counter": self.counter}
+            checkpoint["frame_observations"] = [checkpoint["last_observation"]]
+            checkpoint["completion_marker_used"] = getattr(self, "_marker_used", False)
             self.engine.state["body_resume"] = checkpoint
             self.engine.state.pop("capture_preparation", None)
             self.engine.save()
@@ -1874,6 +1959,7 @@ class AnswerCapture:
         citation_details = checkpoint.get("citation_details")
         citation_sheet = checkpoint.get("citation_sheet")
         skip_body_scroll = bool(resumed and has_bottom_sheet and checkpoint.get("body_scroll_complete"))
+        end_observations = checkpoint.get("end_observations", []) if skip_body_scroll else []
         resume_after = self._settled(current) if (resumed and not skip_body_scroll) else None
         if resumed and not skip_body_scroll:
             current = load_observation(checkpoint["last_observation"])
@@ -1909,23 +1995,25 @@ class AnswerCapture:
                 after, resume_after, distance = resume_after, None, None
             elif conservative_body:
                 distance = self._swipe("down", .30, alternate=unchanged > 0, duration=.45)
-                after = self._settled()
+                after = self._settled(reuse_ocr_from=current, reuse_bounds=self.viewport)
             else:
                 distance = self._swipe("down", self._stride(seams), alternate=unchanged > 0)
-                after = self._settled()
+                after = self._settled(reuse_ocr_from=current, reuse_bounds=self.viewport)
             observed_at = self._save("scroll", after)
             current_bounds, _ = capture_viewport(current, self.viewport)
             after_bounds, frame_info = capture_viewport(after, self.viewport)
             jitter = int(getattr(self._platform(), "SCROLL_END_JITTER_PX", 0))
-            if current_bounds == after_bounds and (
-                stable_with_jitter(crop(current.png, current_bounds), crop(after.png, after_bounds), max_jitter=jitter)
-                if jitter > 0 else stable(crop(current.png, current_bounds), crop(after.png, after_bounds))
+            if current_bounds == after_bounds and stable_with_jitter(
+                current.png, after.png, max_jitter=jitter, bounds=after_bounds
             ):
                 # A read-only resume comparison is not an end-of-scroll probe.
                 unchanged += int(distance is not None)
+                if distance is not None:
+                    end_observations.append({"observation": observed_at, "distance": distance})
                 current = after
                 continue
             unchanged = 0
+            end_observations.clear()
             frame = crop(after.png, after_bounds)
             timer_hook = self._hook("dynamic_timer_regions")
             def _dyn_regions(obs, bounds):
@@ -1945,10 +2033,10 @@ class AnswerCapture:
                 frame = crop(after.png, after_bounds)
                 dyn_regions = _dyn_regions(after, after_bounds)
                 try:
-                    seam = (match_overlap(frames[-1], frame, expected_shift=distance, dynamic_regions=dyn_regions)
-                            if dyn_regions else match_overlap(frames[-1], frame, expected_shift=distance))
+                    seam = self._retry_seam("body", frame_files[-1], frames[-1], frame, frame_viewports[-1],
+                                            frame_info, after, distance, dyn_regions)
                 except CaptureError as seam_err:
-                    if distance is None or "No matching overlap supported by multiple informative content bands" not in str(seam_err):
+                    if distance is None or not isinstance(seam_err, SeamError) or seam_err.code != "weak_bands":
                         raise
                     # Swipe inertia overshoot or landing on a low-texture margin: gently backtrack
                     # into the overlap zone and verify strict original-pixel seam before giving up.
@@ -2000,6 +2088,8 @@ class AnswerCapture:
             frame_file = self.attempt / f"frame-{len(frames):03d}.png"
             frame_file.write_bytes(frame)
             frame_files.append(str(frame_file))
+            if "frame_observations" in checkpoint:
+                checkpoint["frame_observations"].append(observed_at)
             checkpoint.update(last_observation=observed_at, counter=self.counter)
             self.engine.save()
             self.engine.log("answer_frame_captured", frame=len(frames), seam=seam, seconds=round(self._clock() - started, 3), **frame_info)
@@ -2007,7 +2097,7 @@ class AnswerCapture:
         if has_bottom_sheet and not (
             isinstance(citation_sheet, dict) and citation_sheet.get("complete") is True and citation_sheet.get("frame_files")
         ):
-            checkpoint["body_scroll_complete"] = True
+            checkpoint.update(body_scroll_complete=True, end_observations=end_observations, counter=self.counter)
             self.engine.save()
             self.engine.state["capture_objective"] = "citation.expand"
             pending_cit = bool(hasattr(self.engine, "goal_pending") and self.engine.goal_pending("citation.expand"))
@@ -2031,7 +2121,10 @@ class AnswerCapture:
                          **({"citation_details": citation_details} if citation_details is not None else {}),
                          **({"citation_sheet": citation_sheet} if citation_sheet is not None else {}),
                          "completion_confirmed": True, "answer_content_confirmed": True, "end_confirmed": True, "frame_count": len(frames), "seams": seams,
+                         "completion_marker_used": checkpoint.get("completion_marker_used", False),
                          "occlusion_checked": True, "frame_viewports": frame_viewports,
+                         **({"frame_observations": checkpoint["frame_observations"],
+                             "end_observations": end_observations} if "frame_observations" in checkpoint else {}),
                          "frame_files": frame_files, "products": products,
                          "geometry": {"logical_size": list(self.geometry[0]), "physical_size": list(self.geometry[1]), "viewport_physical": list(self.viewport)},
                          "diagnostics": str(self.attempt)}
@@ -2256,6 +2349,10 @@ class AnswerCapture:
             if product_paths:
                 metadata["products"]["image_paths"] = product_paths
                 metadata["products"]["horizontal"]["image_paths"] = horizontal_paths
+            if "batch_id" in self.engine.state:
+                # The batch verifies these files together with the dispatch
+                # evidence before saving the result or retiring checkpoints.
+                return metadata
             verify_capture_images(
                 metadata,
                 debug,
@@ -2263,25 +2360,37 @@ class AnswerCapture:
                 match_overlap_fn=match_overlap,
                 match_product_overlap_fn=match_product_overlap,
             )
-            write_json(self.attempt / "capture.json", metadata)
+            self.record_verified(metadata)
             self.engine.state.pop("products_resume", None)
             self.engine.state.pop("body_resume", None)
             self.engine.state.pop("capture_objective", None)
             self.engine.state.pop("conservative_scroll", None)
             self.engine.commit_layouts()
             self.engine.save()
-            self.engine.log("answer_capture_complete", frames=len(frames), seams=len(metadata["seams"]), images=paths)
             return metadata
         except Exception as error:
-            try:
-                if self._last is not None:
-                    self._save("failure", self._last)
-                write_json(self.attempt / "failure.json", {"error": str(error), "type": type(error).__name__})
-            except Exception as diagnostic_error:
-                self.engine.log("capture_diagnostic_failed", error=str(diagnostic_error))
-            self.engine.log("answer_capture_failed", error=str(error), diagnostics=str(self.attempt))
-            if isinstance(error, CaptureError) and self._last is not None:
-                uncertain = bool(self.engine.state.get("inflight") or self.engine.state.get("exploration", {}).get("dispatched"))
-                self.engine._request("capture.review", "根据缺失证据恢复本题采集；可重新识别页面角色、等待后resume或使用有记录的recover，完整性证据仍须通过原检查", self._last, (),
-                                     str(error), uncertain_action=uncertain)
+            self.review_failure(error)
             raise
+
+    def record_verified(self, metadata):
+        write_json(self.attempt / "capture.json", metadata)
+        self.engine.log("answer_capture_complete", frames=metadata["frame_count"],
+                        seams=len(metadata["seams"]), images=metadata["image_paths"])
+
+    def review_failure(self, error):
+        """Retain the same last observation for capture and delivery failures."""
+        diagnostic = None
+        try:
+            if self._last is not None:
+                self._save("failure", self._last)
+            if isinstance(error, SeamError) and getattr(error, "pair", None):
+                diagnostic = error.pair.save(error, self.attempt, self.engine.state)
+            write_json(self.attempt / "failure.json", {"error": str(error), "type": type(error).__name__,
+                                                      **({"seam": diagnostic} if diagnostic else {})})
+        except Exception as diagnostic_error:
+            self.engine.log("capture_diagnostic_failed", error=str(diagnostic_error))
+        self.engine.log("answer_capture_failed", error=str(error), diagnostics=str(self.attempt))
+        if isinstance(error, CaptureError) and self._last is not None:
+            uncertain = bool(self.engine.state.get("inflight") or self.engine.state.get("exploration", {}).get("dispatched"))
+            self.engine._request("capture.review", "根据缺失证据恢复本题采集；可重新识别页面角色、等待后resume或使用有记录的recover，完整性证据仍须通过原检查", self._last, (),
+                                 str(error), uncertain_action=uncertain, seam=diagnostic)

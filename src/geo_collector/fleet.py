@@ -6,6 +6,7 @@ from pathlib import Path
 import subprocess
 import sys
 import time
+import uuid
 
 from .screen import (
     resolve_capture_screen_mode,
@@ -398,6 +399,7 @@ def run_fleet(args, *, spawn=None) -> dict:
     fleet_dir = _create_fleet_directory(args.output)
     state = {
         "fleet_version": 1,
+        "batch_id": uuid.uuid4().hex,
         "status": "running",
         "created_at": time.time(),
         "adb": adb_path,
@@ -430,6 +432,7 @@ def run_fleet(args, *, spawn=None) -> dict:
             scrcpy_path=scrcpy_bin,
             window=window,
         )
+        cmd.extend(["--fleet-source", str(fleet_dir / FLEET_FILE)])
         worker_specs.append({
             "mode": "run",
             "shard": shard,
@@ -456,6 +459,27 @@ def run_fleet(args, *, spawn=None) -> dict:
     }
 
 
+def _worker_checkpoint(fleet_dir, state, shard, row):
+    """A parent may die before collecting its workers' paths. Recover only a unique match."""
+    output = fleet_dir / "devices" / safe_serial_slug(shard["serial"])
+    if row.get("run_directory"):
+        directory = Path(row["run_directory"]).resolve()
+    else:
+        matches = list(output.glob("*/调试产物/run.json"))
+        if len(matches) != 1:
+            raise ValueError("无法唯一确定分片原断点，不能新建批次重发")
+        directory = matches[0].parents[1].resolve()
+    file = directory / "调试产物" / "run.json"
+    if not file.is_file() or directory.parent != output.resolve():
+        raise ValueError("原分片断点不存在或已移出设备目录，拒绝重新派发")
+    sub = read_json(file)
+    if (sub.get("serial") != shard["serial"] or sub.get("entries") != shard["entries"]
+            or sub.get("questions") != shard["questions"]
+            or (sub.get("batch_id") and state.get("batch_id") and sub["batch_id"] != state["batch_id"])):
+        raise ValueError("分片断点与原批次、设备或题目不匹配")
+    return directory
+
+
 def resume_fleet(args, fleet_directory: Path, *, spawn=None) -> dict:
     """Resume only unfinished device batches inside an existing fleet directory."""
     from .cli import verify_run
@@ -472,33 +496,24 @@ def resume_fleet(args, fleet_directory: Path, *, spawn=None) -> dict:
         raise ValueError("fleet.json 中没有可恢复的设备分片")
 
     adb_path = args.adb or state.get("adb")
-    questions_file = Path(state["questions_file"]) if state.get("questions_file") else None
     completed_rows: dict[str, dict] = {}
-    pending_shards: list[tuple[dict, Path | None, Path]] = []
+    pending_shards: list[tuple[dict, Path, Path]] = []
 
     for shard in shards:
         serial = shard["serial"]
         prev = existing_by_serial.get(serial, {})
-        run_dir_str = prev.get("run_directory")
-        run_dir = Path(run_dir_str).resolve() if isinstance(run_dir_str, str) and run_dir_str else None
-        if run_dir and (run_dir / "调试产物" / "run.json").is_file():
-            check = verify_run(run_dir)
-            if check.get("complete") is True:
-                completed_rows[serial] = {
-                    **prev,
-                    "serial": serial,
-                    "status": "skipped_complete",
-                    "exit_code": 0,
-                    "run_directory": str(run_dir),
-                    "captured": check.get("captured", prev.get("captured", 0)),
-                    "entry_not_found": check.get("entry_not_found", prev.get("entry_not_found", 0)),
-                    "tasks": check.get("tasks", prev.get("tasks", 0)),
-                }
-                continue
-        slug = safe_serial_slug(serial)
-        device_output = fleet_dir / "devices" / slug
-        device_output.mkdir(parents=True, exist_ok=True)
-        pending_shards.append((shard, run_dir if (run_dir and (run_dir / "调试产物" / "run.json").is_file()) else None, device_output))
+        run_dir = _worker_checkpoint(fleet_dir, state, shard, prev)
+        check = verify_run(run_dir)
+        if check.get("complete") is True:
+            completed_rows[serial] = {
+                **prev, "serial": serial, "status": "skipped_complete", "exit_code": 0,
+                "run_directory": str(run_dir),
+                "captured": check.get("captured", prev.get("captured", 0)),
+                "entry_not_found": check.get("entry_not_found", prev.get("entry_not_found", 0)),
+                "tasks": check.get("tasks", prev.get("tasks", 0)),
+            }
+            continue
+        pending_shards.append((shard, run_dir, run_dir.parent))
 
     if not pending_shards:
         rows = [completed_rows[shard["serial"]] for shard in shards]
@@ -530,16 +545,14 @@ def resume_fleet(args, fleet_directory: Path, *, spawn=None) -> dict:
 
     worker_specs = []
     for (shard, run_dir, device_output), window in zip(pending_shards, windows):
-        mode = "resume" if run_dir is not None else "run"
+        mode = "resume"
         cmd = _build_worker_command(
             args,
             mode=mode,
             shard=shard,
             rule_root=rule_root,
             adb_path=adb_path,
-            device_output=device_output if mode == "run" else None,
             run_directory=run_dir,
-            questions_file=questions_file if mode == "run" else None,
             scrcpy_path=scrcpy_bin,
             window=window,
         )
@@ -587,14 +600,9 @@ def retry_failed_fleet(args, fleet_directory: Path, *, spawn=None) -> dict:
     for shard in shards:
         serial = shard["serial"]
         row = by_serial.get(serial, {"serial": serial, "status": "unknown"})
-        run_dir_str = row.get("run_directory")
-        run_dir = Path(run_dir_str) if isinstance(run_dir_str, str) and run_dir_str else None
-        run_json = run_dir / "调试产物" / "run.json" if run_dir else None
-        has_failed = False
-        if run_json and run_json.is_file():
-            sub = read_json(run_json)
-            has_failed = any(t.get("status") == "failed" for t in sub.get("tasks", []))
-        if has_failed and run_dir is not None:
+        run_dir = _worker_checkpoint(fleet_dir, state, shard, row)
+        sub = read_json(run_dir / "调试产物" / "run.json")
+        if any(t.get("status") == "failed" for t in sub.get("tasks", [])):
             retry_shards.append((shard, run_dir, run_dir.parent))
         else:
             untouched_rows[serial] = row
@@ -679,6 +687,7 @@ def status_fleet(fleet_directory: Path) -> dict:
     devices_summary: list[dict] = []
     shard_etas: list[float] = []
     total = done = captured = entry_not_found = pending = failed = needs_repair = agent_requests = 0
+    host_interventions = user_assists = 0
     for shard in state.get("shards", []):
         serial = shard["serial"]
         row = by_serial.get(serial, {})
@@ -694,6 +703,8 @@ def status_fleet(fleet_directory: Path) -> dict:
             failed += sub["failed"]
             needs_repair += sub["needs_repair"]
             agent_requests += sub["agent_requests"]
+            host_interventions += sub.get("host_interventions", 0)
+            user_assists += sub.get("user_assists", 0)
             if isinstance(sub.get("eta_minutes"), (int, float)):
                 shard_etas.append(float(sub["eta_minutes"]))
             devices_summary.append({
@@ -746,6 +757,8 @@ def status_fleet(fleet_directory: Path) -> dict:
         "failed": failed,
         "needs_repair": needs_repair,
         "agent_requests": agent_requests,
+        "host_interventions": host_interventions,
+        "user_assists": user_assists,
         "devices": devices_summary,
     }
 

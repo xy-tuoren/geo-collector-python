@@ -23,8 +23,8 @@ _WHITESPACE_RE = re.compile(r"\s+")
 _NORM_DEDUPE_RE = re.compile(r"[\s·・\.…\-—_:：,，。!！?？()（）\[\]【】]+")
 _CLOCK_RE = re.compile(r"^\d{1,2}:\d{2}(?:\s+.*)?$")
 _NUMBERED_CITATION_RE = re.compile(r"^(\d{1,2})\s*[.、．]\s*(.*)$")
-_CITATION_HEADER_RE = re.compile(r"^参考(?:了)?\s*\d+\s*篇.*|^参考(?:资料|来源|文献)(?:\s*[（(]\d+[)）])?$|^引用来源(?:\s*\d+)?$|^搜索全网\s*\d+\s*篇资料$")
-_CITATION_COUNT_RE = re.compile(r"(?:参考(?:了)?\s*(\d+)\s*篇(?:[^0-9]+(\d+)\s*篇)?|参考(?:资料|来源|文献)\s*[（(](\d+)[)）]|引用来源\s*(\d+))")
+_CITATION_HEADER_RE = re.compile(r"^参考(?:了)?\s*\d+\s*篇.*|^参考(?:资料|来源|文献)(?:\s*[（(]\d+[)）])?$|^引用来源(?:\s*\d+)?$|^搜索全网\s*\d+\s*篇资料$|^搜索网页\s*\d+\s*条$")
+_CITATION_COUNT_RE = re.compile(r"(?:参考(?:了)?\s*(\d+)\s*篇(?:[^0-9]+(\d+)\s*篇)?|参考(?:资料|来源|文献)\s*[（(](\d+)[)）]|引用来源\s*(\d+)|搜索网页\s*(\d+)\s*条)")
 _PRODUCT_HEADING_RE = re.compile(r"^(?:参考|推荐|全部)药品(?:\s*[（(]?[0-9]+(?:种|个|款)[)）]?)?$")
 _PRODUCT_CTA_RE = re.compile(r"^(?:去?购买|药物指南|查看说明书|查看全部药品|全部药品|更多药品)$")
 _TAG_RE = re.compile(r"^(?:医保[甲乙丙]类|原研药|国家基药|处方药|非处方药|OTC|权威论著|指南|药监局|人卫社|科普)$", re.I)
@@ -36,9 +36,24 @@ _CHROME_EXACT = {
     "千问",
     "豆包",
     "Kimi",
+    "元宝",
+    "腾讯元宝",
+    "内容由AI生成，注意核实",
+    "源",
+    "已处理",
+    "AI创作",
+    "AI录音笔",
+    "使用AI功能，得积分兑好礼",
     "文心助手",
     "百度文心助手",
     "文心健康管家",
+    "工作",
+    "新对话",
+    "自动模式",
+    "更多技能",
+    "放心写",
+    "面试辅导",
+    "Hi，我是文心",
     "内容由AI生成",
     "内容由 AI 生成",
     "尽管问，带图也行",
@@ -134,6 +149,14 @@ _CHROME_PREFIXES = (
 )
 _CITATION_TAG_RE = re.compile(r"^(?:人卫社|药监局|权威论著|临床指南|指南|科普|期刊|共识|百科|医学文献|说明书|药品说明书)$")
 _FOLLOWUP_PROMPT_RE = re.compile(r"^以上来自小荷医典问答")
+_CITATION_DETAIL_STEP_RE = re.compile(r"citation-detail-(\d+)(?:-(bottom))?$")
+_DETAIL_DISCLAIMER_RE = re.compile(r"^AI生成[，,\s]*仅供参考$")
+_DETAIL_FOOTER_BTN_RE = re.compile(r"^(?:查看资料原文|查看原文|以上资料由相关企业上传)$")
+_DETAIL_UPLOAD_END_RE = re.compile(r"[·・\.\s]*上传$")
+_DETAIL_META_START_RE = re.compile(
+    r"^(?:指南共识|医学文献|权威论著|专家共识|临床指南|药品说明书|说明书|"
+    r"发布机构[:：]|发布期刊[:：]|发布时间[:：]|出版社[:：]|作者[:：]|内容摘要[:：]?)$"
+)
 
 
 def normalize_question(text: str) -> str:
@@ -773,9 +796,10 @@ def _extract_citations(
                     continue
                 title = normalize_question(children[0].get("text") or "")
                 tag = normalize_question(children[1].get("text") or "") if len(children) >= 2 else ""
-                key = _norm_dedupe(title)
-                if not key:
+                title_norm = _norm_dedupe(title)
+                if not title_norm:
                     continue
+                key = f"{_norm_dedupe(tag)}|{title_norm}" if tag else title_norm
                 existing = kimi_by_key.get(key)
                 if existing is None:
                     item = {"index": len(kimi_items) + 1, "title": title, "tag": tag}
@@ -789,11 +813,152 @@ def _extract_citations(
         if kimi_items:
             return kimi_items
 
+    # 0b) Native Yuanbao '引用来源 N' bottom sheet cards ([source, title, snippet]).
+    is_yuanbao_sheet = (
+        isinstance(citation_sheet_meta, dict) and citation_sheet_meta.get("method") == "yuanbao_reference_sheet"
+    ) or any(
+        "citation-sheet" in str(obs.get("_step_name") or "") and obs.get("package") == "com.tencent.hunyuan.app.chat"
+        for obs in citation_steps
+    )
+    if is_yuanbao_sheet:
+        yb_items: list[dict[str, Any]] = []
+        yb_by_key: dict[str, dict[str, Any]] = {}
+        for obs in citation_steps:
+            if "citation-sheet" not in str(obs.get("_step_name") or ""):
+                continue
+            lw_obs, lh_obs = obs.get("logical_size") or obs.get("physical_size") or [1080, 2400]
+            pkg_nodes = [
+                n for n in obs.get("nodes", [])
+                if n.get("package") in ("", None, obs.get("package"))
+                and isinstance(n.get("bounds"), list) and len(n["bounds"]) == 4
+            ]
+            list_candidates = [
+                n["bounds"] for n in pkg_nodes
+                if n.get("scrollable") and n["bounds"][2] - n["bounds"][0] >= lw_obs * 0.70
+                and n["bounds"][3] >= lh_obs * 0.80
+            ]
+            list_box = min(list_candidates, key=lambda b: b[1]) if list_candidates else [0, int(lh_obs * 0.12), lw_obs, lh_obs]
+            raw_cards = [
+                n["bounds"] for n in pkg_nodes
+                if n.get("clickable")
+                and n["bounds"][0] >= list_box[0] - 8 and n["bounds"][2] <= list_box[2] + 8
+                and n["bounds"][1] >= list_box[1] - 4 and n["bounds"][3] <= list_box[3] + 4
+                and n["bounds"][2] - n["bounds"][0] >= lw_obs * 0.70
+                and lh_obs * 0.035 <= n["bounds"][3] - n["bounds"][1] <= lh_obs * 0.25
+            ]
+            inner_cards = sorted(
+                (
+                    rb for rb in raw_cards
+                    if not any(
+                        other != rb
+                        and rb[0] <= other[0] and rb[1] <= other[1]
+                        and rb[2] >= other[2] and rb[3] >= other[3]
+                        for other in raw_cards
+                    )
+                ),
+                key=lambda b: b[1],
+            )
+            text_nodes = [
+                n for n in pkg_nodes
+                if n.get("class_name") == "android.widget.TextView"
+                and normalize_question(n.get("text") or "")
+                and n["bounds"][1] >= list_box[1] - 4 and n["bounds"][3] <= list_box[3] + 4
+            ]
+            for rb in inner_cards:
+                children = sorted(
+                    (
+                        n for n in text_nodes
+                        if rb[0] - 4 <= n["bounds"][0] and n["bounds"][2] <= rb[2] + 4
+                        and rb[1] - 4 <= n["bounds"][1] and n["bounds"][3] <= rb[3] + 4
+                    ),
+                    key=lambda n: (n["bounds"][1], n["bounds"][0]),
+                )
+                if len(children) < 2:
+                    continue
+                tag = normalize_question(str(children[0].get("text") or "").replace("\ufffd", "·"))
+                title = normalize_question(children[1].get("text") or "")
+                snippet = normalize_question(children[2].get("text") or "") if len(children) >= 3 else ""
+                title_norm = _norm_dedupe(title)
+                if not title_norm:
+                    continue
+                key = f"{_norm_dedupe(tag)}|{title_norm}" if tag else title_norm
+                existing = yb_by_key.get(key)
+                if existing is None:
+                    item: dict[str, Any] = {"index": len(yb_items) + 1, "title": title, "tag": tag}
+                    if snippet:
+                        item["detail"] = snippet
+                    yb_by_key[key] = item
+                    yb_items.append(item)
+                else:
+                    if len(title) > len(existing["title"]) and existing["title"].endswith(("...", "…")):
+                        existing["title"] = title
+                    if tag and not existing["tag"]:
+                        existing["tag"] = tag
+                    if snippet and not existing.get("detail"):
+                        existing["detail"] = snippet
+        if yb_items:
+            return yb_items
+
+    # 0c) Native standalone Wenxin App '搜索网页N条' bottom sheet RecyclerView rows.
+    is_wenxin_sheet = (
+        isinstance(citation_sheet_meta, dict) and citation_sheet_meta.get("method") == "wenxin_reference_sheet"
+    ) or any(
+        "citation-sheet" in str(obs.get("_step_name") or "") and obs.get("package") == "com.baidu.newapp"
+        for obs in citation_steps
+    )
+    if is_wenxin_sheet:
+        wx_items: list[dict[str, Any]] = []
+        wx_by_key: dict[str, dict[str, Any]] = {}
+        for obs in citation_steps:
+            if "citation-sheet" not in str(obs.get("_step_name") or ""):
+                continue
+            lw_obs, lh_obs = obs.get("logical_size") or obs.get("physical_size") or [1080, 2400]
+            pkg_nodes = [
+                n for n in obs.get("nodes", [])
+                if n.get("package") in ("", None, obs.get("package"))
+                and isinstance(n.get("bounds"), list) and len(n["bounds"]) == 4
+            ]
+            rv_cands = [
+                n["bounds"] for n in pkg_nodes
+                if n.get("scrollable") and n["bounds"][2] - n["bounds"][0] >= lw_obs * 0.75
+                and n["bounds"][3] >= lh_obs * 0.80
+            ]
+            rv_box = min(rv_cands, key=lambda b: b[1]) if rv_cands else [0, int(lh_obs * 0.30), lw_obs, lh_obs]
+            text_nodes = sorted(
+                (
+                    n for n in pkg_nodes
+                    if n.get("class_name") == "android.widget.TextView"
+                    and normalize_question(n.get("text") or "")
+                    and n["bounds"][0] >= rv_box[0] + lw_obs * 0.04
+                    and n["bounds"][1] >= rv_box[1] - 4
+                    and n["bounds"][3] <= rv_box[3] + 4
+                ),
+                key=lambda n: n["bounds"][1],
+            )
+            for tn in text_nodes:
+                title = normalize_question(tn.get("text") or "")
+                if not title or _CITATION_HEADER_RE.match(title) or _is_chrome(title):
+                    continue
+                key = _norm_dedupe(title)
+                if not key:
+                    continue
+                existing = wx_by_key.get(key)
+                if existing is None:
+                    item = {"index": len(wx_items) + 1, "title": title, "tag": ""}
+                    wx_by_key[key] = item
+                    wx_items.append(item)
+                elif len(title) > len(existing["title"]) and existing["title"].endswith(("...", "…")):
+                    existing["title"] = title
+        if wx_items:
+            return wx_items
+
     # 1) Parse numbered citations from citation steps + first 3 body frames (for multi-screen inline lists).
     scan_obs = list(citation_steps) + body_steps[:3]
     for obs in scan_obs:
         step_name = str(obs.get("_step_name") or "")
         if "citation-detail" in step_name:
+            if step_name.endswith(("-bottom", "-error", "-timeout")):
+                continue
             ocr_lines = [
                 normalize_question(item.get("text") or "")
                 for item in (obs.get("texts") or [])
@@ -937,15 +1102,271 @@ def _extract_citations(
     if result and detail_titles:
         for detail in detail_titles:
             dn = _norm_dedupe(detail["title"])
-            for item in result:
-                tn = _norm_dedupe(item["title"])
-                if dn and tn and (dn in tn or tn in dn):
-                    if item["title"].endswith(("...", "…")) and len(detail["title"]) >= 3:
-                        item["title"] = detail["title"]
-                    if detail["meta"]:
-                        item["detail"] = detail["meta"]
-                    break
+            if not dn:
+                continue
+            target_item = next((it for it in result if _norm_dedupe(it["title"]) == dn), None)
+            if target_item is None:
+                target_item = next(
+                    (it for it in result if (tn := _norm_dedupe(it["title"])) and (dn in tn or tn in dn)),
+                    None,
+                )
+            if target_item is not None:
+                if target_item["title"].endswith(("...", "…")) and len(detail["title"]) >= 3:
+                    target_item["title"] = detail["title"]
+                if detail["meta"] and not target_item.get("detail"):
+                    target_item["detail"] = detail["meta"]
     return result
+
+
+def _join_wrapped_fragment(lines: list[str]) -> str:
+    merged = ""
+    for seg in lines:
+        part = seg.strip()
+        if not part:
+            continue
+        if merged and re.search(r"[A-Za-z0-9]$", merged) and re.match(r"^[A-Za-z0-9]", part):
+            merged += " " + part
+        else:
+            merged += part
+    return merged
+
+
+def _detail_obs_lines(obs: dict[str, Any] | None) -> list[str]:
+    if not isinstance(obs, dict):
+        return []
+    raw_texts = obs.get("texts") or []
+    ordered: list[str] = []
+    if raw_texts:
+        has_bounds = all(isinstance(it.get("bounds"), list) and len(it["bounds"]) == 4 for it in raw_texts)
+        items = (
+            sorted(raw_texts, key=lambda x: (x["bounds"][1], x["bounds"][0]))
+            if has_bounds
+            else list(raw_texts)
+        )
+        ordered = [str(it.get("text") or "") for it in items]
+    else:
+        ordered = [it["text"] for it in _xml_leaf_text_nodes(obs)]
+    lines: list[str] = []
+    for raw in ordered:
+        txt = normalize_question(raw)
+        if not txt:
+            continue
+        if (
+            _DETAIL_DISCLAIMER_RE.match(txt)
+            or _DETAIL_FOOTER_BTN_RE.match(txt)
+            or _DETAIL_UPLOAD_END_RE.search(txt)
+            or not _is_chrome(txt)
+        ):
+            lines.append(txt)
+    return lines
+
+
+def _parse_citation_detail_attribution(lines: list[str]) -> tuple[list[str], int | None, int | None, int | None]:
+    """Locate wrapped enterprise upload attribution lines in a citation detail frame.
+
+    Returns (companies, disclaimer_idx, attr_start_idx, attr_end_idx).
+    """
+    disc_idx: int | None = None
+    for i, line in enumerate(lines):
+        if _DETAIL_DISCLAIMER_RE.match(line):
+            disc_idx = i
+
+    if disc_idx is not None:
+        end_idx = len(lines)
+        for j in range(disc_idx + 1, len(lines)):
+            if _DETAIL_FOOTER_BTN_RE.match(lines[j]):
+                end_idx = j
+                break
+        attr_slice = lines[disc_idx + 1 : end_idx]
+        if attr_slice:
+            joined = _join_wrapped_fragment(attr_slice)
+            if _DETAIL_UPLOAD_END_RE.search(joined) or "|" in joined or "｜" in joined:
+                cleaned = _DETAIL_UPLOAD_END_RE.sub("", joined).strip(" ·・|｜")
+                companies = [c.strip() for c in re.split(r"[|｜]+", cleaned) if c.strip()]
+                if companies:
+                    return companies, disc_idx, disc_idx + 1, end_idx
+
+    # Fallback when the disclaimer line wasn't OCR'd: anchor on the last non-button '...上传' line.
+    up_idx: int | None = None
+    for i in range(len(lines) - 1, -1, -1):
+        if _DETAIL_FOOTER_BTN_RE.match(lines[i]):
+            continue
+        if _DETAIL_UPLOAD_END_RE.search(lines[i]):
+            up_idx = i
+            break
+    if up_idx is not None:
+        start_idx = up_idx
+        while start_idx > 0 and (up_idx - start_idx) < 4:
+            prev = lines[start_idx - 1]
+            curr = lines[start_idx]
+            if (
+                _DETAIL_DISCLAIMER_RE.match(prev)
+                or _DETAIL_FOOTER_BTN_RE.match(prev)
+                or _DETAIL_META_START_RE.match(prev)
+                or prev.endswith(("。", "！", "？", "；", "："))
+                or prev.startswith(("●", "•"))
+            ):
+                break
+            if (
+                curr.startswith(("·", "・", "上传"))
+                or "|" in prev
+                or "｜" in prev
+                or re.search(r"(?:有限公司|药业|制药|医药|集团|股份)", prev)
+            ):
+                start_idx -= 1
+            else:
+                break
+        joined = _join_wrapped_fragment(lines[start_idx : up_idx + 1])
+        cleaned = _DETAIL_UPLOAD_END_RE.sub("", joined).strip(" ·・|｜")
+        companies = [c.strip() for c in re.split(r"[|｜]+", cleaned) if c.strip()]
+        if companies:
+            return companies, disc_idx, start_idx, up_idx + 1
+
+    return [], disc_idx, None, None
+
+
+def _rewrite_attribution_lines(
+    lines: list[str],
+    companies: list[str],
+    attr_start: int | None,
+    attr_end: int | None,
+) -> list[str]:
+    if not companies or attr_start is None or attr_end is None:
+        return list(lines)
+    canonical = f"{' | '.join(companies)}·上传"
+    return list(lines[:attr_start]) + [canonical] + list(lines[attr_end:])
+
+
+def _extract_citation_details(
+    citation_steps: list[dict[str, Any]],
+    answer: dict[str, Any] | None = None,
+) -> list[dict[str, Any]]:
+    """Extract opened citation detail pages (including scrolled bottom enterprise attributions)."""
+    grouped: dict[int, dict[str, dict[str, Any]]] = {}
+    for obs in citation_steps:
+        step_name = str(obs.get("_step_name") or "")
+        m = _CITATION_DETAIL_STEP_RE.search(step_name)
+        if not m:
+            continue
+        idx = int(m.group(1))
+        slot = "bottom" if m.group(2) == "bottom" else "top"
+        grouped.setdefault(idx, {})[slot] = obs
+
+    meta_by_idx: dict[int, dict[str, Any]] = {}
+    ans_cd = answer.get("citation_details") if isinstance(answer, dict) else None
+    raw_items = ans_cd.get("items") if isinstance(ans_cd, dict) else (ans_cd if isinstance(ans_cd, list) else [])
+    for item in raw_items or []:
+        if isinstance(item, dict) and item.get("index") is not None:
+            try:
+                meta_by_idx[int(item["index"])] = item
+            except (TypeError, ValueError):
+                pass
+
+    indices = sorted(set(grouped) | set(meta_by_idx))
+    details: list[dict[str, Any]] = []
+    for idx in indices:
+        obs_pair = grouped.get(idx) or {}
+        meta = meta_by_idx.get(idx) or {}
+        top_lines = _detail_obs_lines(obs_pair.get("top"))
+        bottom_lines = _detail_obs_lines(obs_pair.get("bottom"))
+        if not top_lines and not bottom_lines and not meta:
+            continue
+
+        companies: list[str] = []
+        disc_idx: int | None = None
+        attr_start: int | None = None
+        attr_end: int | None = None
+        attr_in_bottom = False
+
+        if bottom_lines:
+            companies, disc_idx, attr_start, attr_end = _parse_citation_detail_attribution(bottom_lines)
+            if companies or disc_idx is not None:
+                attr_in_bottom = True
+        if not companies and top_lines:
+            top_c, top_disc, top_s, top_e = _parse_citation_detail_attribution(top_lines)
+            if top_c:
+                companies, disc_idx, attr_start, attr_end = top_c, top_disc, top_s, top_e
+                attr_in_bottom = False
+            elif disc_idx is None and top_disc is not None:
+                disc_idx = top_disc
+
+        top_clean = (
+            _rewrite_attribution_lines(top_lines, companies, attr_start, attr_end)
+            if (companies and not attr_in_bottom)
+            else list(top_lines)
+        )
+        bottom_clean = (
+            _rewrite_attribution_lines(bottom_lines, companies, attr_start, attr_end)
+            if (companies and attr_in_bottom)
+            else list(bottom_lines)
+        )
+
+        # Title: prefer answer metadata; otherwise join leading title lines before tag/meta rows.
+        title = normalize_question(meta.get("detail_title") or meta.get("list_title") or "")
+        if not title and top_clean:
+            title_parts: list[str] = []
+            for line in top_clean[:4]:
+                if (
+                    _DETAIL_META_START_RE.match(line)
+                    or _DETAIL_DISCLAIMER_RE.match(line)
+                    or _DETAIL_FOOTER_BTN_RE.match(line)
+                ):
+                    break
+                title_parts.append(line)
+            title = _join_wrapped_fragment(title_parts) if title_parts else top_clean[0]
+
+        # Footer: keep bottom attribution block intact so downstream checks need zero extra OCR.
+        tail_source = bottom_clean if bottom_clean else top_clean
+        if tail_source:
+            if disc_idx is not None and (attr_in_bottom == bool(bottom_clean)) and disc_idx < len(tail_source):
+                footer_lines = tail_source[disc_idx:]
+            elif attr_start is not None and (attr_in_bottom == bool(bottom_clean)) and attr_start < len(tail_source):
+                footer_lines = tail_source[attr_start:]
+            else:
+                footer_lines = tail_source[-6:]
+            footer = "\n".join(footer_lines)
+        else:
+            footer = ""
+
+        # Merged full text: deduplicate scrolled overlap while preserving the unbroken footer line at the end.
+        merged_lines: list[str] = []
+        seen_norms: set[str] = set()
+        for line in top_clean:
+            if bottom_clean and _DETAIL_FOOTER_BTN_RE.match(line):
+                continue
+            merged_lines.append(line)
+            norm = _norm_dedupe(line)
+            if norm:
+                seen_norms.add(norm)
+        for line in bottom_clean:
+            is_footer_line = bool(
+                _DETAIL_DISCLAIMER_RE.match(line)
+                or _DETAIL_FOOTER_BTN_RE.match(line)
+                or _DETAIL_UPLOAD_END_RE.search(line)
+            )
+            norm = _norm_dedupe(line)
+            if not is_footer_line and norm and norm in seen_norms:
+                continue
+            merged_lines.append(line)
+            if norm:
+                seen_norms.add(norm)
+
+        img_paths = [
+            str(p)
+            for p in (meta.get("image_path"), meta.get("bottom_image_path"))
+            if p
+        ]
+        details.append({
+            "index": idx,
+            "title": title,
+            "company": " | ".join(companies),
+            "companies": companies,
+            "footer": footer,
+            "detail_text": "\n".join(merged_lines),
+            "scrolled_to_bottom": bool(meta.get("scrolled_to_bottom")) if "scrolled_to_bottom" in meta else bool(bottom_lines),
+            "image_paths": img_paths,
+        })
+    return details
 
 
 def _extract_body_text(
@@ -956,6 +1377,8 @@ def _extract_body_text(
     seams: list[dict[str, Any]],
     citations: list[dict[str, Any]] | None = None,
     inline_cards: list[dict[str, Any]] | None = None,
+    answer_start: dict[str, Any] | None = None,
+    has_citation_sheet: bool = False,
 ) -> tuple[str, str]:
     """Extract clean deduplicated answer body text. Returns (text, source)."""
     norm_q = _norm_dedupe(question)
@@ -985,6 +1408,54 @@ def _extract_body_text(
         if len(best_text) >= 15:
             cleaned_lines = [line.strip() for line in best_text.splitlines() if line.strip()]
             return "\n".join(cleaned_lines), "xml"
+
+    # Special fast path for Tencent Yuanbao: full answer sits in one or a few native TextViews above the action toolbar.
+    if entry == "yuanbao":
+        yb_blocks: list[str] = []
+        yb_seen: set[str] = set()
+        yb_toolbar_descs = {"重新生成本次模型回答", "复制本次模型回答", "分享与模型的对话", "朗读该模型回答"}
+        for i, obs in enumerate(body_steps):
+            vp = frame_viewports[min(i, len(frame_viewports) - 1)].get("viewport_physical") if frame_viewports else None
+            lw_obs, lh_obs = obs.get("logical_size") or [1080, 2400]
+            pw_obs, ph_obs = obs.get("physical_size") or [lw_obs, lh_obs]
+            sx, sy = pw_obs / max(lw_obs, 1), ph_obs / max(lh_obs, 1)
+            toolbar_cutoff_y: float | None = None
+            for node in obs.get("nodes") or []:
+                desc = str(node.get("description") or "").strip()
+                if desc in yb_toolbar_descs and node.get("clickable"):
+                    nb = node.get("bounds")
+                    if isinstance(nb, list) and len(nb) == 4:
+                        py1 = nb[1] * sy
+                        if vp is None or vp[1] <= py1 <= vp[3] + 20:
+                            toolbar_cutoff_y = min(toolbar_cutoff_y, py1) if toolbar_cutoff_y is not None else py1
+            for node in obs.get("nodes") or []:
+                if node.get("package") not in ("", None, "com.tencent.hunyuan.app.chat"):
+                    continue
+                if node.get("class_name") != "android.widget.TextView":
+                    continue
+                nb = node.get("bounds")
+                if not isinstance(nb, list) or len(nb) != 4:
+                    continue
+                py1, py2 = nb[1] * sy, nb[3] * sy
+                if vp is not None and (py2 <= vp[1] or py1 >= vp[3]):
+                    continue
+                if toolbar_cutoff_y is not None and py1 >= toolbar_cutoff_y:
+                    continue
+                raw = _ZERO_WIDTH_RE.sub("", str(node.get("text") or "")).strip()
+                if not raw or _is_chrome(raw) or _CLOCK_RE.match(raw) or _CITATION_HEADER_RE.match(raw):
+                    continue
+                if re.match(r"^(?:已处理|已深度思考|思考过程|正在搜索资料)$", raw):
+                    continue
+                norm = _norm_dedupe(raw)
+                if not norm or norm == norm_q or norm in yb_seen or norm in cite_tag_norms:
+                    continue
+                yb_seen.add(norm)
+                cleaned_lines = [line.strip() for line in raw.splitlines() if line.strip()]
+                if cleaned_lines:
+                    yb_blocks.append("\n".join(cleaned_lines))
+        yb_text = "\n".join(yb_blocks).strip()
+        if len(yb_text) >= 15:
+            return yb_text, "xml"
 
     # Generic XML path (Xiaohe, Toutiao, Qianwen, etc.).
     xml_lines: list[str] = []
@@ -1073,10 +1544,21 @@ def _extract_body_text(
             (it["bounds"][1] for it in items if _CITATION_HEADER_RE.match(normalize_question(it.get("text") or ""))),
             None,
         )
+        question_bubble_bottom: float | None = None
+        if (
+            frame_idx == 0
+            and isinstance(answer_start, dict)
+            and isinstance(answer_start.get("bounds"), list)
+            and len(answer_start["bounds"]) == 4
+            and "bubble" in str(answer_start.get("method") or "")
+        ):
+            question_bubble_bottom = float(answer_start["bounds"][3])
         for item in items:
             tb = item["bounds"]
             cy = (tb[1] + tb[3]) / 2
             if cy < y_min or cy > y_max:
+                continue
+            if question_bubble_bottom is not None and cy <= question_bubble_bottom:
                 continue
             if frame_idx > 0 and vp and tb[1] < vp[1] - 4:
                 # Drop lines severely clipped across the top viewport edge on scrolled frames.
@@ -1098,9 +1580,14 @@ def _extract_body_text(
             norm = _norm_dedupe(txt)
             if not norm or norm == norm_q:
                 continue
-            if norm in cite_norms or (cite_norms and any(cn and len(cn) >= 6 and (norm in cn or cn in norm) for cn in cite_norms)):
+            if not has_citation_sheet and (
+                norm in cite_norms
+                or (cite_norms and any(cn and len(cn) >= 6 and (norm in cn or cn in norm) for cn in cite_norms))
+            ):
                 continue
             if item.get("confidence", 1.0) < 0.72 and len(norm) <= 10:
+                continue
+            if entry == "wenxin" and len(norm) <= 1:
                 continue
             if norm in recent_norms[-18:]:
                 continue
@@ -1159,6 +1646,7 @@ def extract_task(
         "citations_expanded": bool(answer.get("citations_expanded")) if isinstance(answer, dict) else False,
         "citations_count": 0,
         "citations": [],
+        "citation_details": [],
         "answer_source": "none",
         "answer_char_count": 0,
         "answer_text": "",
@@ -1203,9 +1691,52 @@ def extract_task(
         body_steps,
         citation_sheet_meta=answer.get("citation_sheet") if isinstance(answer.get("citation_sheet"), dict) else None,
     )
+    citation_details = _extract_citation_details(citation_steps, answer)
+    if citations and citation_details:
+        used_cd: set[int] = set()
+        for cit in citations:
+            cit_title = str(cit.get("title") or "")
+            if "药品说明书" in cit_title or cit.get("tag") in {"药监局", "说明书", "药品说明书"}:
+                continue
+            tn = _norm_dedupe(cit_title)
+            matched_cd: dict[str, Any] | None = None
+            for cd in citation_details:
+                if cd["index"] in used_cd:
+                    continue
+                dn = _norm_dedupe(cd.get("title") or "")
+                if tn and dn and tn == dn:
+                    matched_cd = cd
+                    break
+            if matched_cd is None:
+                for cd in citation_details:
+                    if cd["index"] in used_cd or cd["index"] != cit.get("index"):
+                        continue
+                    dn = _norm_dedupe(cd.get("title") or "")
+                    if tn and dn and (tn in dn or dn in tn):
+                        matched_cd = cd
+                        break
+            if matched_cd is None:
+                for cd in citation_details:
+                    if cd["index"] in used_cd:
+                        continue
+                    dn = _norm_dedupe(cd.get("title") or "")
+                    if tn and dn and (tn in dn or dn in tn):
+                        matched_cd = cd
+                        break
+            if matched_cd is not None:
+                used_cd.add(matched_cd["index"])
+                cd_title = str(matched_cd.get("title") or "")
+                if cd_title and (
+                    cit_title.endswith(("...", "…"))
+                    or (tn and tn in _norm_dedupe(cd_title) and len(cd_title) > len(cit_title))
+                ):
+                    cit["title"] = cd_title
+                if matched_cd.get("company"):
+                    cit["company"] = matched_cd["company"]
     record["citations"] = citations
-    record["citations_count"] = len(citations)
-    if citations and not record["citations_found"]:
+    record["citation_details"] = citation_details
+    record["citations_count"] = max(len(citations), len(citation_details))
+    if (citations or citation_details) and not record["citations_found"]:
         record["citations_found"] = True
 
     # 2) Drug cards (drawer > inline > passive heading check) — extract before body text so inline shop cards can be separated cleanly.
@@ -1218,7 +1749,15 @@ def extract_task(
     frame_viewports = answer.get("frame_viewports") or []
     seams = answer.get("seams") or []
     answer_text, answer_source = _extract_body_text(
-        entry, question, body_steps, frame_viewports, seams, citations=citations, inline_cards=inline_cards
+        entry,
+        question,
+        body_steps,
+        frame_viewports,
+        seams,
+        citations=citations,
+        inline_cards=inline_cards,
+        answer_start=answer.get("answer_start") if isinstance(answer, dict) else None,
+        has_citation_sheet=bool(isinstance(answer, dict) and answer.get("citation_sheet")),
     )
     record["answer_text"] = answer_text
     record["answer_source"] = answer_source
@@ -1258,6 +1797,7 @@ CSV_COLUMNS = [
     "citations_found",
     "citations_count",
     "citations_summary",
+    "citation_companies",
     "answer_source",
     "answer_char_count",
     "answer_text",
@@ -1281,6 +1821,12 @@ def _write_exports(records: list[dict[str, Any]], output_dir: Path) -> tuple[Pat
         for rec in records:
             cards = rec.get("product_cards") or []
             cites = rec.get("citations") or []
+            cdetails = rec.get("citation_details") or []
+            companies_flat: list[str] = []
+            for cd in cdetails:
+                for comp in cd.get("companies") or []:
+                    if comp and comp not in companies_flat:
+                        companies_flat.append(comp)
             writer.writerow({
                 "unique_key": rec["unique_key"],
                 "category": rec["category"],
@@ -1298,6 +1844,7 @@ def _write_exports(records: list[dict[str, Any]], output_dir: Path) -> tuple[Pat
                 "citations_found": rec["citations_found"],
                 "citations_count": rec["citations_count"],
                 "citations_summary": " | ".join(f"{c['index']}.{c['title']}" for c in cites),
+                "citation_companies": " | ".join(companies_flat),
                 "answer_source": rec["answer_source"],
                 "answer_char_count": rec["answer_char_count"],
                 "answer_text": rec["answer_text"],

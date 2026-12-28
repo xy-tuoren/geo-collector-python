@@ -126,6 +126,25 @@ def _toolbar_nodes(y=1968, with_citation=True):
     return out
 
 
+def test_kimi_exhausted_quota_is_not_treated_as_a_queue_or_a_retry_button():
+    items = _header_nodes(in_chat=True) + [
+        _knode(desc="重新发送", bounds=(77, 403, 143, 469)),
+        _knode(text="测试问题", bounds=(210, 350, 995, 450)),
+        _knode(text="额度已用尽 去升级", cls="android.widget.TextView", bounds=(44, 546, 1036, 618)),
+    ] + _composer_nodes()
+    scene = _make_obs(items)
+    with pytest.raises(CaptureError, match="额度已用尽"):
+        kimi.completion_check(scene, answer_viewport(scene), False)
+    request = {"step": "capture.review", "package": KIMI_PKG, "reason": "Kimi提示当前排队人数过多"}
+    frozen = {"package": KIMI_PKG, "nodes": items}
+    diagnosis = classify_failure(request, frozen)
+    assert diagnosis["failure_class"] == "quota_exhausted"
+    assert "auto_retry_candidate" not in diagnosis
+    assert classify_failure(request, frozen, uncertain=True)["failure_class"] == "uncertain_action"
+    frozen["nodes"] = [n for n in items if n.get("description") != "重新发送"]
+    assert classify_failure(request, frozen)["failure_class"] != "quota_exhausted"
+
+
 def _make_obs(nodes, image=None, texts=None, size=(1080, 2400)):
     img = image if image is not None else Image.new("RGB", size, "white")
     return Observation(_png_bytes(img), "<hierarchy/>", KIMI_PKG, f"{KIMI_PKG}.MainActivity", size, size, "3.2.1", nodes, texts or [])

@@ -14,6 +14,32 @@ class CaptureError(ValueError):
     """The supplied frames cannot establish a safe capture."""
 
 
+SEAM_MESSAGES = {
+    "weak_bands": "No matching overlap supported by multiple informative content bands",
+    "pixel_mismatch": "Candidate overlap failed original-pixel verification",
+    "ambiguous": "Multiple distinct overlaps match; refusing to crop ambiguous content",
+    "medicine_anchors": "Medicine overlap lacks two independent unique content anchors",
+}
+
+
+class SeamError(CaptureError):
+    """A failed overlap proof. Never accept a suggested shift as a fallback."""
+
+    def __init__(self, code, **details):
+        self.code = code
+        self.details = details
+        super().__init__(SEAM_MESSAGES[code])
+
+
+def seam_code(request):
+    if request.get("step") != "capture.review":
+        return None
+    if isinstance(request.get("seam"), dict):
+        code = request["seam"].get("code")
+        return code if code in SEAM_MESSAGES else None
+    return next((code for code, message in SEAM_MESSAGES.items() if request.get("reason") == message), None)
+
+
 @lru_cache(maxsize=16)
 def _image(png: bytes) -> Image.Image:
     # Read-only shared images; sixteen frames bound memory while reusing PNG decoding.
@@ -37,7 +63,8 @@ def image_size(png: bytes) -> tuple[int, int]:
     return _image(png).size
 
 
-def crop(png: bytes, bounds) -> bytes:
+def crop_image(png: bytes, bounds) -> Image.Image:
+    """Return a detached RGB crop for pixel checks without a PNG round trip."""
     image = _image(png)
     if len(bounds) != 4 or any(not isinstance(value, (int, float)) or not isfinite(value) for value in bounds):
         raise CaptureError("Crop bounds must contain four finite physical coordinates")
@@ -48,70 +75,95 @@ def crop(png: bytes, bounds) -> bytes:
     box = max(0, floor(left)), max(0, floor(top)), min(image.width, ceil(right)), min(image.height, ceil(bottom))
     if box[2] <= box[0] or box[3] <= box[1]:
         raise CaptureError("Crop bounds lie outside the image")
-    return _png(image.crop(box))
+    return image.crop(box)
 
 
-def _rgb_array(frame: bytes | np.ndarray) -> np.ndarray:
+def crop(png: bytes, bounds) -> bytes:
+    return _png(crop_image(png, bounds))
+
+
+def same_pixels(first: Image.Image, second: Image.Image) -> bool:
+    """Compare decoded pixels and their geometry, independent of PNG metadata."""
+    return first.mode == second.mode and first.size == second.size and first.tobytes() == second.tobytes()
+
+
+Frame = bytes | np.ndarray | Image.Image
+
+
+def _rgb_array(frame: Frame) -> np.ndarray:
     if isinstance(frame, np.ndarray):
         if frame.ndim != 3 or frame.shape[2] != 3:
             raise CaptureError("Probe frame must be HxWx3 RGB")
-        return frame
+        return frame if frame.dtype == np.uint8 else frame.astype(np.int16, copy=False)
+    if isinstance(frame, Image.Image):
+        if frame.mode != "RGB":
+            raise CaptureError("Probe image must be RGB")
+        return np.asarray(frame)
     return np.asarray(_image(frame), dtype=np.uint8)
 
 
-def stable(a: bytes | np.ndarray, b: bytes | np.ndarray, threshold: float = 2.0, *, bounds=None) -> bool:
+def _stability_pair(a, b, bounds):
+    try:
+        first, second = _rgb_array(a), _rgb_array(b)
+    except CaptureError:
+        if isinstance(a, np.ndarray) or isinstance(b, np.ndarray):
+            return None
+        raise
+    if first.shape != second.shape:
+        return None
+    if bounds is None:
+        return first, second
+    height, width = first.shape[:2]
+    left, top, right, bottom = (floor(v) if i < 2 else ceil(v) for i, v in enumerate(bounds))
+    if not (0 <= left < right <= width and 0 <= top < bottom <= height):
+        raise CaptureError("Stability region lies outside the image")
+    return first[top:bottom, left:right], second[top:bottom, left:right]
+
+
+def _quiet_strips(first, second, threshold, changed_fraction):
+    # Do not average away a line of moving text on an otherwise blank screen.
+    # Work one strip at a time and stop as soon as one disqualifies the pair.
+    if np.array_equal(first, second):
+        return True
+    for a, b in zip(np.array_split(first, 8), np.array_split(second, 8)):
+        if not a.size:
+            continue
+        delta = np.subtract(a, b, dtype=np.int16)
+        np.abs(delta, out=delta)
+        if delta.mean() > threshold:
+            return False
+        # Mean channel difference > 18 iff the sum of RGB differences > 54.
+        changed = delta[:, :, 0] + delta[:, :, 1] + delta[:, :, 2] > 54
+        if np.count_nonzero(changed) / changed.size > changed_fraction:
+            return False
+    return True
+
+
+def stable(a: Frame, b: Frame, threshold: float = 2.0, *, bounds=None) -> bool:
     if not isfinite(threshold) or threshold < 0:
         raise CaptureError("Stability threshold must be finite and nonnegative")
-    if isinstance(a, np.ndarray) or isinstance(b, np.ndarray):
-        try:
-            first_arr, second_arr = _rgb_array(a), _rgb_array(b)
-        except CaptureError:
-            return False
-        if first_arr.shape != second_arr.shape:
-            return False
-        height, width = first_arr.shape[:2]
-        if bounds is not None:
-            box = tuple(floor(v) if i < 2 else ceil(v) for i, v in enumerate(bounds))
-            if not (0 <= box[0] < box[2] <= width and 0 <= box[1] < box[3] <= height):
-                raise CaptureError("Stability region lies outside the image")
-            first_arr = first_arr[box[1]:box[3], box[0]:box[2]]
-            second_arr = second_arr[box[1]:box[3], box[0]:box[2]]
-        difference = np.abs(first_arr.astype(np.int16) - second_arr.astype(np.int16)).mean(axis=2)
-    else:
-        first, second = _image(a), _image(b)
-        if first.size != second.size:
-            return False
-        if bounds is not None:
-            box = tuple(floor(v) if i < 2 else ceil(v) for i, v in enumerate(bounds))
-            if not (0 <= box[0] < box[2] <= first.width and 0 <= box[1] < box[3] <= first.height):
-                raise CaptureError("Stability region lies outside the image")
-            first, second = first.crop(box), second.crop(box)
-        difference = np.abs(np.asarray(first, dtype=np.int16) - np.asarray(second, dtype=np.int16)).mean(axis=2)
-    # Check strips separately so a short paragraph moving on a mostly blank
-    # screen cannot disappear into a whole-image average.
-    return all(float(strip.mean()) <= threshold and float((strip > 18).mean()) <= 0.008
-               for strip in np.array_split(difference, 8, axis=0) if strip.size)
+    pair = _stability_pair(a, b, bounds)
+    return pair is not None and _quiet_strips(*pair, threshold, .008)
 
 
-def stable_with_jitter(a: bytes, b: bytes, max_jitter: int = 3, threshold: float = 0.8) -> bool:
-    """Return True if two same-size PNG crops match within +/-max_jitter vertical WebView subpixel bounce."""
-    if stable(a, b):
+def stable_with_jitter(a: Frame, b: Frame, max_jitter: int = 3, threshold: float = 0.8, *, bounds=None) -> bool:
+    """Compare the same viewport allowing only bounded vertical WebView bounce."""
+    if not isfinite(threshold) or threshold < 0:
+        raise CaptureError("Stability threshold must be finite and nonnegative")
+    pair = _stability_pair(a, b, bounds)
+    if pair is None:
+        return False
+    first, second = pair
+    if _quiet_strips(first, second, 2.0, .008):
         return True
-    if max_jitter <= 0:
+    if max_jitter <= 0 or len(first) <= max_jitter * 4:
         return False
-    first, second = _image(a), _image(b)
-    if first.size != second.size or first.height <= max_jitter * 4:
-        return False
-    arr_a = np.asarray(first, dtype=np.int16)
-    arr_b = np.asarray(second, dtype=np.int16)
     for dy in range(-max_jitter, max_jitter + 1):
         if dy == 0:
             continue
-        slice_a = arr_a[dy:] if dy > 0 else arr_a[:dy]
-        slice_b = arr_b[:-dy] if dy > 0 else arr_b[-dy:]
-        diff = np.abs(slice_a - slice_b).mean(axis=2)
-        if all(float(strip.mean()) <= threshold and float((strip > 18).mean()) <= 0.004
-               for strip in np.array_split(diff, 8, axis=0) if strip.size):
+        slice_a = first[dy:] if dy > 0 else first[:dy]
+        slice_b = second[:-dy] if dy > 0 else second[-dy:]
+        if _quiet_strips(slice_a, slice_b, threshold, .004):
             return True
     return False
 
@@ -139,6 +191,26 @@ def _overlap_errors(previous: np.ndarray, current: np.ndarray, overlaps: np.ndar
     return error, informative
 
 
+def _unique_anchor_at(array, patch, rows, channels, expected):
+    """Discard impossible alignments, then test the entire RGB strip at every survivor."""
+    # A single channel exceeding 18 rules out a match. Sampling only rejects
+    # positions, so even a blank sample cannot manufacture a unique anchor.
+    height = len(patch)
+    offsets = np.arange(len(array) - height + 1)
+    samples = array.reshape(len(array), -1)[offsets[:, None] + rows, channels]
+    reference = patch.reshape(height, -1)[rows, channels]
+    possible = np.all(np.abs(samples.astype(np.int16) - reference) <= 18, axis=1)
+    found = False
+    for y in np.flatnonzero(possible):
+        difference = np.abs(array[y:y + height].astype(np.int16) - patch)
+        if difference.max() <= 18 and float(difference.mean()) <= 2:
+            if abs(y - expected) > 2:
+                return False
+            if y == expected:
+                found = True
+    return found
+
+
 def _unique_content_anchors(first: Image.Image, second: Image.Image, overlap: int) -> list[dict]:
     """Find two disjoint original-pixel strips unique in both whole frames.
 
@@ -147,10 +219,7 @@ def _unique_content_anchors(first: Image.Image, second: Image.Image, overlap: in
     strip in that shorter match also occurs elsewhere in both frames. Unique
     image/text content may establish it without trusting gesture distance.
     """
-    import cv2
-
     arrays = [np.asarray(image) for image in (first, second)]
-    grays = [cv2.cvtColor(array, cv2.COLOR_RGB2GRAY) for array in arrays]
     height = max(48, round(min(first.height, second.height) * .10))
     shift = first.height - overlap
     anchors = []
@@ -162,23 +231,16 @@ def _unique_content_anchors(first: Image.Image, second: Image.Image, overlap: in
         patch = arrays[1][offset:offset + height]
         if float(patch.std()) < 20:
             continue
-        gray_patch = grays[1][offset:offset + height]
+        # Sample contrasts along the scroll axis so fixed vertical borders
+        # cannot monopolize every dark and bright sample.
+        step = max(1, height // 32)
+        samples = patch.reshape(height, -1)[::step]
+        contrast = samples - samples.mean(axis=0, dtype=np.float32)
+        rows = np.tile(np.arange(0, height, step), 2)
+        channels = np.concatenate((contrast.argmin(axis=1), contrast.argmax(axis=1)))
         patch16 = patch.astype(np.int16)
-        unique = True
-        for array, gray, expected in zip(arrays, grays, (shift + offset, offset)):
-            # If every channel diff <= 18 and RGB mean diff <= 2, grayscale
-            # mean-square diff is bounded by 36; filter in 1-channel gray with
-            # margin, then verify every candidate in exact original RGB.
-            errors = cv2.matchTemplate(gray, gray_patch, cv2.TM_SQDIFF).ravel() / gray_patch.size
-            positions = []
-            for y in np.flatnonzero(errors <= 40.0):
-                difference = np.abs(array[y:y + height].astype(np.int16) - patch16)
-                if difference.max() <= 18 and float(difference.mean()) <= 2:
-                    positions.append(int(y))
-            if expected not in positions or any(abs(y - expected) > 2 for y in positions):
-                unique = False
-                break
-        if unique:
+        if all(_unique_anchor_at(array, patch16, rows, channels, expected)
+               for array, expected in zip(arrays, (shift + offset, offset))):
             anchors.append({"previous": [0, shift + offset, first.width, shift + offset + height],
                             "current": [0, offset, second.width, offset + height]})
             last_end = offset + height
@@ -281,7 +343,7 @@ def _match_overlap_images(first: Image.Image, second: Image.Image, expected_shif
                 if len(tried) >= 3:
                     break
     if not eligible.any():
-        raise CaptureError("No matching overlap supported by multiple informative content bands")
+        raise SeamError("weak_bands", minimum_overlap=minimum, maximum_overlap=maximum)
     ranked = np.sort(np.where(information, errors, np.inf), axis=0)[:2].mean(axis=0)
     distance_hint = np.abs(first.height - overlaps - expected_shift) if expected_shift is not None else np.zeros_like(overlaps)
     order = np.lexsort((distance_hint, np.where(eligible, ranked, np.inf)))
@@ -324,7 +386,7 @@ def _match_overlap_images(first: Image.Image, second: Image.Image, expected_shif
                 continue
             verified.append((float(np.mean(sorted(band_errors)[:2])), overlap))
     if not verified:
-        raise CaptureError("Candidate overlap failed original-pixel verification")
+        raise SeamError("pixel_mismatch", candidate_overlaps=candidates)
     verified.sort()
     best_error, best_overlap = verified[0]
     tolerance = max(3, round(minimum * 0.05))
@@ -336,7 +398,7 @@ def _match_overlap_images(first: Image.Image, second: Image.Image, expected_shif
                 if error <= best_error + 0.005 and (evidence := _unique_content_anchors(first, second, overlap)):
                     resolved.append((error, overlap, evidence))
         if len(resolved) != 1:
-            raise CaptureError("Multiple distinct overlaps match; refusing to crop ambiguous content")
+            raise SeamError("ambiguous", candidate_overlaps=[overlap for _, overlap in verified])
         best_error, best_overlap, anchors = resolved[0]
     result = {"overlap": best_overlap, "shift": first.height - best_overlap, "score": max(0.0, 1.0 - best_error ** 0.5), "verified": True}
     if anchors:
@@ -360,13 +422,18 @@ def match_overlap(previous: bytes, current: bytes, expected_shift: float | None 
 
 def match_product_overlap(previous: bytes, current: bytes, expected_shift: float | None = None) -> dict:
     """Verify medicine seams using unique pixels rather than common card footers."""
-    result = match_overlap(previous, current, expected_shift, unique_content=True)
+    return _match_product_overlap_images(_image(previous), _image(current), expected_shift)
+
+
+def _match_product_overlap_images(first: Image.Image, second: Image.Image, expected_shift=None) -> dict:
+    """Apply the same medicine evidence requirements on either scrolling axis."""
+    result = _match_overlap_images(first, second, expected_shift, unique_content=True)
     if not result.get("unique_content_anchors"):
-        anchors = _unique_content_anchors(_image(previous), _image(current), result["overlap"])
+        anchors = _unique_content_anchors(first, second, result["overlap"])
         if not anchors:
             # A changed image may invalidate the long candidate and leave only
             # a repeated footer. A single remaining candidate is not proof.
-            raise CaptureError("Medicine overlap lacks two independent unique content anchors")
+            raise SeamError("medicine_anchors", candidate_overlaps=[result["overlap"]])
         result["unique_content_anchors"] = anchors
     return result
 

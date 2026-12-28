@@ -40,6 +40,17 @@ def write_json(file: Path, value, *, fsync: bool = True):
             if fsync:
                 os.fsync(stream.fileno())
         os.replace(temporary, file)
+        if fsync and hasattr(os, "O_DIRECTORY"):
+            # A durable file alone does not guarantee persistence of the rename.
+            directory = os.open(file.parent, os.O_DIRECTORY | os.O_RDONLY)
+            try:
+                try:
+                    os.fsync(directory)
+                except OSError as error:
+                    if error.errno not in {errno.EINVAL, errno.ENOTSUP}:
+                        raise
+            finally:
+                os.close(directory)
     finally:
         temporary.unlink(missing_ok=True)
 

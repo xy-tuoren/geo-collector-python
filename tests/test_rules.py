@@ -98,8 +98,50 @@ def test_obfuscated_id_and_full_width_container_fall_back_to_unique_visual_templ
     assert is_obfuscated_id("com.ss.android.ugc.aweme:id/sgk")
     assert is_obfuscated_id("com.ss.android.ugc.aweme:id/2vk")
     assert is_obfuscated_id("com.ss.android.ugc.aweme:id/nl=")
+    assert is_obfuscated_id("com.baidu.newapp:id/obfuscated")
     assert not is_obfuscated_id("com.ss.android.ugc.aweme:id/et_search_kw")
     assert not is_obfuscated_id("android:id/content")
+
+    # Placeholder :id/obfuscated must not collapse distinct UI_LABELS screens in page_guard/prune_route.
+    from geo_collector.goals import page_guard, prune_route
+
+    home_obs = Observation(
+        b"", "<hierarchy/>", "com.baidu.newapp", "com.baidu.newapp.home.MainActivity",
+        (1080, 2400), (1080, 2400), "5.25.0.10",
+        nodes=[
+            {"package": "com.baidu.newapp", "resource_id": "com.baidu.newapp:id/obfuscated",
+             "text": "对话", "description": "", "bounds": [380, 130, 468, 189]},
+            {"package": "com.baidu.newapp", "resource_id": "com.baidu.newapp:id/obfuscated",
+             "text": "工作", "description": "", "bounds": [540, 108, 755, 212]},
+        ],
+        texts=[],
+    )
+    sidebar_obs = Observation(
+        b"", "<hierarchy/>", "com.baidu.newapp", "com.baidu.newapp.home.MainActivity",
+        (1080, 2400), (1080, 2400), "5.25.0.10",
+        nodes=[
+            {"package": "com.baidu.newapp", "resource_id": "com.baidu.newapp:id/obfuscated",
+             "text": "新建对话", "description": "", "bounds": [202, 305, 378, 364]},
+        ],
+        texts=[],
+    )
+    new_obs = Observation(
+        b"", "<hierarchy/>", "com.baidu.newapp", "com.baidu.newapp.home.MainActivity",
+        (1080, 2400), (1080, 2400), "5.25.0.10",
+        nodes=[
+            {"package": "com.baidu.newapp", "resource_id": "com.baidu.newapp:id/obfuscated",
+             "text": "新对话", "description": "", "bounds": [464, 128, 605, 192]},
+        ],
+        texts=[],
+    )
+    g_home, g_side, g_new = page_guard(home_obs), page_guard(sidebar_obs), page_guard(new_obs)
+    assert g_home["anchors"] and g_side["anchors"] and g_new["anchors"]
+    assert g_home != g_side and g_side != g_new
+    route = [
+        {"action": {"type": "tap", "target": {"kind": "template", "file": "ham.png", "screen_size": [1080, 2400], "point": [40.0, 40.0], "region": [0, 0, 0.2, 0.2]}}, "before": g_home, "after": g_side},
+        {"action": {"type": "tap", "target": {"kind": "node", "attr": "text", "value": "新建对话"}}, "before": g_side, "after": g_new},
+    ]
+    assert len(prune_route(route)) == 2
 
     image = Image.new("RGB", (1080, 2400), "white")
     draw = ImageDraw.Draw(image)

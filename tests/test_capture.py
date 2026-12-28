@@ -327,6 +327,53 @@ def test_seam_failure_preserves_debug_and_never_publishes_partial_answer(tmp_pat
     assert list((tmp_path / "debug").glob("**/*seam-recapture/screen.png"))
 
 
+def test_verify_replays_the_original_question_crops_and_real_end_probes(tmp_path):
+    from copy import deepcopy
+    from geo_collector.capture_verify import verify_capture_images
+    from geo_collector.storage import read_json
+
+    phone = FakeDevice(references=False)
+    capture, _ = fast_capture(phone)
+    debug, out = tmp_path / "debug", tmp_path / "delivery"
+    result = capture.run(phone.question, phone.package, out, debug)
+    assert len(result["frame_observations"]) == result["frame_count"]
+    assert len(result["end_observations"]) == 2
+    verify_capture_images(result, debug, out)
+    for fault in ("wrong_question", "wrong_frame", "other_attempt", "no_probe", "reused_probe",
+                  "reversed_probes", "last_frame_as_probe", "nonfinite_swipe", "shortened_crop"):
+        bad = deepcopy(result)
+        if fault == "wrong_question":
+            bad["question"] = "Another question"
+        elif fault == "wrong_frame":
+            bad["frame_observations"][1] = bad["frame_observations"][0]
+        elif fault == "other_attempt":
+            source = Path(bad["frame_files"][1])
+            other = debug / "capture-another" / source.name
+            other.parent.mkdir()
+            other.write_bytes(source.read_bytes())
+            bad["frame_files"][1] = str(other)
+        elif fault == "no_probe":
+            bad["end_observations"].pop()
+        elif fault == "reused_probe":
+            bad["end_observations"][1] = bad["end_observations"][0]
+        elif fault == "reversed_probes":
+            bad["end_observations"].reverse()
+        elif fault == "last_frame_as_probe":
+            bad["end_observations"][0]["observation"] = bad["frame_observations"][-1]
+        elif fault == "nonfinite_swipe":
+            bad["end_observations"][0]["distance"] = float("nan")
+        elif fault == "shortened_crop":
+            bad["frame_viewports"][0]["viewport_physical"][1] += 20
+        with pytest.raises(CaptureError):
+            verify_capture_images(bad, debug, out)
+    first = Path(result["frame_observations"][0]) / "observation.json"
+    original = read_json(first)
+    original["texts"] = []
+    write_json(first, original)
+    with pytest.raises(CaptureError):
+        verify_capture_images(result, debug, out)
+
+
 @pytest.mark.parametrize("scale,logical_scale", [(1, 1), (2, 1.5)])
 def test_drawer_expansion_uses_panel_edge_not_title_text(scale, logical_scale):
     from dataclasses import replace
@@ -977,7 +1024,7 @@ def test_settled_frame_checks_ocr_only_miniapp_brand_before_rejecting_the_page(b
     else:
         with pytest.raises(CaptureError, match="不是小程序页面"):
             capture._settled(initial)
-    assert phone.recognitions > 0
+    assert phone.recognitions == 1
     assert not phone.swipes and not engine.calls
 
 

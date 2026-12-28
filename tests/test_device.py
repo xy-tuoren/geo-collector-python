@@ -192,6 +192,38 @@ def test_transient_toast_hierarchy_retries_only_observation(connected, recovers)
     assert len(dumps) == 3 and fake.calls == []
 
 
+@pytest.mark.parametrize("case", ["ok", "duplicate", "draft", "moved", "interrupted", "foreign"])
+def test_targeted_native_input_is_bound_to_the_original_editor_and_never_falls_back(connected, monkeypatch, case):
+    device, fake, _, _ = connected
+    editor = dict(package=PACKAGE, class_name="android.widget.EditText", resource_id=PACKAGE + ":id/input_text",
+                  enabled=True, focused=False, text="发消息...", bounds=(40, 1300, 600, 1450))
+
+    def select(self, **kwargs):
+        # Android focuses the editor before writing, changing the text hint and focus.
+        # The selector must remain valid across this transition.
+        assert kwargs == dict(packageName=PACKAGE, className="android.widget.EditText",
+                              resourceId=PACKAGE + ":id/input_text", enabled=True)
+
+        def write(text):
+            self.calls.append(("set_text", text))
+            if case == "interrupted":
+                raise RuntimeError("lost acknowledgement")
+
+        info = {"text": "第三方草稿" if case == "draft" else "发消息...", "focused": False,
+                "bounds": dict(left=40, top=1200 if case == "moved" else 1300, right=600, bottom=1450)}
+        return SimpleNamespace(count=2 if case == "duplicate" else 1, info=info, set_text=write)
+
+    monkeypatch.setattr(FakeU2, "__call__", select, raising=False)
+    if case == "foreign":
+        fake.package = "another.app"
+    if case == "ok":
+        device.input_editor("原题", expected_package=PACKAGE, editor=editor)
+    else:
+        with pytest.raises(DeviceError):
+            device.input_editor("原题", expected_package=PACKAGE, editor=editor)
+    assert fake.calls == ([("set_text", "原题")] if case in {"ok", "interrupted"} else [])
+
+
 def test_actions_use_u2_only_and_restore_ime_without_replaying_uncertain_input(connected):
     device, fake, commands, _ = connected
     device.observe()
@@ -207,6 +239,23 @@ def test_actions_use_u2_only_and_restore_ime_without_replaying_uncertain_input(c
     assert fake.ime == "original.ime/Keyboard"
     assert len([call for call in fake.calls if call[0] == "send_keys"]) == 2
     assert all("input" not in command for command in commands)
+
+
+def test_input_text_clear_preclears_edittext_via_accessibility_before_send_keys(connected, monkeypatch):
+    device, fake, _, _ = connected
+
+    class FakeField:
+        exists = True
+
+        def set_text(self, value):
+            fake.calls.append(("a11y_set_text", value))
+
+    monkeypatch.setattr(FakeU2, "__call__", lambda self, **kwargs: FakeField(), raising=False)
+    device.input_text("口腔溃疡用什么药好得快？", PACKAGE, clear=True)
+    assert ("a11y_set_text", "") in fake.calls
+    assert fake.calls.index(("a11y_set_text", "")) < next(
+        i for i, c in enumerate(fake.calls) if c[0] == "send_keys"
+    )
 
 
 @pytest.mark.parametrize("problem", ["wrong_app", "locked", "keyguard", "unknown_lock", "screen_off", "rotation", "split", "missing_package"])
@@ -343,6 +392,25 @@ def test_multi_slot_ocr_cache_reuses_alternating_frames(connected):
     assert obs_a1.texts == obs_a2.texts and obs_b1.texts == obs_a1.texts
 
 
+def test_status_bar_ocr_reuse_is_bound_to_physical_dimensions_and_origin(connected):
+    from dataclasses import replace
+
+    device, _, _, _ = connected
+    source = device.observe()
+    calls = []
+    device._ocr = lambda data, **kw: (calls.append(1), SimpleNamespace(txts=None))[1]
+
+    # All three white bodies have the same number of bytes. They do not
+    # place OCR text at the same physical coordinates.
+    for width, height, top in ((720, 1600, 60), (700, 1640, 56), (700, 1650, 66)):
+        size = width, height
+        status = {"package": "com.android.systemui", "bounds": (0, 0, width, top)}
+        scene = replace(source, png=png(size), logical_size=size, physical_size=size, nodes=[status])
+        device.recognize(scene)
+        device.recognize(scene)
+    assert len(calls) == 3
+
+
 def test_compound_state_and_fast_guard_skip_redundant_screencap(connected):
     device, fake, commands, frames = connected
     shell_calls = []
@@ -376,6 +444,90 @@ def test_compound_state_and_fast_guard_skip_redundant_screencap(connected):
     assert len(shell_calls) == before_shells + 1
     assert commands == []
     assert fake.calls[-1] == ("click", 360, 400)
+
+
+def _shade(region, visible=True):
+    return ("\n  Window #1 Window{31 u0 NotificationShade}:\n"
+            "    mAttrs={(0,0)(fillxfill) ty=NOTIFICATION_SHADE}\n"
+            f"    touchable region=SkRegion({region})\n    isVisible={str(visible).lower()}")
+
+
+def test_notification_arriving_between_observation_and_tap_cannot_take_the_tap(connected):
+    device, fake, _, _ = connected
+    device.observe()
+    fake.window_extra = _shade("(0,0,720,82)(20,82,700,306)")
+    with pytest.raises(DeviceError, match="通知"):
+        device.tap((480, 155), PACKAGE)
+    assert not fake.calls
+    fake.window_extra = _shade("(0,0,720,82)(338,82,382,101)")
+    device.tap((480, 155), PACKAGE)
+    fake.window_extra = _shade("(0,0,720,306)", visible=False)
+    device.tap((480, 155), PACKAGE)
+    assert fake.calls == [("click", 480, 155)] * 2
+
+
+def test_notification_covered_observation_waits_before_collecting_pixels(connected, monkeypatch):
+    device, fake, _, _ = connected
+    fake.window_extra = _shade("(0,0,720,80)(20,80,700,320)")
+    waits = []
+    def clear_after_wait(delay):
+        waits.append(delay)
+        fake.window_extra = ""
+    monkeypatch.setattr(module.time, "sleep", clear_after_wait)
+    assert device.observe().package == PACKAGE
+    assert waits and not fake.calls
+
+
+def test_banner_detected_in_hierarchy_after_window_check_is_not_captured(connected, monkeypatch):
+    device, fake, commands, _ = connected
+    banner = ('<node package="com.android.systemui" resource-id="com.android.systemui:id/expandableNotificationRow" '
+              'bounds="[30,104][692,310]" clickable="true" />')
+    fake.xml = xml().replace("</hierarchy>", banner + "</hierarchy>")
+    commands.clear()
+    monkeypatch.setattr(module.time, "sleep", lambda _: setattr(fake, "xml", xml()))
+    actual = device.observe()
+    assert actual.xml == xml()
+    assert len(commands) == 1  # only the unobstructed screenshot
+    assert not fake.calls
+
+
+@pytest.mark.parametrize("change", ["none", "different_package", "other_pid", "late", "missing_pause",
+                                   "ambiguous", "no_clock", "wrong_return", "expired"])
+def test_notification_interception_requires_matching_android_events(connected, monkeypatch, change):
+    device, fake, _, _ = connected
+    now = 2000000000
+    monkeypatch.setattr(module.time, "time", lambda: now)
+    start = now - 20
+    # The phone is one second ahead of the host.
+    events = [
+        f"{start + 1}.310  425  571 I wm_pause_activity: [0,7,{PACKAGE}/.MainActivity,userLeaving,pause]",
+        f"{start + 1}.322  425  571 I notification_clicked: [0|com.other|62|null|4729,100,40,0,0,6]",
+        f"{start + 1}.331  425  571 I wm_set_resumed_activity: [0,com.other/.Open,reason]",
+    ]
+    if change == "different_package":
+        events[1] = events[1].replace("com.other", "com.other.similar")
+    if change == "other_pid":
+        events[1] = events[1].replace("425", "672")
+    if change == "late":
+        start -= 3
+    if change == "missing_pause":
+        events.pop(0)
+    if change == "ambiguous":
+        events.insert(1, events[1])
+    if change == "wrong_return":
+        events[-1] = events[-1].replace("com.other", "com.different")
+    if change == "expired":
+        start -= 7200
+    def shell(*args):
+        if args[0] == "pidof":
+            return "425"
+        if args[0] == "date":
+            return "unknown" if change == "no_clock" else str((now + 1) * 1000)
+        assert args[0] == "logcat" and "-d" in args and "events" in args
+        return "\n".join(events)
+    monkeypatch.setattr(device, "_shell", shell)
+    assert device.notification_intercepted(start, PACKAGE, "com.other") is (change == "none")
+    assert not fake.calls
 
 
 def test_launch_retries_transient_foreground_unavailable_before_guard(connected, monkeypatch):

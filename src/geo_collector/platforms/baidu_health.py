@@ -21,7 +21,7 @@ from .baidu_common import (
     reuse_foreground,
     tight_region,
 )
-from .common import exact, label_taps, nodes, tap
+from .common import confirm_chat_submission, exact, label_taps, nodes, tap
 
 
 ID = HEALTH_ID
@@ -601,18 +601,7 @@ def auto_scrolled_after_send(observation, task) -> bool:
 
 
 def confirm_submission(engine, task, observation):
-    """Read-only upward scroll when a fast/long answer pushed the question bubble off-screen."""
-    current = observation
-    lw, lh = current.logical_size
-    for step in range(4):
-        if sent(current, task):
-            return current
-        engine.device.swipe((lw * 0.72, lh * 0.28), (lw * 0.72, lh * 0.72), duration=0.32, expected_package=PACKAGE)
-        current = engine.observe()
-        if sent(current, task):
-            engine.log("baidu_health_submission_confirmed_by_scroll", scrolls=step + 1, replayed=False)
-            return current
-    return current
+    return confirm_chat_submission(engine, task, observation, ID, x=.72, top=.28, duration=.32)
 
 
 def can_enter_current(observation, task) -> bool:

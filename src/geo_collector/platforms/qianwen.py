@@ -9,7 +9,7 @@ import numpy as np
 
 from ..device import map_bounds
 from ..images import CaptureError, _image
-from .common import edit, exact, label_taps, nodes, tap
+from .common import confirm_chat_submission, edit, exact, label_taps, nodes, tap
 
 
 ID = "qianwen"
@@ -572,18 +572,7 @@ def auto_scrolled_after_send(observation, task) -> bool:
 
 
 def confirm_submission(engine, task, observation):
-    """Read-only upward scroll when a fast/long answer already pushed the question bubble off-screen."""
-    current = observation
-    lw, lh = current.logical_size
-    for step in range(4):
-        if sent(current, task):
-            return current
-        engine.device.swipe((lw * 0.78, lh * 0.25), (lw * 0.78, lh * 0.72), duration=0.35, expected_package=PACKAGE)
-        current = engine.observe()
-        if sent(current, task):
-            engine.log("qianwen_submission_confirmed_by_scroll", scrolls=step + 1, replayed=False)
-            return current
-    return current
+    return confirm_chat_submission(engine, task, observation, ID)
 
 
 def can_enter_current(observation, task) -> bool:

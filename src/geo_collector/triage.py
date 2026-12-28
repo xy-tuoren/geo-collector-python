@@ -9,8 +9,9 @@ from __future__ import annotations
 import re
 
 
+# Android profile screens often contain "author". Only authorization uses that prefix.
 _AUTH_ACTIVITY = re.compile(
-    r"(?:^|[.$_])(?:login|signin|auth|captcha|secverify|riskcontrol|accountlogin|passport)",
+    r"(?:^|[.$_])(?:login|signin|auth(?!or)|authori[sz]|captcha|secverify|riskcontrol|accountlogin|passport)",
     re.IGNORECASE,
 )
 _AUTH_UI = re.compile(
@@ -23,20 +24,59 @@ _AUTH_UI = re.compile(
     r"|^账号(?:异常|受限|已退出登录)$"
     r"|^滑动验证$"
 )
-_SYSTEM_PACKAGES = {
-    "com.android.systemui",
-    "com.miui.home",
-    "com.huawei.android.launcher",
-    "com.sec.android.app.launcher",
-    "com.oppo.launcher",
-    "com.bbk.launcher2",
-}
+_LOCK_UI = re.compile(r"keyguard|lockscreen|bouncer|输入锁屏密码|滑动解锁|绘制解锁图案", re.I)
 _TRANSIENT_ENV = re.compile(
     r"-10009|网络(?:错误|异常|不给力|连接失败|不可用)|加载失败|请稍后重试|暂无网络|服务器开小差|请求超时|连接超时"
     r"|和\s*Kimi\s*聊天的人太多了|订阅会员可进入优先队列|当前(?:排队|访问|使用)人数过多"
 )
 _RETRY_BUTTON = re.compile(r"^(?:点击|请|重新|刷新)?重试$|^重新加载$|^点击刷新$")
 _DETECTOR_HINT = re.compile(r"接缝|原图像素|药图|药品图片|初始首项|视口|布局容器|缺页|未通过完整性")
+
+
+def account_control(label):
+    return bool(_AUTH_UI.fullmatch(label))
+
+
+def _personal_signals(observation):
+    """Require a challenge, not an optional sign-in link or a word in a question."""
+    package, activity = observation.get("package"), observation.get("activity") or ""
+    if _AUTH_ACTIVITY.search(activity):
+        return [f"auth_activity:{activity.rsplit('.', 1)[-1]}"]
+    if package == "com.android.systemui" and _LOCK_UI.search(activity):
+        return ["system_lock"]
+    nodes = [n for n in observation.get("nodes", ()) if n.get("package") in (None, "", package)]
+    labels = {str(n.get(key) or "").strip() for n in nodes if not n.get("class_name", "").endswith("EditText")
+              for key in ("text", "description")}
+    # Never wake lazy OCR on normal runs. A saved OCR-only challenge is still useful.
+    if not nodes:
+        labels.update(line["text"].strip() for line in observation.get("texts", ()) if line.get("confidence", 0) >= .90)
+    challenge = sorted(label for label in labels if account_control(label)
+                       and (label == "请先登录" or "登录" not in label and label != "获取验证码"))
+    if not challenge and "获取验证码" in labels and any(account_control(s) and "登录" in s for s in labels):
+        challenge = ["获取验证码"]
+    return [f"auth_ui:{label}" for label in challenge[:4]]
+
+
+def personal_screen(scene):
+    """An active login/verification window can still expose the old chat tree."""
+    return bool(_personal_signals(scene if isinstance(scene, dict) else vars(scene)))
+
+
+def navigation_loading(scene, *, before=None):
+    if any(n.get("package") in ("", None, scene.package) and (
+        n.get("class_name", "").endswith("ProgressBar")
+        or re.fullmatch(r"(?:正在)?加载中[.。…]*", n.get("text") or n.get("description") or ""))
+        for n in scene.nodes):
+        return True
+    if before is None:
+        return False
+
+    def has_controls(frame):
+        return any(n.get("package") in ("", None, frame.package) and n.get("enabled", True)
+                   and (n.get("clickable") or n.get("class_name", "").endswith("EditText")) for n in frame.nodes)
+
+    # Some Android transitions keep the Activity and IDs but withdraw all controls.
+    return not has_controls(scene) and has_controls(before)
 
 
 def _short_labels(observation: dict, *, limit_len: int = 32) -> list[str]:
@@ -62,7 +102,7 @@ def _short_labels(observation: dict, *, limit_len: int = 32) -> list[str]:
 
 
 def classify_failure(request: dict, observation: dict, candidates: list[dict] | None = None, *, uncertain: bool = False) -> dict:
-    """Classify a paused scene into user_action_required, transient_env, detector_gap, or ui_drift."""
+    """Recommend diagnosis only. A diagnosis must never grant action permission."""
     step = str(request.get("step") or "")
     activity = str(observation.get("activity") or "")
     package = str(observation.get("package") or "")
@@ -73,26 +113,40 @@ def classify_failure(request: dict, observation: dict, candidates: list[dict] | 
 
     # 1. User-action-required blockers (login / captcha / risk-control / system lockscreen).
     auth_signals: list[str] = []
-    if expected_package and package and package != expected_package and package in _SYSTEM_PACKAGES:
-        auth_signals.append(f"system_foreground:{package}")
-    if activity and _AUTH_ACTIVITY.search(activity):
-        auth_signals.append(f"auth_activity:{activity.rsplit('.', 1)[-1]}")
-    for label in short_labels:
-        if len(label) <= 24 and _AUTH_UI.fullmatch(label):
-            auth_signals.append(f"auth_ui:{label}")
+    if package == "com.android.systemui" and any(_LOCK_UI.search(s) for s in [activity, *short_labels]):
+        auth_signals.append("system_lock")
+    elif expected_package and package and package != expected_package:
+        # A launcher or a different app's login page says nothing about the
+        # target account. Never recommend acting on the unrelated window.
+        pending = uncertain or request.get("uncertain_send") or request.get("uncertain_action")
+        return {"failure_class": "foreground_changed", "signals": ["foreground_mismatch"],
+                "reason": "前台应用与任务不符。先核对设备和原任务，禁止操作无关页面或重放动作",
+                "recommended_action": "resume_only" if pending else "verify_foreground", "skip_ai": True}
+    else:
+        auth_signals = _personal_signals(observation)
     if auth_signals:
         return {
             "failure_class": "user_action_required",
-            "reason": "检测到登录、验证码、风控或系统桌面/锁屏界面，需人工在手机处理后再恢复原批次",
+            "reason": "检测到登录、验证码、风控或锁屏。确认需要本人操作时只说明一次，等待回复后复核原任务",
             "recommended_action": "ask_user",
             "signals": auth_signals[:4],
             "skip_ai": True,
         }
 
+    if uncertain or request.get("uncertain_send") or request.get("uncertain_action"):
+        return {"failure_class": "uncertain_action", "recommended_action": "resume_only",
+                "reason": "操作结果未知，只读确认原目标，不能重放", "signals": [f"step:{step}"], "skip_ai": True}
+
     # 2. Transient environment / network errors / pending page loads.
     transient_signals: list[str] = []
     if step.endswith(".results_ready"):
         transient_signals.append("step:results_ready")
+    if step == "capture.review" and package == "com.moonshot.kimichat":
+        from .platforms.kimi import quota_exhausted
+        if quota_exhausted(observation.get("nodes") or []):
+            return {"failure_class": "quota_exhausted", "recommended_action": "preserve_failure",
+                    "reason": "Kimi 明确提示额度已用尽，保留失败记录，不重新发送或升级账号",
+                    "signals": ["quota_exhausted"], "skip_ai": True}
     if _TRANSIENT_ENV.search(reason):
         transient_signals.append(f"reason:{reason[:24]}")
     for label in short_labels:
@@ -102,7 +156,9 @@ def classify_failure(request: dict, observation: dict, candidates: list[dict] | 
             transient_signals.append(f"retry:{label}")
     if transient_signals:
         retry_candidate = None
-        if not request.get("readonly") and not uncertain and candidates:
+        can_retry = (not request.get("readonly") and not step.endswith(".results_ready")
+                     and "teach.explore" in request.get("allowed_resolutions", ["teach.explore"]))
+        if can_retry and candidates:
             for item in candidates:
                 label = str(item.get("label") or "").strip()
                 if label and len(label) <= 12 and _RETRY_BUTTON.fullmatch(label):
@@ -110,8 +166,9 @@ def classify_failure(request: dict, observation: dict, candidates: list[dict] | 
                     break
         result = {
             "failure_class": "transient_env",
-            "reason": "检测到网络异常、加载未就绪或临时重试提示；优先等待后 resume 或使用 transient 点击重试，不写入永久路径",
-            "recommended_action": "transient_retry_or_wait",
+            "reason": ("检测到临时异常，可等待后 resume 或按授权临时重试" if can_retry
+                       else "检测到加载未就绪或网络异常，等待后只读 resume"),
+            "recommended_action": "transient_retry_or_wait" if can_retry else "resume_only",
             "signals": transient_signals[:4],
             "skip_ai": False,
         }
@@ -119,7 +176,13 @@ def classify_failure(request: dict, observation: dict, candidates: list[dict] | 
             result["auto_retry_candidate"] = retry_candidate
         return result
 
-    # 3. Capture / seam / product image / layout detector boundaries.
+    from .images import seam_code
+    if code := seam_code(request):
+        return {"failure_class": "seam_review", "code": code, "recommended_action": "review_pair",
+                "reason": "先对照同一次采集的两帧、视口和位移提示。不能直接滑动、遮去缺页或放宽像素验收",
+                "signals": [f"seam:{code}"], "skip_ai": False}
+
+    # 3. Capture / product image / layout detector boundaries.
     diagnostic_text = " ".join([reason, *missing])
     if step in {"capture.review", "products.images_wait"} or step.startswith("layout."):
         if _DETECTOR_HINT.search(diagnostic_text) or step.startswith("layout."):

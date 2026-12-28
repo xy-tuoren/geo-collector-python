@@ -452,3 +452,194 @@ def test_extract_fleet_and_cli_subcommand(tmp_path: Path, capsys):
     assert out["captured"] == 2
     lines = Path(out["jsonl"]).read_text(encoding="utf-8").splitlines()
     assert [json.loads(line)["index"] for line in lines] == [1, 2]
+
+
+def test_extract_citation_detail_bottom_wrapped_companies(tmp_path: Path):
+    run_dir = tmp_path / "batch_cd_bottom"
+    _write_json(
+        run_dir / "调试产物" / "run.json",
+        {
+            "status": "complete",
+            "tasks": [
+                {
+                    "entry": "douyin-direct",
+                    "index": 1,
+                    "text": "宝宝拉肚子怎么办？",
+                    "category": "博叶-口服补液盐散（Ⅲ）",
+                    "status": "complete",
+                    "outcome": "captured",
+                }
+            ],
+        },
+    )
+    cap = run_dir / "调试产物" / "douyin-direct" / "001" / "capture-cd1"
+    cap.mkdir(parents=True)
+
+    _make_obs(
+        cap / "003-citations-expanded",
+        package="com.ss.android.ugc.aweme",
+        size=(1080, 2400),
+        texts=[
+            _ocr("参考3篇医学文献和1篇药品说明", [50, 520, 760, 580]),
+            _ocr("1. 益生菌儿科临床应用循证指南", [50, 620, 760, 680]),
+            _ocr("2. 腹泻治疗：医生和高年资卫生工作者使用手册（第...", [50, 720, 900, 780]),
+            _ocr("3. 儿童急性感染性腹泻病诊疗规范(2020年版)", [50, 820, 880, 880]),
+            _ocr("4. 口服补液盐_药品说明书", [50, 920, 620, 980]),
+            _ocr("药监局", [900, 920, 1020, 980]),
+        ],
+    )
+    # 1) Multi-screen detail with 3-line wrapped company names + orphan '·上传' line
+    _make_obs(
+        cap / "004-citation-detail-01",
+        package="com.ss.android.ugc.aweme",
+        size=(1080, 2400),
+        texts=[
+            _ocr("11:22 …", [41, 25, 244, 75]),
+            _ocr("←", [52, 160, 129, 228]),
+            _ocr("小荷AI医生", [415, 163, 666, 221]),
+            _ocr("益生菌儿科临床应用循证指南", [58, 306, 939, 372]),
+            _ocr("指南共识", [50, 417, 237, 488]),
+            _ocr("发布机构：中华预防医学会微生态学分会儿科学组", [58, 523, 936, 566]),
+            _ocr("● 益生菌可缩短儿童急性腹泻病程。", [55, 841, 998, 884]),
+            _ocr("查看资料原文", [400, 2127, 679, 2177]),
+            _ocr("以上资料由相关企业上传", [352, 2241, 729, 2280]),
+        ],
+    )
+    _make_obs(
+        cap / "005-citation-detail-01-bottom",
+        package="com.ss.android.ugc.aweme",
+        size=(1080, 2400),
+        texts=[
+            _ocr("11:22 …", [41, 25, 244, 75]),
+            _ocr("小荷AI医生", [415, 163, 666, 221]),
+            _ocr("● 益生菌可缩短儿童急性腹泻病程。", [55, 537, 998, 581]),
+            _ocr("部分益生菌辅剂含有牛奶成分。", [99, 1572, 680, 1616]),
+            _ocr("AI生成，仅供参考", [53, 1656, 327, 1695]),
+            _ocr("青岛东海药业有限公司|深圳市康哲药业有限公司|健民", [50, 1785, 1038, 1827]),
+            _ocr("药业集团股份有限公司|通化金马药业集团股份有限公司", [50, 1843, 1042, 1886]),
+            _ocr("·上传", [46, 1893, 160, 1952]),
+            _ocr("查看资料原文", [400, 2127, 679, 2177]),
+            _ocr("以上资料由相关企业上传", [352, 2241, 729, 2280]),
+        ],
+    )
+    # 2) Single-screen detail (no -bottom frame) with wrapped title + single company
+    _make_obs(
+        cap / "006-citation-detail-02",
+        package="com.ss.android.ugc.aweme",
+        size=(1080, 2400),
+        texts=[
+            _ocr("腹泻治疗：医生和高年资卫生工", [56, 303, 1010, 375]),
+            _ocr("作者使用手册（第四次修订）", [56, 393, 903, 467]),
+            _ocr("指南共识", [64, 516, 224, 567]),
+            _ocr("● 轻中度脱水首选口服补液盐。", [53, 931, 999, 975]),
+            _ocr("AI生成，仅供参考", [53, 1300, 329, 1344]),
+            _ocr("西安安健药业·上传", [50, 1429, 393, 1478]),
+            _ocr("查看资料原文", [398, 2125, 677, 2175]),
+            _ocr("以上资料由相关企业上传", [349, 2236, 732, 2283]),
+        ],
+    )
+    # 3) Bottom frame where disclaimer line is absent (fallback attribution parsing)
+    _make_obs(
+        cap / "007-citation-detail-03",
+        package="com.ss.android.ugc.aweme",
+        size=(1080, 2400),
+        texts=[
+            _ocr("儿童急性感染性腹泻病诊疗规范(2020年版)", [59, 306, 1008, 372]),
+            _ocr("指南共识", [49, 505, 238, 582]),
+            _ocr("● 推荐使用低渗口服补液盐。", [53, 930, 1024, 974]),
+        ],
+    )
+    _make_obs(
+        cap / "008-citation-detail-03-bottom",
+        package="com.ss.android.ugc.aweme",
+        size=(1080, 2400),
+        texts=[
+            _ocr("● 推荐使用低渗口服补液盐。", [53, 345, 1024, 389]),
+            _ocr("可配合预防脱水措施。", [99, 1558, 999, 1601]),
+            _ocr("浙江苏可安药业|太极集团重庆涪陵制药", [50, 1842, 1033, 1884]),
+            _ocr("厂有限公司·上传", [50, 1899, 353, 1943]),
+            _ocr("查看资料原文", [400, 2127, 679, 2177]),
+            _ocr("以上资料由相关企业上传", [352, 2241, 729, 2280]),
+        ],
+    )
+    _make_obs(
+        cap / "009-first-frame",
+        package="com.ss.android.ugc.aweme",
+        size=(1080, 2400),
+        texts=[_ocr("宝宝拉肚子首要任务是预防脱水，及时口服补液盐。", [60, 700, 980, 760])],
+        screenshot_hash="cd_body_1",
+    )
+    _write_json(
+        run_dir / "调试产物" / "douyin-direct" / "001" / "answer.json",
+        {
+            "outcome": "captured",
+            "citations_found": True,
+            "citations_expanded": True,
+            "citation_details": {
+                "required": True,
+                "present": True,
+                "complete": True,
+                "items": [
+                    {
+                        "index": 1,
+                        "list_title": "益生菌儿科临床应用循证指南",
+                        "detail_title": "益生菌儿科临床应用循证指南",
+                        "scrolled_to_bottom": True,
+                        "image_path": str(run_dir / "交付图片" / "douyin-direct" / "001" / "回答_参考文献_001.png"),
+                        "bottom_image_path": str(run_dir / "交付图片" / "douyin-direct" / "001" / "回答_参考文献_001_底部.png"),
+                    },
+                    {
+                        "index": 2,
+                        "list_title": "腹泻治疗：医生和高年资卫生工作者使用手册（第...",
+                        "detail_title": "腹泻治疗：医生和高年资卫生工作者使用手册（第四次修订）",
+                        "scrolled_to_bottom": True,
+                        "image_path": str(run_dir / "交付图片" / "douyin-direct" / "001" / "回答_参考文献_002.png"),
+                    },
+                    {
+                        "index": 3,
+                        "list_title": "儿童急性感染性腹泻病诊疗规范(2020年版)",
+                        "detail_title": "儿童急性感染性腹泻病诊疗规范(2020年版)",
+                        "scrolled_to_bottom": True,
+                    },
+                ],
+            },
+            "frame_files": [str(cap / "frame-001.png")],
+            "frame_viewports": [{"viewport_physical": [0, 400, 1080, 2100]}],
+            "seams": [],
+            "products": {"present": False, "mode": "none", "complete": True},
+            "image_paths": [],
+        },
+    )
+
+    summary = extract_run(run_dir)
+    records = [json.loads(line) for line in Path(summary["jsonl"]).read_text(encoding="utf-8").splitlines()]
+    assert len(records) == 1
+    rec = records[0]
+    cds = rec["citation_details"]
+    assert len(cds) == 3
+
+    assert cds[0]["companies"] == [
+        "青岛东海药业有限公司",
+        "深圳市康哲药业有限公司",
+        "健民药业集团股份有限公司",
+        "通化金马药业集团股份有限公司",
+    ]
+    assert "健民药业集团股份有限公司" in cds[0]["footer"]
+    assert "通化金马药业集团股份有限公司" in cds[0]["detail_text"][-300:]
+    assert len(cds[0]["image_paths"]) == 2
+
+    assert cds[1]["title"] == "腹泻治疗：医生和高年资卫生工作者使用手册（第四次修订）"
+    assert cds[1]["companies"] == ["西安安健药业"]
+    assert cds[1]["company"] == "西安安健药业"
+
+    assert cds[2]["companies"] == ["浙江苏可安药业", "太极集团重庆涪陵制药厂有限公司"]
+    assert "太极集团重庆涪陵制药厂有限公司" in cds[2]["footer"]
+
+    # Citations inherit full titles and company strings, while drug monographs stay clean.
+    assert rec["citations"][1]["title"] == "腹泻治疗：医生和高年资卫生工作者使用手册（第四次修订）"
+    assert rec["citations"][1]["company"] == "西安安健药业"
+    assert "company" not in rec["citations"][3]
+
+    csv_rows = list(csv.DictReader(Path(summary["csv"]).read_text(encoding="utf-8-sig").splitlines()))
+    assert "通化金马药业集团股份有限公司" in csv_rows[0]["citation_companies"]
+    assert "太极集团重庆涪陵制药厂有限公司" in csv_rows[0]["citation_companies"]

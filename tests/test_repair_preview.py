@@ -103,6 +103,37 @@ def test_role_cannot_authenticate_unrelated_copy_or_occlusion(tmp_path):
     assert not direct.reset_welcome_witness(replace(origin, png=_png(image)), confirmed)
 
 
+def test_failed_scene_is_rejected_by_strict_preview_and_by_submission(tmp_path, capsys):
+    engine, _, file = prepare(tmp_path)
+    handoff = handoff_summary(engine.run_dir)
+    wrong = next(row['id'] for row in handoff['candidates'] if row.get('label') == 'AI医生')
+    args = ['repair', str(file), '--sha256', handoff['sha256'], '--candidate', wrong, '--role', 'session_welcome']
+    assert cli.main([*args, '--preview', '--strict']) == 1
+    assert '"scene_check":"failed"' in capsys.readouterr().out
+    assert cli.main(args) == 1
+    assert not (file.parent / "response.json").exists()
+
+
+def test_repair_binds_saved_nodes_and_current_request_not_just_png(tmp_path):
+    engine, _, file = prepare(tmp_path)
+    summary = handoff_summary(engine.run_dir)
+    valid = next(row['id'] for row in summary['candidates'] if row.get('label') == '初次见面的提问方向')
+    options = dict(candidate=valid, role='session_welcome', sha256=summary['sha256'])
+    record = file.parent / "observation.json"
+    original = record.read_bytes()
+    observation = read_json(record)
+    observation["activity"] = "another"
+    write_json(record, observation)
+    with pytest.raises(ValueError, match="现场"):
+        submit_repair(file, **options)
+    record.write_bytes(original)
+    engine.state.pop('pending_request')
+    engine.save()
+    with pytest.raises(ValueError, match="当前"):
+        submit_repair(file, **options)
+    assert not (file.parent / 'response.json').exists()
+
+
 def test_preview_uncertainty_and_match_counts(tmp_path):
     engine, _, file = prepare(tmp_path)
     request = read_json(file)
@@ -176,7 +207,7 @@ def test_cli_teaches_reset_once_and_fresh_batch_completes_without_inference(tmp_
         original(self, *args, **kwargs)
         self.quiet_seconds = 0
     monkeypatch.setattr(capture.AnswerCapture, '__init__', init)
-    args = ['run', '--question', '完整测试问题', '--entry', direct.ID, '--rule-dir', str(tmp_path/'rules')]
+    args = ['run', '--serial', phone.serial, '--question', '完整测试问题', '--entry', direct.ID, '--rule-dir', str(tmp_path/'rules')]
     def execute(*argv):
         return cli.execute(cli.parser().parse_args(list(argv)))
     with pytest.raises(NeedsRepair) as stop:

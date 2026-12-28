@@ -104,6 +104,93 @@ def test_doubao_registered_in_platforms():
     assert PLATFORMS["doubao"].ENTRY_STEP is None
 
 
+@pytest.mark.parametrize("landing", ["sidebar", "chat", "draft", "other_version", "duplicate", "no_log"])
+def test_resume_observed_doubao_menu_after_second_legacy_selector_disappears(tmp_path, landing):
+    from dataclasses import replace
+    from geo_collector.recovery import NeedsRepair, submit_repair
+    from geo_collector.storage import read_json
+    from geo_collector.tasks import activate, bind_tasks
+
+    old = _make_obs(_base_doubao_nodes() + [
+        _node("back_icon", desc="对话列表", bounds=(10, 58, 65, 115), clickable=True),
+        *_toolbar_nodes(),
+    ])
+    sidebar = _make_obs([
+        _node("side_bar_container", bounds=(0, 0, 450, H)),
+        _node("side_bar_merged_main_title", text="豆包", bounds=(40, 65, 92, 110)),
+        _node("container", bounds=(16, 122, 430, 180), clickable=True),
+        _node("tv_item_hint", text="新对话", bounds=(80, 130, 150, 170)),
+    ])
+    welcome = _make_obs(_base_doubao_nodes(include_new_btn=False) + [
+        _node("larus_mode_switch_welcome_title", text="有什么我能帮你的吗？",
+              cls="android.widget.TextView", bounds=(100, 420, 440, 480)),
+    ])
+
+    class Phone:
+        serial = "doubao-legacy"
+        current = old
+
+        def __init__(self):
+            self.taps = []
+
+        def observe(self, ocr=False):
+            return self.current
+
+        def tap(self, point, expected_package):
+            assert expected_package == DOUBAO_PKG
+            self.taps.append(point)
+            self.current = sidebar if len(self.taps) == 1 else welcome
+
+    task = dict(entry="doubao", index=1, text="合成测试", phase="open", status="running")
+    phone, root, rules = Phone(), tmp_path / "batch", RuleStore(tmp_path / "rules")
+    state = dict(mode="batch", tasks=[task], cursor=0, status="running")
+    bind_tasks(state, phone.serial, new=True)
+    activate(state, task)
+    step = "doubao.new_session"
+    recipe = {"actions": [{"type": "tap", "target": {"kind": "node", "attr": "resource_id",
+                           "value": DOUBAO_PKG + ":id/" + name}}
+                          for name in ("back_icon", "side_bar_create_conversation")]}
+    rules.promote(DOUBAO_PKG, step, recipe, replace(old, version="14.5.0"), "agent")
+    with pytest.raises(NeedsRepair) as stopped:
+        doubao.open(StepEngine(phone, rules, root, state), task)
+    first = Path(stopped.value.request)
+    assert read_json(first)["uncertain_action"] and len(phone.taps) == 1
+
+    # Relaunch the CLI on the same device. Proving the sidebar is not
+    # evidence of an empty conversation and cannot trigger a tap itself.
+    state = read_json(root / "调试产物/run.json")
+    task = state["tasks"][0]
+    if landing == "chat":
+        phone.current = old
+    elif landing == "draft":
+        phone.current = _make_obs(_base_doubao_nodes(input_text="尚未发送的私人草稿") + _toolbar_nodes())
+    elif landing == "other_version":
+        phone.current = replace(sidebar, version="another")
+    elif landing == "duplicate":
+        phone.current = replace(sidebar, nodes=sidebar.nodes + [_node("another", text="新对话")])
+    elif landing == "no_log":
+        (root / "调试产物/events.jsonl").unlink()
+    with pytest.raises(NeedsRepair) as resumed:
+        doubao.open(StepEngine(phone, rules, root, state), task)
+    new = Path(resumed.value.request)
+    if landing not in ("sidebar", "chat"):
+        assert first == new and read_json(new)["uncertain_action"]
+        assert len(phone.taps) == 1 and state["inflight"]["step"] == step
+        return
+    assert new != first and len(phone.taps) == 1
+    pending = read_json(new)
+    assert not pending["uncertain_action"] and not pending["readonly"]
+    assert task["submission"] == {"status": "unattempted"}
+    target = ({"kind": "node", "attr": "text", "value": "新对话"} if landing == "sidebar" else
+              {"kind": "node", "attr": "resource_id", "value": DOUBAO_PKG + ":id/larus_chat_top_left_create_new_cvs"})
+    submit_repair(new, sha256=pending["sha256"], plan={"explore": True, "actions": [
+        {"type": "tap", "target": target}]})
+    doubao.open(StepEngine(phone, rules, root, state), task)
+    assert len(phone.taps) == 2 and phone.taps[-1] == ((115, 150) if landing == "sidebar" else (101, 88))
+    assert task["session_evidence"] and task["submission"] == {"status": "unattempted"}
+    assert rules.get(DOUBAO_PKG, step)["recipe"] == recipe  # no promotion before batch verification
+
+
 def test_doubao_clean_session_variants_and_rejections():
     # Variant 1: larus_mode_switch_welcome_title
     welcome_nodes = _base_doubao_nodes(include_new_btn=False) + [
@@ -497,6 +584,61 @@ class SyntheticDoubaoPhone:
         return observation.texts
 
 
+@pytest.mark.parametrize("scenario", ["welcome", "no_welcome", "draft", "history", "hidden"])
+def test_doubao_resume_with_ime_rechecks_welcome_before_input(tmp_path, scenario):
+    class KeyboardPhone(SyntheticDoubaoPhone):
+        showing = scenario != "hidden"
+
+        def keyboard_visible(self):
+            return self.showing
+
+        def hide_keyboard(self, expected_package):
+            assert expected_package == DOUBAO_PKG and self.showing
+            self.calls.append(("hide",))
+            self.showing = False
+            return True
+
+        def observe(self, ocr=False):
+            if not self.showing and scenario == "welcome":
+                return super().observe(ocr)
+            items = _base_doubao_nodes(input_text="别的草稿" if scenario == "draft" else "发消息...", focused=True)
+            return _make_obs(items + (_toolbar_nodes() if scenario == "history" else []))
+
+        def input_text(self, text, **kwargs):
+            assert not self.showing and kwargs["expected_package"] == DOUBAO_PKG
+            self.calls.append(("input", text))
+            raise RuntimeError("stop at the input boundary")
+
+    phone = KeyboardPhone()
+    phone.voice_mode, phone.stage, phone.focused = False, "clean", True
+    task = dict(entry="doubao", index=1, text="新的测试问题", phase="input",
+                status="failed", session_evidence="welcome_title")
+    state = dict(mode="batch", tasks=[task], cursor=0, status="incomplete")
+    run_questions(phone, RuleStore(tmp_path / "rules"), tmp_path / "batch", state)
+    assert phone.calls == ({"welcome": [("hide",), ("input", task["text"])],
+                            "no_welcome": [("hide",)]}.get(scenario, []))
+    assert task["submission"] == {"status": "unattempted"}
+
+
+def test_doubao_verified_native_editor_avoids_opening_keyboard_and_requires_exact_readback(tmp_path):
+    class NativeEditorPhone(SyntheticDoubaoPhone):
+        def input_editor(self, text, *, expected_package, editor):
+            assert expected_package == DOUBAO_PKG and not editor["focused"]
+            assert editor["resource_id"] == DOUBAO_PKG + ":id/input_text"
+            self.calls.append(("write", text))
+            self.draft = text[:-1]
+
+    phone = NativeEditorPhone()
+    phone.voice_mode, phone.stage = False, "clean"
+    task = dict(entry="doubao", index=1, text="测试原题", phase="input",
+                status="failed", session_evidence="welcome_title")
+    state = dict(mode="batch", tasks=[task], cursor=0, status="incomplete")
+    run_questions(phone, RuleStore(tmp_path / "rules"), tmp_path / "batch", state)
+    assert phone.calls == [("write", "测试原题")]
+    assert task["submission"] == {"status": "unattempted"}
+    assert "完整回读" in task["error"]
+
+
 def test_doubao_full_workflow_two_questions_with_voice_toggle_sticky_header_and_verify(tmp_path, monkeypatch):
     from geo_collector import capture as cap_mod
     from geo_collector import cli
@@ -531,9 +673,23 @@ def test_doubao_full_workflow_two_questions_with_voice_toggle_sticky_header_and_
         "rule_root": str(tmp_path / "rules"),
     }
     store = RuleStore(tmp_path / "rules")
-    run_questions(phone, store, run_dir, run_state)
+    # Follow the actual delivery PNG across the batch boundary. Each image
+    # needs a format check and one full reconstruction before publication.
+    reads = []
+    open_image = Image.open
+
+    def read_image(file, *args, **kwargs):
+        if isinstance(file, Path) and file.is_relative_to(run_dir / "交付图片"):
+            reads.append(file)
+        return open_image(file, *args, **kwargs)
+
+    with monkeypatch.context() as checks:
+        checks.setattr(Image, "open", read_image)
+        run_questions(phone, store, run_dir, run_state)
 
     assert run_state["status"] == "complete", (run_state, [p.read_text() for p in run_dir.rglob("failure.json")])
+    delivered = set((run_dir / "交付图片").rglob("*.png"))
+    assert set(reads) == delivered and all(reads.count(path) <= 2 for path in delivered)
     assert run_state.get("agent_requests", 0) == 0
     assert all(t["status"] == "complete" and t["outcome"] == "captured" for t in run_state["tasks"])
     # Verify voice mode was toggled once on q1
@@ -544,6 +700,11 @@ def test_doubao_full_workflow_two_questions_with_voice_toggle_sticky_header_and_
     assert not verified["problems"], verified
     assert verified["captured"] == 2
     assert verified["agent_requests"] == 0
+    from geo_collector.log_summary import run_statistics
+
+    stats = run_statistics(run_dir)["by_entry"]["doubao"]
+    assert stats["timed_captures"] == 2
+    assert stats["median_uninterrupted_seconds"] > 0
 
 
 def test_drawer_state_ignores_out_of_bounds_nodes_and_keeps_compact_top_card():

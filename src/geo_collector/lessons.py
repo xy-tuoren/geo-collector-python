@@ -122,7 +122,7 @@ class LessonStore:
         items = self.all()["lessons"]
         return items if include_inactive else [item for item in items if item.get("active", True)]
 
-    def add(self, spec: dict, *, source: str | None = None) -> dict:
+    def add(self, spec: dict, *, source: str | None = None, adoption_id: str | None = None) -> dict:
         payload = {**spec, **({"source": source} if source is not None else {})}
         normalized = validate_lesson(payload)
         ident = lesson_id(normalized)
@@ -131,6 +131,11 @@ class LessonStore:
             now = time.time()
             for existing in data["lessons"]:
                 if existing.get("id") == ident:
+                    if adoption_id:
+                        receipts = existing.setdefault("adoptions", [])
+                        if adoption_id in receipts:
+                            return existing
+                        receipts.append(adoption_id)
                     existing.update(normalized, active=True, failures=0, verified_at=now)
                     existing.pop("invalidated_at", None)
                     existing.pop("reason", None)
@@ -139,6 +144,7 @@ class LessonStore:
             record = {
                 "id": ident,
                 "active": True,
+                **({"adoptions": [adoption_id]} if adoption_id else {}),
                 **normalized,
                 "verified_at": now,
                 "successes": 0,

@@ -1,10 +1,12 @@
 from io import BytesIO
+import time
 
 import numpy as np
 from PIL import Image, ImageDraw
 import pytest
 
 from geo_collector.capture import verify_capture_images
+from geo_collector.carousels import horizontal_overlap
 from geo_collector.images import CaptureError, compose, match_overlap, match_product_overlap
 
 
@@ -55,6 +57,30 @@ def test_repeated_whole_drug_cards_remain_ambiguous_despite_expected_gesture():
             match_product_overlap(before, after, expected_shift=expected)
 
 
+@pytest.mark.parametrize("scale", [1, 2])
+def test_horizontal_medicine_seam_requires_two_distinct_anchors_in_original_axes(scale):
+    left, right = [image.transpose(Image.Transpose.TRANSPOSE) for image in medicine_frames(scale)]
+    seam = horizontal_overlap(png(left), png(right))
+    assert (seam["axis"], seam["overlap"], seam["shift"]) == ("horizontal", 390 * scale, 190 * scale)
+    anchors = seam["unique_content_anchors"]
+    assert len(anchors) == 2 and anchors[0]["current"][2] <= anchors[1]["current"][0]
+    for anchor in anchors:
+        first, second = anchor["previous"], anchor["current"]
+        assert first[0] - second[0] == seam["shift"] and second[1::2] == [0, right.height]
+        assert left.crop(first).tobytes() == right.crop(second).tobytes()
+
+
+@pytest.mark.parametrize("change", ["dose", "photo", "repeated"])
+def test_horizontal_medicine_seam_rejects_a_shared_edge_without_distinct_content(change):
+    left, right = [image.transpose(Image.Transpose.TRANSPOSE) for image in medicine_frames(repeated=change == "repeated")]
+    if change == "dose":
+        ImageDraw.Draw(right).text((170, 140), "5 mg", fill="black")
+    if change == "photo":
+        ImageDraw.Draw(right).rectangle((200, 20, 210, 30), fill="black")
+    with pytest.raises(CaptureError, match="ambiguous|unique content"):
+        horizontal_overlap(png(left), png(right))
+
+
 @pytest.mark.parametrize("mutation", ["dose", "photo", "unrelated"])
 def test_changed_medicine_cannot_be_cropped_using_the_only_remaining_footer(mutation):
     before, after = medicine_frames()
@@ -79,6 +105,35 @@ def test_small_pixel_noise_preserves_the_unique_evidence():
     noise = np.random.default_rng(9).integers(-1, 2, array.shape)
     second = Image.fromarray(np.clip(array + noise, 0, 255).astype(np.uint8))
     assert match_product_overlap(png(before), png(second))["overlap"] == 390
+
+
+def test_repeated_medicine_at_rgb_tolerance_cannot_prove_unique_displacement():
+    rng = np.random.default_rng(31)
+    pixels = rng.integers(0, 230, (960, 360), dtype=np.uint8)
+    document = np.repeat(pixels[:, :, None], 3, axis=2)
+    # The suffix appears twice in the first frame. On the copy, one third
+    # of the green samples differ by 18, still a mean RGB difference of 2.
+    document[:240] = document[360:600]
+    document[:240, ::3, 1] += 18
+    before, after = (png(Image.fromarray(rows)) for rows in (document[:600], document[360:]))
+    assert match_overlap(before, after)["overlap"] == 240
+    with pytest.raises(CaptureError, match="unique content"):
+        match_product_overlap(before, after)
+
+
+def test_constant_card_edges_cannot_make_unique_anchor_search_scan_every_rgb_strip():
+    # A dark rule and white margin dominate every scan line. Only the
+    # interior of the list distinguishes the medicines.
+    pixels = np.random.default_rng(231).integers(20, 215, (3900, 126), dtype=np.uint8)
+    document = Image.fromarray(pixels).resize((1260, 3900), Image.Resampling.NEAREST).convert("RGB")
+    document.paste("black", (0, 0, 4, 3900))
+    document.paste("white", (1256, 0, 1260, 3900))
+    before = png(document.crop((0, 0, 1260, 2600)))
+    after = png(document.crop((0, 1300, 1260, 3900)))
+    started = time.monotonic()
+    seam = match_product_overlap(before, after)
+    assert seam["shift"] == 1300 and len(seam["unique_content_anchors"]) == 2
+    assert time.monotonic() - started < 5
 
 
 def delivery_record(tmp_path):

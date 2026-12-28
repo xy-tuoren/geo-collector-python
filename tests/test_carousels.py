@@ -9,8 +9,9 @@ import pytest
 from geo_collector.carousels import ProductCarousels, horizontal_overlap, product_carousels, verify_carousels
 from geo_collector.capture import answer_viewport, citation_state, direct_question_bubble, question_bubble, session_boundary
 from geo_collector.device import Observation, parse_nodes
-from geo_collector.images import CaptureError, _png, crop, stable
+from geo_collector.images import CaptureError, SeamError, _png, crop, stable
 from geo_collector.recovery import save_observation
+from geo_collector.seams import review_pair
 from test_capture import FakeDevice
 
 
@@ -172,7 +173,35 @@ def test_horizontal_overlap_rejects_blank_unrelated_or_tampered_pixels():
         horizontal_overlap(first, _png(Image.fromarray(np.random.default_rng(99).integers(0, 255, (180, 320, 3), dtype=np.uint8))))
 
 
-@pytest.mark.parametrize("mutation", ["end", "restore", "pixel"])
+@pytest.mark.parametrize("resume", [False, True])
+def test_horizontal_failure_retains_both_original_row_crops_for_offline_review(tmp_path, resume):
+    phone = CarouselDevice()
+    tile = np.asarray(phone.strip)[:, :80]
+    phone.strip = Image.fromarray(np.tile(tile, (1, 12, 1)))
+    capture = CarouselCapture(tmp_path, phone)
+    capture.attempt = tmp_path / "调试产物" / "xiaohe" / "001" / "capture-original"
+    capture.attempt.mkdir(parents=True)
+    collector = ProductCarousels(capture, {})
+    if resume:
+        phone.interrupt = "forward"
+        with pytest.raises(RuntimeError, match="after dispatch"):
+            collector.capture_visible(phone.observe())
+        collector = ProductCarousels(capture, deepcopy(capture.checkpoint))
+    with pytest.raises(SeamError, match="ambiguous") as failure:
+        collector.capture_visible(phone.observe())
+    error = failure.value
+    diagnostic = error.pair.save(error, capture.attempt, {})
+    request = {"step": "capture.review", "entry": "xiaohe", "question_index": 1,
+               "run_directory": str(tmp_path), "seam": diagnostic}
+    result = review_pair(request)
+    assert result["scope"] == "product_horizontal" and result["pair_check"] == "reproduced"
+    assert result["viewports"] == [list(phone.row)] * 2
+    assert len(phone.swipes) == 1 and not collector.state["active"]["seams"]
+    Path(diagnostic["frames"][1]["path"]).write_bytes(phone.observe().png)
+    assert review_pair(request)["pair_check"] == "invalid" and len(phone.swipes) == 1
+
+
+@pytest.mark.parametrize("mutation", ["end", "restore", "pixel", "shift", "anchors"])
 def test_carousel_verification_rejects_missing_end_or_broken_restoration(tmp_path, mutation):
     phone = CarouselDevice()
     capture = CarouselCapture(tmp_path, phone)
@@ -184,6 +213,10 @@ def test_carousel_verification_rejects_missing_end_or_broken_restoration(tmp_pat
         row["end_observations"] = row["end_observations"][:1]
     elif mutation == "restore":
         row["restore_observation"] = row["frame_observations"][-1]
+    elif mutation == "shift":
+        row["seams"][0]["shift"] += 1
+    elif mutation == "anchors":
+        row["seams"][0]["unique_content_anchors"] = [{}, {}]
     else:
         Path(collector.state["image_paths"][0]).write_bytes(_png(Image.new("RGB", (320, 180), "white")))
     with pytest.raises(CaptureError):

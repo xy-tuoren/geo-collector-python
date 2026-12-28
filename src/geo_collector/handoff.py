@@ -10,7 +10,10 @@ import re
 import numpy as np
 from PIL import Image
 
-from .storage import read_json
+from .storage import read_json, write_json
+
+
+CANDIDATE_VERSION = 1
 
 
 def _text(value, limit=240):
@@ -254,11 +257,11 @@ def detect_pure_icons(png_bytes: bytes | None, logical_size, physical_size, cove
     return [item[1] for item in icons[:max_icons]]
 
 
-def scene_candidates(request, observation, limit=24, *, png_bytes: bytes | None = None):
-    """Stable IDs within one saved scene, shared by the host CLI and observer."""
+def _rank_scene(request, observation, *, png_bytes=None):
+    limit = 48
     from .goals import BEFORE_SEND, CAPTURE_OBJECTIVES, SESSION_HINTS, SESSION_STEP
     from .rules import generalize_region
-    if request.get("step") in {SESSION_STEP, BEFORE_SEND}:
+    if request.get("step") in {SESSION_STEP, BEFORE_SEND, "douyin-direct.send"}:
         request = {**request, "hints": [*request.get("hints", []), *SESSION_HINTS],
                    "objective": {"description": CAPTURE_OBJECTIVES[request["step"]][0]}}
     size = observation.get("logical_size", [0, 0])
@@ -322,6 +325,55 @@ def scene_candidates(request, observation, limit=24, *, png_bytes: bytes | None 
     return targets, candidates, len(nodes) > limit or len(ocr) > 12
 
 
+def _digest(path):
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def freeze_scene(directory, request):
+    """Freeze the complete inventory only for a handoff. Display limits never feed detection."""
+    directory = Path(directory)
+    inventory = read_json(directory / "observation.json")
+    targets, rows, truncated = _rank_scene(request, inventory, png_bytes=(directory / "screen.png").read_bytes())
+    file = directory / "candidates.json"
+    table = {"algorithm": CANDIDATE_VERSION, "request_id": request["request_id"],
+             "step": request["step"], "owner": request.get("owner"), "sha256": request["sha256"],
+             "observation_sha256": _digest(directory / "observation.json"),
+             "hierarchy_sha256": _digest(directory / "screen.xml"),
+             "targets": targets, "candidates": rows, "truncated": truncated}
+    write_json(file, table)
+    request["candidates_sha256"] = _digest(file)
+    request["candidate_version"] = CANDIDATE_VERSION
+
+
+def frozen_table(request, directory):
+    file = Path(directory) / "candidates.json"
+    if request.get("candidates_sha256") != _digest(file):
+        raise ValueError("现场候选表摘要不一致")
+    table = read_json(file)
+    if (table["algorithm"] != request.get("candidate_version") or table["algorithm"] != CANDIDATE_VERSION
+            or any(table.get(key) != request.get(key) for key in ("request_id", "owner", "step", "sha256"))
+            or table["observation_sha256"] != _digest(file.parent / "observation.json")
+            or table["hierarchy_sha256"] != _digest(file.parent / "screen.xml")
+            or table["sha256"] != _digest(file.parent / "screen.png")):
+        raise ValueError("修复现场的身份、截图或层级发生变化")
+    return table
+
+
+def scene_candidates(request, observation, limit=24, *, png_bytes: bytes | None = None):
+    """A candidate ID is local to its original request, independent of display length."""
+    if request.get("candidates_sha256"):
+        table = frozen_table(request, Path(request["observation"]).parent)
+        targets, rows, truncated = table["targets"], table["candidates"], table["truncated"]
+    else:
+        targets, rows, truncated = _rank_scene(request, observation, png_bytes=png_bytes)
+        # An old icN cannot be attributed to a display limit if the set of
+        # covering node boxes could have varied. Keep the semantic candidates.
+        if request.get("request_id") and "n17" in targets:
+            rows = [row for row in rows if not row.get("icon")]
+    visible = [row for row in rows if not row["id"].startswith("n") or int(row["id"][1:]) <= limit]
+    return {r["id"]: targets[r["id"]] for r in visible}, visible, truncated or len(visible) < len(rows)
+
+
 def build_handoff(run_directory, status=None, *, limit=24):
     """Read saved evidence only. ``status`` may supply a fresh teach-status scene.
 
@@ -356,17 +408,35 @@ def build_handoff(run_directory, status=None, *, limit=24):
         digest = hashlib.sha256(png_bytes).hexdigest()
     else:
         observation, screenshot, png_bytes, digest = {}, None, None, None
-    targets, candidates, truncated = scene_candidates(request, observation, limit, png_bytes=png_bytes)
+    inventory_request = request
+    if status.get("scene"):
+        inventory_request = {k: v for k, v in request.items() if k not in {"candidates_sha256", "request_id"}}
+    # The request records the observed package, which can be a notification
+    # destination. Derive the intended package from the original task.
+    from .platforms import PACKAGES
+    from .recovery_policy import pending_view
+    from .triage import classify_failure, personal_screen
+    expected = (PACKAGES.get(task.get("entry")) or state.get("exploration", {}).get("context", {}).get("package")
+                or request.get("package"))
+    off_target = bool(expected and observation.get("package") and observation["package"] != expected)
+    if not off_target and personal_screen(observation):
+        request = {**request, "personal_screen": True}
+    request = pending_view(request, pending, state, package=observation.get("package"))
+    private = off_target or request.get("personal_screen")
+    if private:
+        targets, candidates, truncated = {}, [], False
+        screenshot = scene = None
+    else:
+        targets, candidates, truncated = scene_candidates(inventory_request, observation, limit, png_bytes=png_bytes)
     objective = request.get("objective") or {}
-    step = request.get("step") or state.get("exploration", {}).get("step")
+    step = request.get("step") or state.get("exploration", {}).get("step") or state.get("inflight", {}).get("step")
     uncertain = bool(state.get("inflight") or state.get("exploration", {}).get("dispatched")
                      or request.get("uncertain_send") or request.get("uncertain_action"))
     from .lessons import LessonStore
-    from .triage import classify_failure
-    triage = classify_failure(request, observation, candidates, uncertain=uncertain)
+    triage = classify_failure({**request, "package": expected}, observation, candidates, uncertain=uncertain)
     prior_lessons = []
     rule_root = state.get("rule_root")
-    if isinstance(rule_root, str) and rule_root:
+    if not private and isinstance(rule_root, str) and rule_root:
         rule_path = Path(rule_root)
         if rule_path.is_dir():
             scene_texts = [str(item.get("label") or "") for item in candidates] + [
@@ -400,10 +470,18 @@ def build_handoff(run_directory, status=None, *, limit=24):
               "candidates": candidates, "candidates_truncated": truncated,
               "goal_check": status.get("goal_check"),
               "readonly": bool(request.get("readonly")),
+              "response_pending": bool(request.get("response_pending")),
               "uncertain": uncertain}
+    if step in state.get("progress", {}):
+        from .progress import report
+        prompt["progress"] = report(state, step)
+    if triage["failure_class"] == "seam_review":
+        from .seams import review_pair
+        prompt["seam"] = review_pair(request)
     # Do not send history, filesystem paths, device identity, raw XML, or question lists.
     fingerprint_data = {key: prompt[key] for key in ("task", "step", "objective", "checkpoint", "page")}
-    fingerprint_data["anchors"] = _failure_anchors(observation)
+    fingerprint_data["task"] = {key: value for key, value in prompt["task"].items() if key != "repair_attempts"}
+    fingerprint_data["anchors"] = [] if private else _failure_anchors(observation)
     fingerprint = hashlib.sha256(json.dumps(fingerprint_data, ensure_ascii=False, sort_keys=True).encode()).hexdigest()
     return {"prompt": prompt, "targets": targets, "fingerprint": fingerprint,
             "request": str(Path(pending).resolve()) if pending else None,
@@ -461,26 +539,31 @@ def handoff_summary(run_directory, *, limit=24, query=None):
     """CLI-friendly offline summary with local artifact links, no device access."""
     root = Path(run_directory).resolve()
     state = read_json(root / "调试产物" / "run.json")
-    if not state.get("pending_request") and not state.get("exploration"):
+    if not state.get("pending_request") and not state.get("exploration") and not state.get("inflight"):
         return {"status": state.get("status", "unknown"), "pending": False, "run_directory": str(root),
                 "request": None, "screenshot": None, "scene": None}
     context = build_handoff(run_directory, limit=limit)
+    from .tasks import intervention_counts
     repeat_count = int(context.get("resume_repeats", 0)) + 1
     result = {"status": state.get("status", "needs_repair"), "pending": True, **context["prompt"],
+              **intervention_counts(state), "agent_requests": state.get("agent_requests", 0),
               "fingerprint": context["fingerprint"], "request": context["request"], "sha256": context["sha256"],
               "repeat_count": repeat_count, "stop_blind_resume": repeat_count >= 2,
-              "preview": "repair <request> --sha256 <sha256> --preview [--candidate <id> --role <role> | --plan <file|json>]",
+              "revision": state.get("revision", 0),
+              "preview": "repair <request> --sha256 <sha256> --preview --strict [--candidate <id> --role <role> | --plan <file|json>]",
               "screenshot": context["screenshot"], "scene": context["scene"]}
     if repeat_count >= 2:
         result["warning"] = (
-            f"同一未变化现场已连续暂停 {repeat_count} 次，严禁继续盲目空转 resume；"
-            "请查看 screenshot 并按 allowed_resolutions 执行修复、恢复或询问用户"
+            f"同一现场已连续暂停 {repeat_count} 次，严禁继续盲目空转 resume。"
+            "由 Agent 核对前台和缺失证据，按 allowed_resolutions 处理。禁止代点或重放未确认动作。"
         )
     task_repairs = int((context["prompt"].get("task") or {}).get("repair_attempts", 0))
-    if task_repairs >= 3 and "recover.skip-current" in (context["prompt"].get("allowed_resolutions") or []):
+    if ((result.get("progress", {}).get("blocked") or
+         state.get("max_repairs_per_task") and task_repairs >= state["max_repairs_per_task"])
+            and "recover.skip-current" in (context["prompt"].get("allowed_resolutions") or [])):
         result["circuit_breaker_hint"] = (
-            f"本题已累计暂停 {task_repairs} 次；若非人工登录/风控阻塞且单轮无法闭环，请执行 "
-            f"`geo-collect recover {root} --action skip-current --reason '<原因>'` 隔离跳过本题继续跑批，切勿死磕单题"
+            f"本题已累计暂停 {task_repairs} 次。先检查进展与缺失证据，只有批次允许隔离且没有人工或未确认操作时才可执行 "
+            f"`geo-collect recover {root} --revision {result['revision']} --action skip-current --reason '<原因>'`"
         )
     if query:
         scene_path = _inside(context["scene"], root) if context.get("scene") else None

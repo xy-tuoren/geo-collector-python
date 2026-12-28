@@ -60,6 +60,102 @@ def test_settle_rechecks_foreground_after_quiet_pixels():
         capture._settled()
 
 
+def test_settle_reuses_initial_pixels_but_returns_a_new_guarded_observation():
+    import numpy as np
+    from geo_collector.images import _image
+
+    phone = FakeDevice()
+    first = phone.observe()
+    fresh = replace(first, xml="<fresh />")
+    capture, engine = fast_capture(phone)
+    capture.package, capture.viewport = PACKAGE, (0, 80, 360, 680)
+    reads = []
+    rgb = np.asarray(_image(first.png))
+    phone.probe_image = lambda: (reads.append("probe"), rgb)[1]
+    phone.observe = lambda **kw: (reads.append("full"), fresh)[1]
+    assert capture._settled(first) is fresh
+    assert reads == ["probe", "full"]
+    assert engine.events[-1][1]["stable_pairs"] == 2
+
+
+@pytest.mark.parametrize("goal", ["generation", "question"])
+def test_final_fast_seek_probe_is_reused_only_after_the_last_swipe(tmp_path, goal):
+    phone = FakeDevice(references=False)
+    phone.offset = phone.height - 600 if goal == "generation" else 200
+    capture, engine = fast_capture(phone)
+    capture.package, capture.viewport = PACKAGE, (0, 80, 360, 680)
+    capture.geometry = ((360, 800), (360, 800))
+    capture.attempt, capture.counter = tmp_path, 0
+    capture.quiet_seconds = 0
+    source = phone.observe
+    reads = []
+    phone.probe_image = lambda: (reads.append(("probe", len(phone.swipes))), source().png)[1]
+    phone.observe = lambda **kw: (reads.append(("full", len(phone.swipes))), source(**kw))[1]
+    if goal == "generation":
+        capture._complete(source(), phone.question)
+        assert reads[-3:] == [("probe", 2), ("probe", 2), ("full", 2)]
+    else:
+        current, target = capture._top(source(), phone.question)
+        assert target and phone.offset == 0
+    assert [kind for kind, step in reads if step == 1] == ["probe", "probe", "full"]
+    assert all(ev["stable_pairs"] == 2 for name, ev in engine.events if name == "frame_settled")
+
+
+@pytest.mark.parametrize("read_seconds", [0, 3.8])
+def test_generation_counts_phone_latency_toward_quiet_time_and_keeps_two_real_end_checks(tmp_path, read_seconds):
+    phone = FakeDevice(references=False)
+    phone.offset = phone.height - 600
+    item = phone.observe()
+    capture, engine = fast_capture(phone)
+    capture.package, capture.viewport = PACKAGE, (0, 80, 360, 680)
+    capture.geometry = ((360, 800), (360, 800))
+    capture.attempt, capture.counter = tmp_path, 0
+    reads = []
+    phone.screenshot = lambda: item.png
+    phone.observe = lambda **kw: (capture._sleep(read_seconds), reads.append(capture._clock()), item)[2]
+    swipe = phone.swipe
+
+    def slow_swipe(*args, **kwargs):
+        capture._sleep(.6)
+        swipe(*args, **kwargs)
+
+    phone.swipe = slow_swipe
+    capture._complete(item, phone.question)
+    assert len(phone.swipes) == len(reads) == 2
+    assert reads[-1] >= capture.quiet_seconds == 5
+    done = next(ev for name, ev in engine.events if name == "answer_generation_complete")
+    assert done["probes"] == 2 and done["quiet_seconds"] >= 5
+    if read_seconds:
+        # The two swipes and reads alone span the quiet window.
+        assert reads[-1] == pytest.approx(2 * (.6 + .25 + read_seconds))
+
+
+def test_generation_restarts_quiet_window_when_new_content_lands_on_second_check(tmp_path):
+    phone = FakeDevice(references=False)
+    phone.offset = phone.height - 600
+    original = phone.observe()
+    capture, engine = fast_capture(phone)
+    capture.package, capture.viewport = PACKAGE, (0, 80, 360, 680)
+    capture.geometry = ((360, 800), (360, 800))
+    capture.attempt, capture.counter = tmp_path, 0
+    swipe = phone.swipe
+    changed = []
+
+    def late_append(*args, **kwargs):
+        if len(phone.swipes) == 1:
+            phone.height += 116
+            changed.append(capture._clock())
+        swipe(*args, **kwargs)
+
+    phone.swipe = late_append
+    final = capture._complete(original, phone.question)
+    assert final.png != original.png and phone.offset == phone.height - 600
+    assert len(phone.swipes) >= 4
+    assert capture._clock() - changed[0] >= capture.quiet_seconds
+    done = [ev for name, ev in engine.events if name == "answer_generation_complete"]
+    assert len(done) == 1 and done[0]["probes"] >= 2
+
+
 def test_douyin_feed_is_rejected_before_any_scroll():
     phone = FakeDevice()
     phone.package = "com.ss.android.ugc.aweme"
@@ -203,6 +299,27 @@ def test_existing_drawer_is_closed_before_any_body_swipe():
     assert engine.calls[0][0] == "capture.close_existing_products"
 
 
+def test_expanding_medicines_verifies_the_new_viewport_once_before_scrolling(tmp_path):
+    from test_capture import DrawerDevice
+
+    phone = DrawerDevice(product_height=420)
+    source, reads = phone.observe, []
+
+    def observe(**kwargs):
+        if phone.drawer_expanded and len(phone.drawer_swipes) == 1:
+            reads.append("expanded")
+        return source(**kwargs)
+
+    phone.observe = observe
+    phone.probe_image = lambda: source().png
+    capture, _ = fast_capture(phone)
+    products = capture.run(phone.question, PACKAGE, tmp_path / "delivery", tmp_path / "debug")["products"]
+    assert products["first_item_confirmed"] and products["images_ready"]
+    assert products["frame_count"] == 1 and products["end_probes"] == 3
+    # The expansion postcondition and a fresh stable frame of the full list.
+    assert len(reads) == 2
+
+
 @pytest.mark.parametrize("height", [600, 1600])
 def test_stride_only_grows_after_two_strong_seams(height):
     capture, _ = fast_capture(FakeDevice())
@@ -224,6 +341,30 @@ def test_long_medicine_list_keeps_every_pixel_with_adaptive_stride(tmp_path):
     assert phone.product_offset == 5500 - 650
     assert max(start[1]-end[1] for start,end,expanded in phone.drawer_swipes if expanded) > 650*.43
     assert sum(image_size(Path(p).read_bytes())[1] for p in products["image_paths"]) == 5500 + 45
+
+
+def test_verified_long_medicine_list_needs_fewer_landings_without_faster_drags(tmp_path):
+    from test_capture import DrawerDevice
+    from geo_collector.capture import verify_capture_images
+
+    phone = DrawerDevice(product_height=5500)
+    move = phone.swipe
+    drags = []
+
+    def swipe(start, end, duration=.4, expected_package=None):
+        if phone.drawer_expanded:
+            drags.append(((start[1] - end[1]) / 650, duration))
+        return move(start, end, duration, expected_package)
+
+    phone.swipe = swipe
+    capture, _ = fast_capture(phone)
+    result = capture.run(phone.question, PACKAGE, tmp_path / "delivery", tmp_path / "debug")
+    products = result["products"]
+    assert products["frame_count"] <= 16  # Fixed 45% steps need 18 frames.
+    assert all(step <= .45 for step, _ in drags[:2])
+    assert all(step / duration <= .45 / .55 + .001 for step, duration in drags)
+    assert all(len(s["unique_content_anchors"]) == 2 for s in products["seams"])
+    verify_capture_images(result, tmp_path / "debug", tmp_path / "delivery")
 
 
 def test_layout_check_can_resume_promotion_in_a_different_process(tmp_path):

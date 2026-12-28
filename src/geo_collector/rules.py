@@ -18,21 +18,23 @@ class LocateError(RuntimeError):
     pass
 
 
-UI_LABELS = {"搜索", "发送", "发送讯息", "新会话", "开启新会话", "查看全文", "免费咨询", "立即咨询", "开始咨询", "进入小程序",
+UI_LABELS = {"搜索", "发送", "发送讯息", "发送消息", "新会话", "开启新会话", "新建对话", "新对话", "对话", "工作", "自动模式", "查看全文", "免费咨询", "立即咨询", "开始咨询", "进入小程序",
              "关闭", "close", "返回", "更多", "输入问题", "按住说话", "切换文字输入", "查看全部药品", "全部药品", "小荷AI医生",
-             "搜你想看的", "小荷AI医生小程序", "小程序", "小荷AI医生智能总结", "引用", "导航按钮"}
+             "搜你想看的", "小荷AI医生小程序", "小程序", "小荷AI医生智能总结", "引用", "源", "导航按钮", "抽屉页入口"}
 _KNOWN_SHORT_IDS = {"tab", "nav", "top", "end", "msg", "btn", "img", "txt", "bar", "tag", "row", "box", "web",
                     "tip", "dot", "num", "all", "new", "add", "del", "sub", "key", "url", "app", "pic", "map",
                     "log", "pin", "opt", "yes", "go", "ok", "no", "up", "id", "tv", "iv", "et", "rv", "bg", "ic"}
 
 
 def is_obfuscated_id(value: str | None) -> bool:
-    """Detect R8/ProGuard short or symbol-mangled resource IDs (e.g. :id/2vk, :id/nl=, :id/sgk)."""
+    """Detect R8/ProGuard short, symbol-mangled, or placeholder obfuscated resource IDs (e.g. :id/2vk, :id/nl=, :id/obfuscated)."""
     if not value or ":id/" not in value:
         return False
     package, short = value.split(":id/", 1)
     if package == "android" or not short:
         return False
+    if short.lower() in {"obfuscated", "unknown", "none"}:
+        return True
     if re.search(r"[^A-Za-z0-9_]", short) or short[0].isdigit():
         return True
     return len(short) <= 3 and "_" not in short and short.lower() not in _KNOWN_SHORT_IDS
@@ -505,6 +507,8 @@ def _recipe_uses_template(recipe) -> bool:
 
 def rule_eligible(rule, version=None):
     """Active rules, plus rules that were only disabled on a different app version."""
+    if version and (version == rule.get("invalidated_version") or version in rule.get("blocked_versions", [])):
+        return False
     if rule.get("active"):
         return True
     invalidated = rule.get("invalidated_version")
@@ -520,7 +524,7 @@ class RuleStore:
     def all(self):
         return read_json(self.file) if self.file.exists() else {"version": 1, "rules": {}}
 
-    def candidates(self, package, step, observation=None):
+    def candidates(self, package, step, observation=None, *, entry=None, catalog=None):
         """Same activity is required; semantic rules generalize across portrait aspect ratios.
 
         A rule verified on another version is still tried, so an app update does
@@ -528,10 +532,10 @@ class RuleStore:
         tolerate up to 15% aspect-ratio variation across portrait phones, while
         pixel template rules stay within 2%. Exact version and ratio rank first.
         """
-        entry = self.all()["rules"].get(f"{package}:{step}")
-        if not entry:
+        latest = (catalog if catalog is not None else self.all())["rules"].get(f"{package}:{step}")
+        if not latest:
             return []
-        candidates = [entry, *reversed(entry.get("variants", []))]
+        candidates = [latest, *reversed(latest.get("variants", []))]
         version = observation.version if observation else None
 
         def _ratio_diff(rule):
@@ -543,6 +547,17 @@ class RuleStore:
         def compatible(rule):
             if not rule_eligible(rule, version):
                 return False
+            if entry and rule.get("entry") and entry != rule["entry"]:
+                return False
+            if entry and not rule.get("entry"):
+                from .platforms import PACKAGES
+                siblings = [name for name, pkg in PACKAGES.items() if pkg == package]
+                # Old generic selectors have no verifiable owner in a shared APK.
+                if len(siblings) > 1 and not (
+                    step.startswith(entry + ".") or step in ("profile.default", "profile." + entry)
+                    or (entry == "douyin-direct" and step in {"perception.session_welcome", "perception.session_divider"})
+                ):
+                    return False
             if not observation:
                 return True
             if "profile" in rule.get("recipe", {}):
@@ -554,37 +569,48 @@ class RuleStore:
 
         def rank(rule):
             known = version is not None and (rule.get("app_version") == version or version in rule.get("verified_versions", []))
+            if "profile" in rule.get("recipe", {}):
+                # A reuse receipt can be committed after its replacement. Profiles
+                # are declarative updates, so receipt time and screen ratio must
+                # not undo a newer verified revision.
+                applicable = not version or known or rule.get("app_version") == "profile-override"
+                return (0 if applicable else 1, 0, rule.get("failures", 0), -rule["revision"])
             exact_ratio = _ratio_diff(rule) <= .02
             return (0 if known else 1, 0 if exact_ratio else 1, rule.get("failures", 0), -(rule.get("last_success_at") or rule.get("verified_at") or 0))
 
         return sorted([rule for rule in candidates if compatible(rule)], key=rank)
 
-    def get(self, package, step, observation=None):
-        return next(iter(self.candidates(package, step, observation)), None)
+    def get(self, package, step, observation=None, *, entry=None):
+        return next(iter(self.candidates(package, step, observation, entry=entry)), None)
 
-    def interrupts(self, package, observation=None):
+    def interrupts(self, package, observation=None, *, entry=None):
         """Learned dialogs/overlays for one app, each as (step, rule)."""
         prefix = f"{package}:interrupt."
         found = []
-        for key in self.all()["rules"]:
+        catalog = self.all()
+        for key in catalog["rules"]:
             if key.startswith(prefix):
                 step = key[len(package) + 1:]
-                rule = self.get(package, step, observation)
+                rule = next(iter(self.candidates(package, step, observation, entry=entry, catalog=catalog)), None)
                 if rule and "interrupt" in rule.get("recipe", {}):
                     found.append((step, rule))
         return found
 
-    def promote(self, package, step, recipe, observation, source):
+    def promote(self, package, step, recipe, observation, source, *, adoption_id=None, entry=None):
         validated = validate_recipe(recipe)
         with file_lock(self.root / ".rules.lock"):
             value = self.all()
             key = f"{package}:{step}"
             previous = value["rules"].get(key)
-            revision = (previous or {}).get("revision", 0) + 1
+            if adoption_id and any(r.get("adoption_id") == adoption_id for r in self._rules(value, package, step)):
+                return
+            revision = max((r["revision"] for r in self._rules(value, package, step)), default=0) + 1
             if previous:
                 write_json(self.root / "history" / f"{hashlib.sha256(key.encode()).hexdigest()[:16]}-{previous['revision']}.json", previous)
             variants = [*previous.get("variants", []), {k: v for k, v in previous.items() if k != "variants"}] if previous else []
             value["rules"][key] = {"revision": revision, "active": True, "recipe": validated, "source": source,
+                                    **({"adoption_id": adoption_id} if adoption_id else {}),
+                                    **({"entry": entry} if entry else {}),
                                     "verified_at": time.time(), "app_version": observation.version, "activity": observation.activity,
                                     "screen_size": list(observation.logical_size), "verified_versions": [observation.version],
                                     "successes": 0, "failures": 0, "variants": variants}
@@ -596,15 +622,24 @@ class RuleStore:
             return []
         return [rule for rule in [entry, *entry.get("variants", [])] if revision is None or rule["revision"] == revision]
 
-    def record_success(self, package, step, revision, observation):
+    def record_success(self, package, step, revision, observation, *, adoption_id=None):
         with file_lock(self.root / ".rules.lock"):
             value = self.all()
             changed = False
             for rule in self._rules(value, package, step, revision):
+                if not rule_eligible(rule, observation.version):
+                    continue
+                if adoption_id:
+                    receipts = rule.setdefault("success_receipts", [])
+                    if adoption_id in receipts:
+                        continue
+                    receipts.append(adoption_id)
                 versions = [v for v in rule.get("verified_versions", [rule.get("app_version")]) if v and v != observation.version]
+                rule.get("version_failures", {}).pop(observation.version, None)
+                if previous := rule.pop("invalidated_version", None):
+                    rule["blocked_versions"] = sorted({previous, *rule.get("blocked_versions", [])})
                 rule.update(active=True, failures=0, successes=rule.get("successes", 0) + 1, last_success_at=time.time(),
                             verified_versions=[*versions[-(VERSION_HISTORY - 1):], observation.version])
-                rule.pop("invalidated_version", None)
                 changed = True
             if changed:
                 write_json(self.file, value)
@@ -616,11 +651,19 @@ class RuleStore:
             rules = self._rules(value, package, step, revision)
             for rule in rules:
                 failures = rule.get("failures", 0) + 1
+                if version:
+                    counts = rule.setdefault("version_failures", {})
+                    failures = counts[version] = counts.get(version, 0) + 1
                 rule.update(failures=failures, last_failure_at=time.time(), last_error=reason)
                 if immediate or failures >= FAILURE_LIMIT:
                     rule.update(active=False, invalidated_at=time.time(), reason=reason)
                     if version:
+                        previous = rule.get("invalidated_version")
+                        rule["blocked_versions"] = sorted({version, *rule.get("blocked_versions", [])}
+                                                          | ({previous} if previous else set()))
                         rule["invalidated_version"] = version
+                    else:
+                        rule.pop("invalidated_version", None)
             if rules:
                 write_json(self.file, value)
 
@@ -630,6 +673,8 @@ class RuleStore:
         for key, entry in self.all()["rules"].items():
             for rule in [entry, *entry.get("variants", [])]:
                 report.append({"step": key, "revision": rule.get("revision"), "active": bool(rule.get("active")),
+                               **({"entry": rule["entry"]} if rule.get("entry") else {}),
+                               **({"blocked_versions": list(rule["blocked_versions"])} if rule.get("blocked_versions") else {}),
                                "source": rule.get("source"), "kind": next(iter(rule.get("recipe", {})), None),
                                "app_version": rule.get("app_version"), "verified_versions": rule.get("verified_versions", [rule.get("app_version")]),
                                "activity": rule.get("activity"), "successes": rule.get("successes", 0), "failures": rule.get("failures", 0),
@@ -656,8 +701,8 @@ class RuleStore:
         if entry not in PACKAGES:
             raise ValueError(f"未知平台入口：{entry}")
         package = PACKAGES[entry]
-        default_rule = self.get(package, "profile.default", observation)
-        entry_rule = self.get(package, f"profile.{entry}", observation)
+        default_rule = self.get(package, "profile.default", observation, entry=entry)
+        entry_rule = self.get(package, f"profile.{entry}", observation, entry=entry)
         p_def = (default_rule or {}).get("recipe", {}).get("profile")
         p_ent = (entry_rule or {}).get("recipe", {}).get("profile")
         return merge_profiles(p_def, p_ent)
@@ -672,44 +717,50 @@ class RuleStore:
             template_bytes: dict[str, bytes] = {}
             template_hashes: dict[str, str] = {}
             pkg_set: set[str] = set()
-            for key, entry in raw.get("rules", {}).items():
-                if not entry.get("active"):
-                    continue
+            for key, top in raw.get("rules", {}).items():
                 pkg = key.split(":", 1)[0]
                 if packages and pkg not in packages:
                     continue
-                recipe = entry.get("recipe")
-                try:
-                    validate_recipe(recipe)
-                except ValueError:
-                    continue
-                needed = _recipe_template_files(recipe)
-                missing_asset = False
-                staged: dict[str, bytes] = {}
-                for fname in needed:
-                    if Path(fname).name != fname:
-                        missing_asset = True
-                        break
-                    asset_path = (self.assets / fname).resolve()
-                    if not asset_path.is_relative_to(self.assets) or not asset_path.is_file():
-                        missing_asset = True
-                        break
-                    staged[fname] = asset_path.read_bytes()
-                if missing_asset:
-                    continue
-                for fname, data in staged.items():
-                    template_bytes[fname] = data
-                    template_hashes[fname] = hashlib.sha256(data).hexdigest()
-                versions = [v for v in entry.get("verified_versions", [entry.get("app_version")]) if v]
-                exported_rules[key] = {
-                    "recipe": recipe,
-                    "source": entry.get("source", "agent"),
-                    "app_version": entry.get("app_version"),
-                    "verified_versions": versions[-VERSION_HISTORY:],
-                    "activity": entry.get("activity"),
-                    "screen_size": list(entry.get("screen_size") or []),
-                }
-                pkg_set.add(pkg)
+                portable = []
+                for entry in [top, *reversed(top.get("variants", []))]:
+                    if not entry.get("active"):
+                        continue
+                    recipe = entry.get("recipe")
+                    try:
+                        validate_recipe(recipe)
+                    except ValueError:
+                        continue
+                    needed = _recipe_template_files(recipe)
+                    missing_asset = False
+                    staged: dict[str, bytes] = {}
+                    for fname in needed:
+                        if Path(fname).name != fname:
+                            missing_asset = True
+                            break
+                        asset_path = (self.assets / fname).resolve()
+                        if not asset_path.is_relative_to(self.assets) or not asset_path.is_file():
+                            missing_asset = True
+                            break
+                        staged[fname] = asset_path.read_bytes()
+                    if missing_asset:
+                        continue
+                    for fname, data in staged.items():
+                        template_bytes[fname] = data
+                        template_hashes[fname] = hashlib.sha256(data).hexdigest()
+                    versions = [v for v in entry.get("verified_versions", [entry.get("app_version")]) if v]
+                    portable.append({
+                        **({"entry": entry["entry"]} if entry.get("entry") else {}),
+                        "blocked_versions": list(entry.get("blocked_versions", [])),
+                        "recipe": recipe,
+                        "source": entry.get("source", "agent"),
+                        "app_version": entry.get("app_version"),
+                        "verified_versions": versions[-VERSION_HISTORY:],
+                        "activity": entry.get("activity"),
+                        "screen_size": list(entry.get("screen_size") or []),
+                    })
+                if portable:
+                    exported_rules[key] = {**portable[0], "variants": list(reversed(portable[1:]))}
+                    pkg_set.add(pkg)
             exported_lessons = []
             if include_lessons:
                 from .lessons import LessonStore
@@ -786,15 +837,31 @@ class RuleStore:
                 if hashlib.sha256(data).hexdigest() != digest:
                     raise ValueError(f"模板文件校验失败：{fname}")
                 validated_templates[fname] = data
-            validated_rules: dict[str, dict] = {}
-            for key, item in incoming_rules.items():
-                if ":" not in str(key) or not isinstance(item, dict):
+            from .platforms import PACKAGES
+            validated_rules = []
+            for key, top in incoming_rules.items():
+                if ":" not in key or not isinstance(top, dict) or not isinstance(top.get("variants", []), list):
                     raise ValueError(f"无效规则条目：{key}")
-                recipe = validate_recipe(item.get("recipe"))
-                for fname in _recipe_template_files(recipe):
-                    if fname not in validated_templates:
-                        raise ValueError(f"规则 {key} 引用的模板未在规则包中校验：{fname}")
-                validated_rules[key] = {**item, "recipe": recipe}
+                pkg = key.split(":", 1)[0]
+                for ordinal, item in enumerate([top, *top.get("variants", [])]):
+                    if not isinstance(item, dict) or ordinal and "variants" in item:
+                        raise ValueError(f"无效规则变体：{key}")
+                    owner = item.get("entry")
+                    if owner is not None and (not isinstance(owner, str) or PACKAGES.get(owner) != pkg):
+                        raise ValueError(f"入口与应用不匹配：{key}")
+                    for field in ("verified_versions", "blocked_versions"):
+                        values = item.get(field, [])
+                        if not isinstance(values, list) or any(not isinstance(v, str) for v in values):
+                            raise ValueError(f"规则版本字段无效：{key}")
+                    size = item.get("screen_size", [])
+                    if size and (not isinstance(size, list) or len(size) != 2
+                                 or not all(type(n) is int and n > 0 for n in size)):
+                        raise ValueError(f"规则屏幕尺寸无效：{key}")
+                    recipe = validate_recipe(item.get("recipe"))
+                    for fname in _recipe_template_files(recipe):
+                        if fname not in validated_templates:
+                            raise ValueError(f"规则 {key} 引用的模板未在规则包中校验：{fname}")
+                    validated_rules.append((key, {**item, "recipe": recipe}, ordinal == 0))
             incoming_lessons = []
             if include_lessons and "lessons.json" in archive.namelist():
                 try:
@@ -817,9 +884,11 @@ class RuleStore:
                         templates_copied += 1
             value = self.all()
             now = time.time()
-            for key, item in validated_rules.items():
+            for key, item, is_top in validated_rules:
                 versions = [v for v in (item.get("verified_versions") or [item.get("app_version")]) if v]
                 fresh_rule = {
+                    **({"entry": item["entry"]} if item.get("entry") else {}),
+                    "blocked_versions": list(item.get("blocked_versions", [])),
                     "revision": 1,
                     "active": True,
                     "recipe": item["recipe"],
@@ -837,36 +906,33 @@ class RuleStore:
                     value["rules"][key] = {**fresh_rule, "variants": []}
                     added += 1
                     continue
-                same_top = (existing.get("recipe") == fresh_rule["recipe"]
-                            and existing.get("activity") == fresh_rule["activity"])
-                if same_top:
-                    combined = [v for v in existing.get("verified_versions", []) if v]
-                    for v in versions:
-                        if v not in combined:
-                            combined.append(v)
-                    existing["verified_versions"] = combined[-VERSION_HISTORY:]
-                    existing["active"] = True
-                    existing.pop("invalidated_version", None)
-                    merged += 1
-                    continue
-                if replace:
-                    revision = int(existing.get("revision", 0)) + 1
-                    write_json(self.root / "history" / f"{hashlib.sha256(key.encode()).hexdigest()[:16]}-{existing.get('revision', 0)}.json", existing)
-                    variants = [*existing.get("variants", []), {k: v for k, v in existing.items() if k != "variants"}]
-                    value["rules"][key] = {**fresh_rule, "revision": revision, "variants": variants}
+                variants = existing.setdefault("variants", [])
+                rows = [existing, *variants]
+                match = next((v for v in rows if v.get("recipe") == fresh_rule["recipe"]
+                              and v.get("entry") == fresh_rule.get("entry")
+                              and v.get("activity") == fresh_rule["activity"]
+                              and (not _recipe_uses_template(fresh_rule["recipe"])
+                                   or v.get("screen_size") == fresh_rule["screen_size"])), None)
+                if match:
+                    combined = list(dict.fromkeys([*match.get("verified_versions", []), *versions]))
+                    match["verified_versions"] = combined[-VERSION_HISTORY:]
+                    match["blocked_versions"] = sorted(set(match.get("blocked_versions", []))
+                                                       | set(fresh_rule["blocked_versions"]))
+                    if match is existing or not (replace and is_top):
+                        merged += 1
+                        continue
+                fresh_rule["revision"] = max(int(row.get("revision", 0)) for row in rows) + 1
+                if replace and is_top:
+                    history = f"{hashlib.sha256(key.encode()).hexdigest()[:16]}-{existing.get('revision', 0)}.json"
+                    write_json(self.root / "history" / history, existing)
+                    # Move an existing variant with its counters and version bans intact.
+                    prior = [v for v in variants if v is not match]
+                    prior.append({k: v for k, v in existing.items() if k != "variants"})
+                    value["rules"][key] = {**(match or fresh_rule), "variants": prior}
                     replaced += 1
                 else:
-                    existing_variants = existing.setdefault("variants", [])
-                    duplicate_variant = any(
-                        v.get("recipe") == fresh_rule["recipe"] and v.get("activity") == fresh_rule["activity"]
-                        for v in existing_variants
-                    )
-                    if duplicate_variant:
-                        merged += 1
-                    else:
-                        max_rev = max([int(existing.get("revision", 1)), *(int(v.get("revision", 0)) for v in existing_variants)])
-                        existing_variants.append({**fresh_rule, "revision": max_rev + 1})
-                        variants_added += 1
+                    variants.append(fresh_rule)
+                    variants_added += 1
             write_json(self.file, value)
 
         lessons_imported = 0

@@ -1,8 +1,10 @@
 """Compact, token-efficient execution log summarizer for Agent & human review."""
 from __future__ import annotations
 
+from collections import Counter, defaultdict
 from datetime import datetime
 import json
+from math import isfinite
 from pathlib import Path
 import platform
 import statistics
@@ -10,6 +12,7 @@ import tempfile
 from zipfile import ZIP_DEFLATED, ZipFile
 
 from .storage import read_json
+from .tasks import intervention_counts
 
 
 _NOISY_EVENTS = frozenset({
@@ -27,6 +30,7 @@ _ISSUE_EVENTS = frozenset({
     "answer_capture_failed",
     "question_incomplete",
     "question_failed_continued",
+    "entry_quota_exhausted_skipped",
     "batch_stopped_consecutive_failures",
     "recovery_started",
     "recovery_dispatched",
@@ -42,6 +46,7 @@ _PROMOTE_EVENTS = frozenset({
     "rule_promoted",
     "flow_rule_promoted",
     "layout_rule_promoted",
+    "profile_rule_promoted",
     "interrupt_rule_promoted",
     "lesson_promoted",
 })
@@ -104,6 +109,66 @@ def _load_events(events_file: Path) -> list[dict]:
             except ValueError:
                 continue
     return rows
+
+
+def run_statistics(directory):
+    """Count requests across retries, but count completed questions only once."""
+    root = Path(directory) / "调试产物"
+    state = read_json(root / "run.json")
+    timings = {}
+    durations = {}
+    requests, resumed, restored = Counter(), Counter(), Counter()
+    with (root / "events.jsonl").open(encoding="utf-8") as stream:
+        for line in stream:
+            row = json.loads(line)
+            event, entry = row.get("event"), row.get("entry")
+            if isinstance(row.get("seconds"), (int, float)):
+                timings.setdefault(event, []).append(row["seconds"])
+            if event == "repair_requested":
+                requests[entry, row.get("question_index")] += 1
+            elif event == "question_complete":
+                durations[entry, row.get("question_index")] = row.get("uninterrupted_seconds")
+            elif event == "goal_route_replayed" and row.get("resumed"):
+                resumed[entry] += 1
+            elif event == "restore_navigation":
+                restored[entry] += 1
+    tasks = state.get("tasks", [])
+    counts = {(t["entry"], t["index"]): max(t.get("repair_requests", 0), requests[t["entry"], t["index"]])
+              for t in tasks}
+    accounted = bool(state.get("batch_id")) and sum(counts.values()) == state.get("agent_requests", 0)
+    entries = {}
+    samples = defaultdict(list)
+    for task in tasks:
+        entry = task["entry"]
+        row = entries.setdefault(entry, {
+            "tasks": 0, "captured": 0, "entry_not_found": 0, "agent_requests": 0,
+            "completed_without_handoff": 0, "completed_after_handoff": 0,
+            "host_interventions": 0, "user_assists": 0, "saved_rule_reuses": 0,
+            "resumed_route_steps": resumed[entry], "automatic_restore_steps": restored[entry]})
+        row["tasks"] += 1
+        n = counts[entry, task["index"]]
+        row["agent_requests"] += n
+        for key in ("host_interventions", "user_assists"):
+            row[key] += task.get(key, 0)
+        if task.get("status") == "complete":
+            row["entry_not_found" if task.get("outcome") == "entry_not_found" else "captured"] += 1
+            row["saved_rule_reuses"] += len(task.get("verified_reuses", ()))
+            assisted = n or task.get("host_interventions") or task.get("user_assists")
+            row["completed_after_handoff" if assisted else "completed_without_handoff"] += 1
+            elapsed = durations.get((entry, task["index"]))
+            if (accounted and not assisted and task.get("outcome") == "captured"
+                    and type(elapsed) in (float, int) and isfinite(elapsed) and elapsed >= 0):
+                samples[entry].append(elapsed)
+    for entry, row in entries.items():
+        values = samples[entry]
+        row["timed_captures"] = len(values)
+        row["median_uninterrupted_seconds"] = round(statistics.median(values), 3) if values else None
+        if not accounted:
+            row.update(completed_without_handoff=None, completed_after_handoff=None, agent_requests=None)
+    return {"timings": {key: {"samples": len(items), "median_seconds": round(statistics.median(items), 3)}
+                        for key, items in timings.items()},
+            **intervention_counts(state), "agent_requests": state.get("agent_requests", 0),
+            "recovery_actions": len(state.get("recovery_actions", [])), "by_entry": entries}
 
 
 def _compact_issue(row: dict) -> dict:
@@ -243,6 +308,8 @@ def summarize_run_log(
             per_task_events.setdefault((en, q_idx), []).append(row)
 
     tasks_state = state.get("tasks", [])
+    if state.get("batch_id"):
+        saved_reuses = sum(len(t.get("verified_reuses", [])) for t in tasks_state if t.get("status") == "complete")
     captured = sum(1 for t in tasks_state if t.get("status") == "complete" and t.get("outcome") == "captured")
     not_found = sum(1 for t in tasks_state if t.get("status") == "complete" and t.get("outcome") == "entry_not_found")
     failed = sum(1 for t in tasks_state if t.get("status") == "failed")
@@ -266,6 +333,7 @@ def summarize_run_log(
             "failed": failed,
             "needs_repair": needs_repair,
             "agent_requests": state.get("agent_requests", 0),
+            **intervention_counts(state),
             "saved_rule_reuses": saved_reuses,
             "rules_promoted": promotions,
             "recovery_actions": len(state.get("recovery_actions", [])),
@@ -357,6 +425,8 @@ def summarize_fleet_log(
         "failed": 0,
         "needs_repair": 0,
         "agent_requests": 0,
+        "host_interventions": 0,
+        "user_assists": 0,
         "saved_rule_reuses": 0,
         "rules_promoted": 0,
         "recovery_actions": 0,

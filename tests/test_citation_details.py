@@ -1,6 +1,7 @@
 """douyin-direct expanded literature citation detail screenshot capture & verification."""
 import io
 import random
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
@@ -420,6 +421,48 @@ def test_detail_validator_rejects_blank_and_wrong_title():
     assert not _citation_detail_valid(wrong_obs, "养血清脑颗粒联合按摩手法", PACKAGE)
 
 
+def test_citation_native_loading_waits_for_a_real_frame_before_ocr(tmp_path):
+    phone = FakeDirectCitationPhone()
+    source = phone.observe()
+    phone.open_detail = phone.items[0]
+    ready = phone.observe()
+    loading = replace(ready, nodes=[*ready.nodes, {
+        "package": PACKAGE, "class_name": "android.widget.ProgressBar", "bounds": (50, 300, 160, 420)
+    }])
+    frames = iter((loading, ready))
+    reads = []
+    phone.observe = lambda **kw: next(frames)
+    phone.recognize = lambda obs: reads.append(obs)
+    phone.probe_image = lambda: ready.png
+    cap = AnswerCapture(phone, FakeEngine(tmp_path))
+    cap.package, cap.viewport = PACKAGE, answer_viewport(source)
+    cap.geometry = source.logical_size, source.physical_size
+    cap._sleep = lambda _: None
+    item = cap._wait_citation_detail(source, {"index": 1, "title": phone.items[0][1]}, (180, 475))
+    assert item is ready
+    assert len(reads) == 1 and reads[0] is ready
+
+
+@pytest.mark.parametrize("ocr_time", [0, .37])
+def test_citation_probes_follow_ocr_without_stacking_delay_on_a_slow_phone(tmp_path, ocr_time):
+    phone = FakeDirectCitationPhone()
+    source = phone.observe()
+    phone.open_detail = phone.items[0]
+    cap = AnswerCapture(phone, FakeEngine(tmp_path))
+    cap.package, cap.viewport = PACKAGE, answer_viewport(source)
+    cap.geometry = source.logical_size, source.physical_size
+    now, probes = [0.0], []
+    cap._clock = lambda: now[0]
+    cap._sleep = lambda dt: now.__setitem__(0, now[0] + dt)
+    phone.recognize = lambda obs: cap._sleep(ocr_time)
+    phone.probe_image = lambda: (probes.append(now[0]), phone.screenshot())[1]
+    detail = cap._wait_citation_detail(source, {"index": 1, "title": phone.items[0][1]}, (180, 475))
+    assert detail.activity == DETAIL_ACTIVITY
+    assert cap._return_from_citation_detail(detail).activity == source.activity
+    first = max(.2, ocr_time)
+    assert probes == pytest.approx([first, first + .45 + max(.18, ocr_time)])
+
+
 def test_long_literature_list_scrolls_and_restores_question_top(tmp_path, monkeypatch):
     items = [
         (i, f"偏头痛临床用药疗效观察文献第{i}篇", f"偏头痛临床用药疗效观察文献第{i}篇完整标题", False)
@@ -488,6 +531,61 @@ def test_citation_detail_settle_ignores_status_bar_clock_tick(tmp_path, monkeypa
     assert result["citation_details"]["complete"] is True and ticks[0] >= 1
 
 
+def test_long_detail_still_moving_at_scroll_limit_is_incomplete(tmp_path):
+    phone = FakeDirectCitationPhone(long_indices={1})
+    source = phone.observe()
+    phone.open_detail = phone.items[0]
+    top = phone.observe()
+    cap = AnswerCapture(phone, FakeEngine(tmp_path))
+    cap.package, cap.viewport = PACKAGE, answer_viewport(source)
+    cap.geometry = source.logical_size, source.physical_size
+    cap._sleep = lambda _: None
+
+    def moving(start, end, duration, expected_package):
+        assert expected_package == PACKAGE
+        phone.detail_scroll += 55
+
+    phone.swipe = moving
+    with pytest.raises(CaptureError, match="未确认.*底"):
+        cap._scroll_citation_detail_to_bottom(source, top, {"index": 1})
+
+
+@pytest.mark.parametrize("condition", ["activity", "resize", "loading", "blank", "unstable"])
+def test_detail_scroll_rechecks_each_landing_before_any_more_gestures(tmp_path, condition):
+    phone = FakeDirectCitationPhone(long_indices={1})
+    source = phone.observe()
+    phone.open_detail = phone.items[0]
+    top = phone.observe()
+    cap = AnswerCapture(phone, FakeEngine(tmp_path))
+    cap.package, cap.viewport = PACKAGE, answer_viewport(source)
+    cap.geometry = source.logical_size, source.physical_size
+    cap._sleep = lambda _: None
+    original, reads = phone.observe, []
+
+    def read(**kw):
+        scene = original(**kw)
+        reads.append(1)
+        if len(reads) == 1:
+            return scene
+        if condition == "activity":
+            return replace(scene, activity="OtherActivity")
+        if condition == "resize":
+            return replace(scene, logical_size=(360, 800))
+        if condition == "loading":
+            return replace(scene, nodes=[*scene.nodes, {
+                "class_name": "android.widget.ProgressBar", "package": PACKAGE, "bounds": (10, 20, 40, 50)
+            }])
+        if condition == "blank":
+            return replace(scene, png=_make_detail_png(1, blank=True))
+        return scene
+
+    phone.observe = read
+    phone.probe_image = lambda: top.png
+    with pytest.raises(CaptureError):
+        cap._scroll_citation_detail_to_bottom(source, top, {"index": 1})
+    assert len([c for c in phone.calls if c[0] == "detail_swipe"]) == 1
+
+
 def test_long_citation_detail_captures_both_top_and_bottom_company_and_verifies(tmp_path, monkeypatch):
     """Long scrollable citation detail pages capture both top (回答_参考文献_001.png) and bottom
     (回答_参考文献_001_底部.png with company attribution), while short pages deliver 1 PNG without swiping."""
@@ -535,6 +633,17 @@ def test_long_citation_detail_captures_both_top_and_bottom_company_and_verifies(
     write_json(tmp_path / "run/调试产物/run.json", engine.state)
     verified = verify_run(tmp_path / "run")
     assert verified["complete"] is True, verified["problems"]
+
+    # The last confirming swipe must be replayable independently of the
+    # delivered bottom image. Short non-scrollable details need no probe.
+    assert item1.get("end_observation") and not item2.get("end_observation")
+    end = Path(item1["end_observation"]) / "screen.png"
+    assert end.parent != Path(item1["bottom_observation"])
+    original_end = end.read_bytes()
+    end.write_bytes((Path(item1["observation"]) / "screen.png").read_bytes())
+    with pytest.raises(CaptureError, match="文献详情.*末端"):
+        verify_capture_images(result, debug, delivery)
+    end.write_bytes(original_end)
 
     # Tampering with bottom PNG fails verification.
     (delivery / "回答_参考文献_001_底部.png").write_bytes(_make_detail_png(999, scale=1.5))
