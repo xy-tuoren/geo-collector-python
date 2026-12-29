@@ -1015,3 +1015,37 @@ def test_doubao_late_mounting_livestream_card_settles_and_completes(tmp_path):
     assert doubao.dynamic_media_regions(final, cap.viewport)
     assert any(ev == "answer_generation_complete" for ev, _ in eng.events)
     assert phone.clock_val < 20.0
+
+
+def test_doubao_dual_livestream_carousel_switch_recognized_as_scroll_end(tmp_path):
+    """Regression for real doubao/001 dual-livestream switch: when Doubao switches its single
+    ttlive_player_render_view from the left card in frame N to the right card in frame N+1
+    at the bottom of the answer, _stable_with_pair_media must still recognize unchanged static content."""
+    from geo_collector.capture import AnswerCapture
+
+    W, H = 540, 1200
+
+    def _frame(left_color, active_side):
+        img = Image.new("RGB", (W, H), "#ffffff")
+        draw = ImageDraw.Draw(img)
+        draw.text((24, 150), "烫伤膏推荐完成，以下为直播间参考：", fill="#111111")
+        draw.rectangle((38, 220, 308, 680), fill=left_color)
+        draw.rectangle((318, 220, 520, 680), fill=(210, 215, 220))
+        draw.text((24, 740), "以上建议仅供参考，具体用药请遵医嘱。", fill="#222222")
+        nodes = _base_doubao_nodes() + _toolbar_nodes(y=840)
+        box = (38, 220, 308, 680) if active_side == "left" else (318, 220, 520, 680)
+        nodes.append(_node("ttlive_player_render_view", cls="android.view.View", bounds=box))
+        return _make_obs(nodes, img, [])
+
+    obs_prev = _frame((20, 80, 200), "left")
+    obs_curr = _frame((180, 40, 60), "right")
+
+    class DummyEngine:
+        state = {"entry": "doubao", "index": 1}
+
+    cap = AnswerCapture(None, DummyEngine(), answer_page_check=doubao.answer_ready, answer_page_error=doubao.ANSWER_PAGE_ERROR)
+    cap.package = DOUBAO_PKG
+    vp = answer_viewport(obs_prev)
+    ok, used_boxes = cap._stable_with_pair_media(obs_prev, obs_curr, vp, max_jitter=2)
+    assert ok is True
+    assert used_boxes == doubao.dynamic_media_regions(obs_prev, vp)

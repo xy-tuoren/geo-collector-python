@@ -381,6 +381,39 @@ class AnswerCapture:
                 boxes.append(box)
         return boxes or None
 
+    def _stable_with_pair_media(self, current, after, bounds, *, max_jitter: int = 0):
+        """Check pixel stability across two frames, tolerating carousel player switches between frames.
+
+        Every candidate exclude list stays strictly within the kernel's <=48% area & <=2 boxes budget.
+        """
+        after_boxes = self._media_exclude_boxes(after, bounds)
+        current_boxes = self._media_exclude_boxes(current, bounds)
+        candidates = [after_boxes]
+        if current_boxes and current_boxes != after_boxes:
+            candidates.append(current_boxes)
+            if after_boxes:
+                fw = int(bounds[2]) - int(bounds[0])
+                fh = int(bounds[3]) - int(bounds[1])
+                merged = []
+                used = 0.0
+                for box in (*current_boxes, *after_boxes):
+                    if box in merged or len(merged) >= 2:
+                        continue
+                    area = float((box[2] - box[0]) * (box[3] - box[1]))
+                    if used + area <= fw * fh * 0.48:
+                        merged.append(box)
+                        used += area
+                if merged and merged not in candidates:
+                    candidates.append(merged)
+        for cand in candidates:
+            if max_jitter > 0:
+                ok = stable_with_jitter(current.png, after.png, max_jitter=max_jitter, bounds=bounds, exclude_boxes=cand)
+            else:
+                ok = stable(current.png, after.png, bounds=bounds, exclude_boxes=cand)
+            if ok:
+                return True, cand
+        return False, after_boxes
+
     def _settled(self, initial=None, *, deadline=None, navigation=False, need_ocr=None, first_probe=None,
                  reuse_ocr_from=None, reuse_bounds=None):
         from .device import DeviceError
@@ -647,8 +680,8 @@ class AnswerCapture:
                         break
             content_seen = content_seen or _answer_content_visible(after, self.viewport, question)
             compare_bounds = self._stability_bounds(after, navigation=use_nav)
-            compare_exclude = self._media_exclude_boxes(after, compare_bounds)
-            if platform_complete and not loading and stable(current.png, after.png, bounds=compare_bounds, exclude_boxes=compare_exclude):
+            is_quiet, _ = self._stable_with_pair_media(current, after, compare_bounds, max_jitter=0)
+            if platform_complete and not loading and is_quiet:
                 unchanged += 1
             else:
                 unchanged, quiet_since = 0, self._clock()
@@ -806,8 +839,8 @@ class AnswerCapture:
                 seam = direct_scroll_seam(current, after, self.viewport, direction)
                 self._direct_backtrack.append({"observation": path, "seam": seam})
             compare_bounds = self._stability_bounds(after, navigation=use_nav)
-            compare_exclude = self._media_exclude_boxes(after, compare_bounds)
-            unchanged = unchanged + 1 if stable(current.png, after.png, bounds=compare_bounds, exclude_boxes=compare_exclude) else 0
+            is_quiet, _ = self._stable_with_pair_media(current, after, compare_bounds, max_jitter=0)
+            unchanged = unchanged + 1 if is_quiet else 0
             current = after
         # Always check the final settled frame before declaring a timeout.
         target = direct_question_bubble(current, question, self.viewport) if direct else question_bubble(current, question, self.viewport)
@@ -2074,10 +2107,12 @@ class AnswerCapture:
             current_bounds, _ = capture_viewport(current, self.viewport)
             after_bounds, frame_info = capture_viewport(after, self.viewport)
             jitter = int(getattr(self._platform(), "SCROLL_END_JITTER_PX", 0))
-            end_media = self._media_exclude_boxes(after, after_bounds)
-            if current_bounds == after_bounds and stable_with_jitter(
-                current.png, after.png, max_jitter=jitter, bounds=after_bounds, exclude_boxes=end_media
-            ):
+            end_ok, end_media = (
+                self._stable_with_pair_media(current, after, after_bounds, max_jitter=jitter)
+                if current_bounds == after_bounds
+                else (False, None)
+            )
+            if end_ok:
                 # A read-only resume comparison is not an end-of-scroll probe.
                 unchanged += int(distance is not None)
                 if distance is not None:
