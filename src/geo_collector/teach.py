@@ -112,6 +112,16 @@ def goal_check(step, task, run_directory=None):
     }
     if step and step.endswith(".focus_input") and entry:
         return lambda o: edit(o, entry, focused=True) is not None
+    if step and step.endswith(".input_question") and entry and platform is not None:
+        def _input_matched(o):
+            if o.package != PACKAGES.get(entry):
+                return False
+            field = edit(o, entry, focused=True)
+            if field is None and getattr(platform, "ALLOW_UNFOCUSED_SEND_READBACK", False):
+                field = edit(o, entry, focused=False)
+            return bool(field is not None and str(field.get("text", "")) == question)
+
+        return _input_matched
     if platform is not None and platform.REENTER_SUPPORTED:
         if step == entry + ".open_search":
             return lambda o: edit(o, entry) is not None

@@ -259,6 +259,19 @@ def test_doubao_completion_controls_and_loading_checks():
     assert not doubao.answer_complete_visible(obs_loading)
 
 
+def test_doubao_dynamic_media_regions_detects_video_surface_and_ignores_text():
+    video_nodes = _base_doubao_nodes() + [
+        _node("video_player_container", cls="android.view.TextureView", bounds=(40, 260, 310, 740)),
+        _node("", text="这是一段正常的医学科普回答正文文字内容，不应该被识别为视频播放器卡片区域。",
+              cls="android.widget.TextView", bounds=(320, 260, 520, 740)),
+        # Full-width wrapper should be ignored (> 65% width)
+        _node("video_feed_wrapper", cls="android.widget.FrameLayout", bounds=(0, 200, W, 900)),
+    ]
+    obs = _make_obs(video_nodes)
+    regions = doubao.dynamic_media_regions(obs, (0, 130, W, 1000))
+    assert regions == [[36, 126, 314, 614]]
+
+
 def test_doubao_viewport_occlusion_question_bubble_and_citations():
     question = "冠心病吃什么中成药"
     im = Image.new("RGB", (W, H), "white")
@@ -915,3 +928,90 @@ def test_doubao_16_reference_bottom_sheet_end_to_end_and_verify(tmp_path, monkey
     verified = cli.verify_run(run_dir)
     assert verified["complete"] is True and not verified["problems"], verified
     assert verified["captured"] == 1 and verified["agent_requests"] == 0
+
+
+def test_doubao_late_mounting_livestream_card_settles_and_completes(tmp_path):
+    """Regression for real doubao/001 timeout: a livestream card that mounts AFTER probe #3
+    must still be discovered via periodic dynamic_media_regions refresh and excluded in _complete()."""
+    from geo_collector.capture import AnswerCapture
+
+    class LateLivestreamDoubaoPhone:
+        serial = "doubao-late-live"
+        package = DOUBAO_PKG
+
+        def __init__(self):
+            self.question = "烫伤膏哪个品牌好？"
+            self.tick = 0
+            self.clock_val = 0.0
+
+        def recognize(self, obs):
+            return obs.texts
+
+        def _render_frame(self):
+            self.tick += 1
+            W, H = 540, 1200
+            img = Image.new("RGB", (W, H), "#ffffff")
+            draw = ImageDraw.Draw(img)
+            draw.text((24, 150), "烫伤膏推荐如下：冰王烧烫膏、美宝湿润烧伤膏。", fill="#111111")
+            nodes = _base_doubao_nodes()
+            nodes.append(_node("", text="烫伤膏哪个品牌好？", cls="android.widget.TextView",
+                               bounds=(200, 150, 510, 200), clickable=True))
+            if self.clock_val < 3.0:
+                # Active text streaming (changes every probe, NO livestream player yet!)
+                draw.text((24, 220), f"正在流式输出第 {self.tick} 段文字...", fill="#111111")
+                nodes.append(_node("action_stop", desc="停止生成", bounds=(460, 1085, 520, 1145), clickable=True))
+            else:
+                # Generation finished and mounted an auto-playing livestream card (pixels change every probe!)
+                color = ((self.tick * 53) % 250, (self.tick * 97) % 250, (self.tick * 131) % 250)
+                draw.rectangle((40, 260, 309, 739), fill=color)
+                draw.text((24, 780), "以上建议仅供参考。", fill="#222222")
+                nodes.append(_node("ttlive_player_render_view", cls="android.view.View", bounds=(40, 260, 310, 740)))
+                nodes.extend(_toolbar_nodes(y=880))
+            return _make_obs(nodes, img, [
+                {"text": "烫伤膏推荐如下：冰王烧烫膏、美宝湿润烧伤膏。", "confidence": 0.99, "bounds": (24, 150, 500, 180)},
+            ])
+
+        def observe(self, ocr=False):
+            return self._render_frame()
+
+        def screenshot(self):
+            return self._render_frame().png
+
+        def probe_image(self):
+            return self._render_frame().png
+
+        def swipe(self, start, end, duration=0.4, expected_package=None):
+            pass
+
+    phone = LateLivestreamDoubaoPhone()
+
+    class DummyEngine:
+        state = {"entry": "doubao", "index": 1}
+        def __init__(self):
+            self.events = []
+        def log(self, event, **fields):
+            self.events.append((event, fields))
+        def observe(self, ocr=False):
+            return phone.observe(ocr=ocr)
+        def save(self):
+            pass
+
+    eng = DummyEngine()
+    cap = AnswerCapture(phone, eng, answer_page_check=doubao.answer_ready, answer_page_error=doubao.ANSWER_PAGE_ERROR)
+    cap._clock = lambda: phone.clock_val
+    cap._sleep = lambda dt: setattr(phone, "clock_val", phone.clock_val + max(0.05, float(dt)))
+    cap.package = DOUBAO_PKG
+    cap.question = phone.question
+    cap.counter = 0
+    cap.attempt = tmp_path / "attempt"
+    cap.attempt.mkdir(parents=True, exist_ok=True)
+    obs0 = phone.observe()
+    cap.geometry = (tuple(obs0.logical_size), tuple(obs0.physical_size))
+    cap.viewport = answer_viewport(obs0)
+    cap._last = obs0
+
+    final = cap._complete(obs0, phone.question)
+    assert final is not None
+    assert doubao.dynamic_media_regions(final, cap.viewport)
+    assert any(ev == "answer_generation_complete" for ev, _ in eng.events)
+    assert phone.clock_val < 20.0

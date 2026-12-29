@@ -76,3 +76,19 @@
 | `automatic_restore_steps` | 已记录的自动找回动作数，包括打开原生对话列表和回滑查找原题。 |
 
 现场、原题、候选表、截图、规则、模板与断点均保存在本地忽略目录。只在模拟设备上做会发送问题的自动化测试。真实采集按用户授权的原批次操作。
+
+## 双墙自愈架构（7 工具 Agent 接管 + 0-token 快路径 Playbook）
+
+在保留原有 `repair`/`teach`/`recover` 兼容协议的基础上，新增面向现代 Agent 与 MCP 的双墙自愈体系（全程由当前对话 Agent 驱动，无需额外配置模型或 API Key）：
+
+1. **Agent 接管墙（极简 7 工具，CLI 与 MCP 双形态）**：
+   - CLI 形态：`geo-collect agent <批次目录> {observe|tap|type|swipe|press|dispatch-send|capture-scroll|finish}`。
+   - MCP 形态：`geo-collect mcp --run <批次目录>`（纯标准库 stdio JSON-RPC 2.0，暴露 `phone_observe`、`phone_tap`、`phone_type`、`phone_swipe`、`phone_press`、`phone_dispatch_send`、`kernel_capture_scroll`、`batch_status`、`batch_resume`）。
+   - `tap --point X Y` 自动编译为可复用的语义选择器（优先 `resource_id`/`description`/`text`）或带区域约束的 SHA256 视觉模板，永不保存裸坐标；`dispatch-send` 受硬件发送锁（`unattempted -> submitting/uncertain -> confirmed`）与完整原题回读双重保护，绝不重复发送。
+2. **快路径 Playbook 录制与团队同步**：
+   - Agent 接管成功的导航轨迹在整题通过独立验收后编译晋升到 `<rule_dir>/playbooks.json`（保留前后页面守卫、剪去死循环与临时排障动作、绝不包含发送步骤）。
+   - 后续新题由 `StepEngine` 直接 0-token 回放 Playbook；同一版本连续失败 3 次自动失活降级。
+   - 团队共享：`geo-collect rules export/import` 自动打包并 SHA256 校验 `playbooks.json` 与模板；`geo-collect rules sync --from <目录或ZIP>` / `--to <目录或ZIP>` 一键完成规则、Playbook、画像与模板同步。
+3. **动态媒体/视频卡静态列 3-band 校验与冷启动加固**：
+   - `Device.launch()` 在窗口切换后显式等待目标应用 UI 层级挂载就绪，消除 EMUI/荣耀冷启动 `ObservationChanged`。
+   - 豆包等入口内嵌自动播放视频/直播卡（如 `ttlive_player_render_view`）时，在保留 `>=30%` 静态水平列与 `>=40%` 遮罩外像素面积的前提下，采用静态列 3-band 独立投票 + 遮罩外全宽逐像素零差异核验，并同步用于帧稳定与滚动到底探测；离线 `verify` 复验同一 `media_regions` 证据。遇到未暴露原生 ID 的视频卡导致 `weak_bands` 时，诊断自动输出 `diff_bbox` 与 `suspected_dynamic_media`，可通过 `agent capture-scroll --media-box` 验证并登记。

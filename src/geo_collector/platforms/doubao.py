@@ -787,6 +787,15 @@ def citation_expand_spec(state):
     return tuple(defaults), (r"参考\s*\d+\s*篇资料",)
 
 
+def dynamic_media_regions(observation, frame_bounds) -> list[list[int]]:
+    """Detect embedded auto-play video/media cards inside Doubao's message_list."""
+    from .common import detect_dynamic_media_regions
+
+    msg_list = message_list_node(observation)
+    list_bounds = msg_list["bounds"] if msg_list is not None else None
+    return detect_dynamic_media_regions(observation, frame_bounds, package=PACKAGE, container_bounds=list_bounds)
+
+
 def citation_sheet_close_spec():
     defaults = (
         {"actions": [{"type": "tap", "target": {"kind": "node", "attr": "resource_id", "value": f"{PACKAGE}:id/bottom_sheet_close"}}]},

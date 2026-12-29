@@ -521,3 +521,128 @@ def test_real_shared_capture_validates_toutiao_body_and_terminal_medicines(tmp_p
         assert len(device.swipes) == device.body_swipes_when_drawer_open
     else:
         assert result["citations_expanded"] and not result["products"]["present"]
+
+
+def test_toutiao_clears_prior_query_via_native_clear_button_before_typing(tmp_path):
+    """Toutiao id/cx has empty class_name; prior query must be cleared via id/ee ('清除') before typing."""
+
+    class StickyQueryToutiaoPhone(ToutiaoPhone):
+        def __init__(self):
+            super().__init__(scale=1, card="summary", field="old")
+            self.stage = "search"
+            self.focused = True
+            self.question = "烫伤膏哪个品牌好？"
+            self.cleared_via_button = False
+
+        def observe(self, ocr=False):
+            obs = super().observe(ocr)
+            if self.stage == "search":
+                field = next(n for n in obs.nodes if n["resource_id"] == toutiao.PACKAGE + ":id/cx")
+                field.update(class_name="", text=("搜索框，" + self.question) if self.question else "搜索框，",
+                             bounds=(100, 60, 520, 140), clickable=True, focused=self.focused)
+                if self.question:
+                    obs.nodes.append({
+                        **obs.nodes[0],
+                        "class_name": "android.widget.ImageView",
+                        "resource_id": toutiao.PACKAGE + ":id/ee",
+                        "text": "",
+                        "description": "清除",
+                        "bounds": (520, 75, 575, 125),
+                        "clickable": True,
+                        "focused": False,
+                    })
+            return sync_xml(obs)
+
+        def tap(self, point, expected_package):
+            if self.stage == "search" and 520 <= point[0] <= 575 and 75 <= point[1] <= 125:
+                self.calls.append(("clear_button", point))
+                self.question = ""
+                self.cleared_via_button = True
+                return
+            super().tap(point, expected_package)
+
+        def input_text(self, text, expected_package, clear=True, **kwargs):
+            # Reproduce real MIUI/AdbKeyboard bug: without clicking native clear button, old text stays concatenated.
+            self.calls.append(("input", text, clear))
+            self.question = (self.question + text) if self.question else text
+
+    phone = StickyQueryToutiaoPhone()
+    run = state("toutiao", question="口腔溃疡用什么药好得快？")
+    run["tasks"][0]["phase"] = "input"
+    run_dir = tmp_path / "run"
+    workflow.run_questions(phone, RuleStore(tmp_path / "rules"), run_dir, run)
+    assert phone.cleared_via_button is True
+    assert run["status"] == "complete"
+    assert [c for c in phone.calls if c[0] == "send"] == [("send", "口腔溃疡用什么药好得快？")]
+
+
+def test_presend_input_readback_mismatch_pauses_for_agent_takeover_and_resumes(tmp_path):
+    """When a redesigned clear icon is unknown to built-in code, pre-send readback mismatch must
+    pause with exit-20 NeedsRepair so the conversation Agent can tap the new clear icon, run
+    type_text, and resume without editing Python source code."""
+    from geo_collector.agent_session import AgentTakeoverSession
+
+    class RedesignedClearToutiaoPhone(ToutiaoPhone):
+        def __init__(self):
+            super().__init__(scale=1, card="summary", field="old")
+            self.stage = "search"
+            self.focused = True
+            self.question = "旧搜索词？"
+
+        def observe(self, ocr=False):
+            obs = super().observe(ocr)
+            if self.stage == "search":
+                field = next(n for n in obs.nodes if n["resource_id"] == toutiao.PACKAGE + ":id/cx")
+                field.update(class_name="", text=("搜索框，" + self.question) if self.question else "搜索框，",
+                             bounds=(100, 60, 520, 140), clickable=True, focused=self.focused)
+                if self.question:
+                    obs.nodes.append({
+                        **obs.nodes[0],
+                        "class_name": "android.widget.ImageView",
+                        "resource_id": toutiao.PACKAGE + ":id/new_reset_icon",
+                        "text": "",
+                        "description": "重置搜索",
+                        "bounds": (520, 75, 575, 125),
+                        "clickable": True,
+                        "focused": False,
+                    })
+            return sync_xml(obs)
+
+        def tap(self, point, expected_package):
+            if self.stage == "search" and 520 <= point[0] <= 575 and 75 <= point[1] <= 125:
+                self.calls.append(("agent_clear_tap", point))
+                self.question = ""
+                return
+            super().tap(point, expected_package)
+
+        def input_text(self, text, expected_package, clear=True, **kwargs):
+            self.calls.append(("input", text, clear))
+            self.question = (self.question + text) if self.question else text
+
+    phone = RedesignedClearToutiaoPhone()
+    store = RuleStore(tmp_path / "rules")
+    run_dir = tmp_path / "run"
+    run = state("toutiao", question="口腔溃疡用什么药好得快？")
+    run["tasks"][0]["phase"] = "input"
+
+    # 1) Built-in input fails readback -> pauses cleanly with NeedsRepair (toutiao.input_question), zero sends!
+    with pytest.raises(NeedsRepair) as paused:
+        workflow.run_questions(phone, store, run_dir, run)
+    req = read_json(Path(paused.value.request))
+    assert req["step"] == "toutiao.input_question"
+    assert run["tasks"][0]["submission"] == {"status": "unattempted"}
+    assert not any(c[0] == "send" for c in phone.calls)
+
+    # 2) Host Agent uses 7-tool takeover: tap the redesigned clear icon + type_text (verified readback)!
+    session = AgentTakeoverSession(phone, store, run_dir, run)
+    tap_res = session.tap(node=f"resource_id={toutiao.PACKAGE}:id/new_reset_icon", intent="点击改版后的清空图标")
+    assert tap_res["goal_reached"] is False
+    typed = session.type_text()
+    assert typed["readback_matches_question"] is True
+    assert typed["goal_reached"] is True
+
+    # 3) Resume verifies readback, sends once, captures, and passes verify_run!
+    workflow.run_questions(phone, store, run_dir, run)
+    assert run["status"] == "complete"
+    assert [c for c in phone.calls if c[0] == "send"] == [("send", "口腔溃疡用什么药好得快？")]
+    assert cli.verify_run(run_dir)["complete"] is True

@@ -17,7 +17,7 @@ CHECKPOINT_KEYS = (
     "pending_request", "inflight", "body_resume", "products_resume", "capture_preparation",
     "capture_objective", "exploration", "flow_candidates", "layout_candidates", "profile_candidates",
     "entry_scan_resume", "last_pause", "conservative_scroll", "lesson_candidates", "recalled_lessons",
-    "rule_uses", "progress",
+    "rule_uses", "progress", "playbook_candidates", "playbook_uses", "capture_media_masks",
 )
 
 
@@ -97,6 +97,9 @@ def _check_checkpoint(state, task):
     if hint := data.get("conservative_scroll"):
         if (hint.get("entry"), hint.get("index")) != (entry, index):
             raise ValueError("滚动断点与本题身份不匹配")
+    if masks := data.get("capture_media_masks"):
+        if isinstance(masks, dict) and (masks.get("entry"), masks.get("index")) != (entry, index):
+            raise ValueError("动态媒体遮罩断点与本题身份不匹配")
     inflight = data.get("inflight") or {}
     if inflight.get("risk") == "send" and inflight.get("step") != "douyin-direct.name_search":
         if (task["phase"] != "submitting" or inflight.get("step") != entry + ".send"
@@ -209,7 +212,8 @@ def park(state, task, *, discard_learning=False):
     state.pop("pending_request", None)
     if discard_learning:
         for key in ("flow_candidates", "profile_candidates", "layout_candidates", "lesson_candidates",
-                    "recalled_lessons", "rule_uses", "exploration", "progress", "last_pause"):
+                    "recalled_lessons", "rule_uses", "exploration", "progress", "last_pause",
+                    "playbook_candidates", "playbook_uses", "capture_media_masks"):
             state.pop(key, None)
     if "batch_id" in state:
         _snapshot(state, task)

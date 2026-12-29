@@ -279,16 +279,24 @@ class AnswerCapture:
     def _region(self, observation):
         return crop(observation.png, self.viewport)
 
-    def _retry_seam(self, scope, source, previous, frame, before_info, after_info, observation, distance, regions=None):
+    def _retry_seam(self, scope, source, previous, frame, before_info, after_info, observation, distance,
+                    regions=None, media_regions=None, media_space="current"):
         """Keep the exact inputs on the exception, even if a bounded backtrack follows."""
         try:
             matcher = match_product_overlap if scope == "products" else match_overlap
-            options = {"dynamic_regions": regions} if regions else {}
+            options = {}
+            if regions:
+                options["dynamic_regions"] = regions
+            if media_regions and scope != "products":
+                options["media_regions"] = media_regions
+                if media_space != "current":
+                    options["media_space"] = media_space
             return matcher(previous, frame, expected_shift=distance, **options)
         except SeamError as error:
             error.pair = FailedPair(scope, Path(source), previous, frame, (before_info, after_info),
                                     distance, list(regions or []), observation.physical_size,
-                                    observation.logical_size, observation.version)
+                                    observation.logical_size, observation.version,
+                                    media_regions=list(media_regions or []) if media_space == "current" else [])
             raise
 
     def _answer_viewport(self, observation):
@@ -333,6 +341,46 @@ class AnswerCapture:
             return fn(ref, self.viewport, navigation)
         return self.viewport
 
+    def _dynamic_media_regions(self, observation, bounds):
+        """Return platform-specific or generic SurfaceView/TextureView/VideoView media boxes."""
+        media_hook = self._hook("dynamic_media_regions")
+        if media_hook is not None:
+            return list(media_hook(observation, bounds))
+        from .platforms.common import detect_dynamic_media_regions
+        return detect_dynamic_media_regions(observation, bounds, package=self.package)
+
+    def _media_exclude_boxes(self, observation, bounds):
+        """Return validated bounds-relative dynamic media rectangles (e.g. embedded live video players)."""
+        if observation is None or not bounds or len(bounds) != 4:
+            return None
+        boxes = self._dynamic_media_regions(observation, bounds)
+        raw_masks = getattr(self.engine, "state", {}).get("capture_media_masks")
+        if isinstance(raw_masks, dict):
+            if (raw_masks.get("entry") == self.engine.state.get("entry")
+                    and raw_masks.get("index") == self.engine.state.get("index")
+                    and raw_masks.get("space", "current") == "current"):
+                extra = list(raw_masks.get("boxes") or [])
+            else:
+                extra = []
+        else:
+            extra = list(raw_masks or [])
+        vl, vt, vr, vb = (int(v) for v in bounds)
+        fw, fh = vr - vl, vb - vt
+        for raw in extra:
+            if not isinstance(raw, (list, tuple)) or len(raw) != 4:
+                continue
+            l, t, r, b = (int(v) for v in raw)
+            if 0 <= l < r <= fw and 0 <= t < b <= fh:
+                box = [l, t, r, b]
+            else:
+                cl, ct, cr, cb = max(0, l - vl), max(0, t - vt), min(fw, r - vl), min(fh, b - vt)
+                if cl >= cr or ct >= cb:
+                    continue
+                box = [cl, ct, cr, cb]
+            if box not in boxes and len(boxes) < 2:
+                boxes.append(box)
+        return boxes or None
+
     def _settled(self, initial=None, *, deadline=None, navigation=False, need_ocr=None, first_probe=None,
                  reuse_ocr_from=None, reuse_bounds=None):
         from .device import DeviceError
@@ -369,6 +417,8 @@ class AnswerCapture:
         probes, observations = 1, 0
         extended = deadline is not None
         probe_bounds = self._stability_bounds(initial, navigation=navigation)
+        probe_exclude = self._media_exclude_boxes(initial if initial is not None else self._last, probe_bounds)
+        last_media_refresh = None
         while True:
             if probes >= 2 and self._clock() >= expires:
                 # A long animation or a late image can outlast one window. Extend
@@ -381,7 +431,24 @@ class AnswerCapture:
             self._sleep(.08 if fast_probe else .25)
             probe = next_probe()
             probes += 1
-            if not stable(current, probe, bounds=probe_bounds):
+            if not stable(current, probe, bounds=probe_bounds, exclude_boxes=probe_exclude):
+                # Refresh dynamic media bounds periodically during streaming/scrolling:
+                # a live card (e.g. Doubao livestream) often mounts mid- or late-generation,
+                # long after probe #3, so a one-shot refresh misses it.
+                now = self._clock()
+                if (probes >= 3 and (self._hook("dynamic_media_regions") is not None or now - started >= 1.5)
+                        and (last_media_refresh is None or now - last_media_refresh >= 2.0)):
+                    last_media_refresh = now
+                    try:
+                        live_obs = self._observe()
+                        observations += 1
+                        probe_bounds = self._stability_bounds(live_obs, navigation=navigation)
+                        probe_exclude = self._media_exclude_boxes(live_obs, probe_bounds)
+                        if probe_exclude and stable(probe, live_obs.png, bounds=probe_bounds, exclude_boxes=probe_exclude):
+                            current = live_obs.png
+                            continue
+                    except Exception:
+                        pass
                 current = probe
                 continue
             # Fast probes (or ADB PNGs) confirm quiet pixels; final observation always
@@ -390,8 +457,10 @@ class AnswerCapture:
             observations += 1
             check_bounds = self._stability_bounds(after, navigation=navigation)
             probe_bounds = check_bounds
+            check_exclude = self._media_exclude_boxes(after, check_bounds)
+            probe_exclude = check_exclude
             if fast_probe:
-                if stable(probe, after.png, bounds=check_bounds):
+                if stable(probe, after.png, bounds=check_bounds, exclude_boxes=check_exclude):
                     pair_ok = True
                     next_current = probe
                 elif isinstance(current, bytes):
@@ -402,11 +471,11 @@ class AnswerCapture:
                 else:
                     confirm = next_probe()
                     probes += 1
-                    pair_ok = type(probe) is type(confirm) and stable(probe, confirm, bounds=check_bounds)
+                    pair_ok = type(probe) is type(confirm) and stable(probe, confirm, bounds=check_bounds, exclude_boxes=check_exclude)
                     next_current = confirm
                 method = "fast_probe_lossless_observe"
             else:
-                pair_ok = stable(probe, after.png, bounds=check_bounds)
+                pair_ok = stable(probe, after.png, bounds=check_bounds, exclude_boxes=check_exclude)
                 next_current = after.png
                 method = "adb_png_hierarchy_png"
             if pair_ok:
@@ -578,7 +647,8 @@ class AnswerCapture:
                         break
             content_seen = content_seen or _answer_content_visible(after, self.viewport, question)
             compare_bounds = self._stability_bounds(after, navigation=use_nav)
-            if platform_complete and not loading and stable(current.png, after.png, bounds=compare_bounds):
+            compare_exclude = self._media_exclude_boxes(after, compare_bounds)
+            if platform_complete and not loading and stable(current.png, after.png, bounds=compare_bounds, exclude_boxes=compare_exclude):
                 unchanged += 1
             else:
                 unchanged, quiet_since = 0, self._clock()
@@ -736,7 +806,8 @@ class AnswerCapture:
                 seam = direct_scroll_seam(current, after, self.viewport, direction)
                 self._direct_backtrack.append({"observation": path, "seam": seam})
             compare_bounds = self._stability_bounds(after, navigation=use_nav)
-            unchanged = unchanged + 1 if stable(current.png, after.png, bounds=compare_bounds) else 0
+            compare_exclude = self._media_exclude_boxes(after, compare_bounds)
+            unchanged = unchanged + 1 if stable(current.png, after.png, bounds=compare_bounds, exclude_boxes=compare_exclude) else 0
             current = after
         # Always check the final settled frame before declaring a timeout.
         target = direct_question_bubble(current, question, self.viewport) if direct else question_bubble(current, question, self.viewport)
@@ -2003,40 +2074,94 @@ class AnswerCapture:
             current_bounds, _ = capture_viewport(current, self.viewport)
             after_bounds, frame_info = capture_viewport(after, self.viewport)
             jitter = int(getattr(self._platform(), "SCROLL_END_JITTER_PX", 0))
+            end_media = self._media_exclude_boxes(after, after_bounds)
             if current_bounds == after_bounds and stable_with_jitter(
-                current.png, after.png, max_jitter=jitter, bounds=after_bounds
+                current.png, after.png, max_jitter=jitter, bounds=after_bounds, exclude_boxes=end_media
             ):
                 # A read-only resume comparison is not an end-of-scroll probe.
                 unchanged += int(distance is not None)
                 if distance is not None:
-                    end_observations.append({"observation": observed_at, "distance": distance})
+                    entry_rec = {"observation": observed_at, "distance": distance}
+                    if end_media:
+                        entry_rec["media_regions"] = [list(b) for b in end_media]
+                    end_observations.append(entry_rec)
                 current = after
                 continue
             unchanged = 0
             end_observations.clear()
             frame = crop(after.png, after_bounds)
             timer_hook = self._hook("dynamic_timer_regions")
+            media_hook = self._hook("dynamic_media_regions")
+            raw_media_masks = self.engine.state.get("capture_media_masks")
+            media_space = "current"
+            if isinstance(raw_media_masks, dict):
+                if (raw_media_masks.get("entry") == self.engine.state.get("entry")
+                        and raw_media_masks.get("index") == self.engine.state.get("index")):
+                    extra_media_masks = list(raw_media_masks.get("boxes") or [])
+                    media_space = str(raw_media_masks.get("space") or "current")
+                else:
+                    extra_media_masks = []
+            else:
+                extra_media_masks = list(raw_media_masks or [])
+
             def _dyn_regions(obs, bounds):
                 boxes = list(timer_hook(obs, bounds)) if timer_hook is not None else []
                 for box in learned_dynamic_regions(obs, bounds):
                     if box not in boxes and len(boxes) < 2:
                         boxes.append(box)
                 return boxes
+
+            def _med_regions(obs, bounds):
+                if extra_media_masks and media_space == "previous":
+                    # Boxes are anchored in frames[-1] coordinates; project dynamically by shift inside match_overlap.
+                    return [tuple(int(v) for v in raw) for raw in extra_media_masks if isinstance(raw, (list, tuple)) and len(raw) == 4][:2]
+                boxes = self._dynamic_media_regions(obs, bounds)
+                vl, vt, vr, vb = map(int, bounds)
+                fw, fh = vr - vl, vb - vt
+                for raw in extra_media_masks:
+                    if not isinstance(raw, (list, tuple)) or len(raw) != 4:
+                        continue
+                    l, t, r, b = (int(v) for v in raw)
+                    # Accept either frame-relative boxes [0..fw, 0..fh] or full-screen physical boxes.
+                    if r <= fw and b <= fh and 0 <= l < r and 0 <= t < b:
+                        box = (l, t, r, b)
+                    else:
+                        cl, ct, cr, cb = max(0, l - vl), max(0, t - vt), min(fw, r - vl), min(fh, b - vt)
+                        if cl >= cr or ct >= cb:
+                            continue
+                        box = (cl, ct, cr, cb)
+                    if box not in boxes and len(boxes) < 2:
+                        boxes.append(box)
+                return boxes
+
+            def _match_body(prev_frame, cur_frame, *, exp_shift=None, dyn=None, med=None):
+                kw = {}
+                if dyn:
+                    kw["dynamic_regions"] = dyn
+                if med:
+                    kw["media_regions"] = med
+                    kw["media_space"] = media_space if extra_media_masks else "current"
+                return match_overlap(prev_frame, cur_frame, expected_shift=exp_shift, **kw)
+
             dyn_regions = _dyn_regions(after, after_bounds)
+            med_regions = _med_regions(after, after_bounds)
             try:
-                seam = (match_overlap(frames[-1], frame, expected_shift=distance, dynamic_regions=dyn_regions)
-                        if dyn_regions else match_overlap(frames[-1], frame, expected_shift=distance))
+                seam = _match_body(frames[-1], frame, exp_shift=distance, dyn=dyn_regions, med=med_regions)
             except CaptureError:
                 after = self._settled(after)
                 observed_at = self._save("seam-recapture", after)
                 after_bounds, frame_info = capture_viewport(after, self.viewport)
                 frame = crop(after.png, after_bounds)
                 dyn_regions = _dyn_regions(after, after_bounds)
+                med_regions = _med_regions(after, after_bounds)
                 try:
                     seam = self._retry_seam("body", frame_files[-1], frames[-1], frame, frame_viewports[-1],
-                                            frame_info, after, distance, dyn_regions)
+                                            frame_info, after, distance, dyn_regions, media_regions=med_regions,
+                                            media_space=media_space if extra_media_masks else "current")
                 except CaptureError as seam_err:
-                    if distance is None or not isinstance(seam_err, SeamError) or seam_err.code != "weak_bands":
+                    if (distance is None or not isinstance(seam_err, SeamError)
+                            or seam_err.code != "weak_bands"
+                            or seam_err.details.get("suspected_dynamic_media")):
                         raise
                     # Swipe inertia overshoot or landing on a low-texture margin: gently backtrack
                     # into the overlap zone and verify strict original-pixel seam before giving up.
@@ -2051,9 +2176,9 @@ class AnswerCapture:
                             returned_to_prev = True
                             break
                         cand_dyn = _dyn_regions(cand_obs, cand_bounds)
+                        cand_med = _med_regions(cand_obs, cand_bounds)
                         try:
-                            cand_seam = (match_overlap(frames[-1], cand_frame, dynamic_regions=cand_dyn)
-                                         if cand_dyn else match_overlap(frames[-1], cand_frame))
+                            cand_seam = _match_body(frames[-1], cand_frame, dyn=cand_dyn, med=cand_med)
                         except CaptureError:
                             continue
                         if cand_seam["verified"] and cand_seam["shift"] > 0 and image_size(cand_frame)[1] > cand_seam["overlap"]:
@@ -2066,9 +2191,9 @@ class AnswerCapture:
                         cand_bounds, cand_info = capture_viewport(cand_obs, self.viewport)
                         cand_frame = crop(cand_obs.png, cand_bounds)
                         cand_dyn = _dyn_regions(cand_obs, cand_bounds)
+                        cand_med = _med_regions(cand_obs, cand_bounds)
                         try:
-                            cand_seam = (match_overlap(frames[-1], cand_frame, dynamic_regions=cand_dyn)
-                                         if cand_dyn else match_overlap(frames[-1], cand_frame))
+                            cand_seam = _match_body(frames[-1], cand_frame, dyn=cand_dyn, med=cand_med)
                         except CaptureError:
                             cand_seam = None
                         if cand_seam and cand_seam["verified"] and cand_seam["shift"] > 0 and image_size(cand_frame)[1] > cand_seam["overlap"]:
@@ -2090,6 +2215,31 @@ class AnswerCapture:
             frame_files.append(str(frame_file))
             if "frame_observations" in checkpoint:
                 checkpoint["frame_observations"].append(observed_at)
+            if isinstance(raw_media_masks, dict) and extra_media_masks:
+                if seam.get("media_regions"):
+                    # Advance mask anchor to the newly accepted frame so subsequent scrolls track the card cleanly.
+                    # If the card touched the bottom of the overlap, extend conservatively within the 48% area cap
+                    # so tall portrait video cards clipped by the first frame stay masked on the next scroll.
+                    fw_next, fh_next = image_size(frame)
+                    next_boxes = []
+                    max_area = int(fw_next * fh_next * 0.46)
+                    used_area = 0
+                    for box in seam["media_regions"]:
+                        bl, bt, br, bb = (int(v) for v in box)
+                        if bb >= seam["overlap"] - 2:
+                            bw = max(1, br - bl)
+                            cap_b = min(fh_next, bb + int(fh_next * 0.30), bt + max(1, (max_area - used_area) // bw))
+                            bb = max(bb, cap_b)
+                        used_area += max(0, br - bl) * max(0, bb - bt)
+                        next_boxes.append([bl, bt, br, bb])
+                    self.engine.state["capture_media_masks"] = {
+                        **raw_media_masks,
+                        "boxes": next_boxes,
+                        "space": "previous",
+                    }
+                elif media_space == "previous":
+                    # The dynamic media card has scrolled completely past the top of the viewport; auto-expire mask.
+                    self.engine.state.pop("capture_media_masks", None)
             checkpoint.update(last_observation=observed_at, counter=self.counter)
             self.engine.save()
             self.engine.log("answer_frame_captured", frame=len(frames), seam=seam, seconds=round(self._clock() - started, 3), **frame_info)

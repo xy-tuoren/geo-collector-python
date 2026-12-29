@@ -75,3 +75,27 @@ def test_real_pixel_mismatch_retains_a_verifiable_pair_and_never_advances_offlin
     assert submit_repair(file, sha256=request["sha256"], preview=True)["scene_check"] == "rejected"
     assert not (file.parent / "response.json").exists()
     assert before == phone.swipes and (tmp_path / "调试产物" / "run.json").read_bytes() == state_bytes
+
+
+def test_seam_review_surfaces_dynamic_media_diagnostics():
+    request = {
+        "step": "capture.review",
+        "reason": "No matching overlap supported by multiple informative content bands",
+        "readonly": True,
+        "allowed_resolutions": ["resume"],
+        "seam": {
+            "code": "weak_bands",
+            "details": {
+                "suspected_dynamic_media": True,
+                "diff_bbox": [77, 679, 617, 1535],
+                "band_errors": [0.828, 0.660, 0.0],
+                "outside_diff_mean": 0.0,
+            },
+        },
+    }
+    verdict = classify_failure(request, {})
+    assert verdict["failure_class"] == "seam_review"
+    assert verdict["code"] == "weak_bands"
+    assert verdict["suspected_dynamic_media"] is True
+    assert verdict["diff_bbox"] == [77, 679, 617, 1535]
+    assert verdict["recommended_action"] == "mask_dynamic_media"

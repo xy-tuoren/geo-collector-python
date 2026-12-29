@@ -226,22 +226,70 @@ def floating_scroll_button_physical(observation):
         return None
     lw, lh = observation.logical_size
     bot_top = bottom_bar_top_logical(observation)
-    for node in nodes(observation):
+    all_nodes = nodes(observation)
+    # Pass 1: explicit glyph/text markers (\ue6cf or "1条新内容") always beat generic View boxes
+    # (prevents mistaking the scrolled-in '重答' toolbar container for the floating scroll button).
+    marker_boxes = []
+    for node in all_nodes:
+        b = node["bounds"]
+        txt = str(node.get("text") or "").strip()
+        if txt in {"\ue6cf", "1条新内容"} and b[0] >= lw * 0.80 and bot_top - lh * 0.14 <= b[1] <= bot_top + lh * 0.02:
+            marker_boxes.append((
+                max(0, b[0] - lw * 0.03),
+                max(0, b[1] - lh * 0.02),
+                min(lw, b[2] + lw * 0.03),
+                min(lh, b[3] + lh * 0.02),
+            ))
+    if marker_boxes:
+        union = [
+            min(box[0] for box in marker_boxes),
+            min(box[1] for box in marker_boxes),
+            max(box[2] for box in marker_boxes),
+            max(box[3] for box in marker_boxes),
+        ]
+        # Also include the circular outer View wrapper enclosing the glyph if present.
+        for node in all_nodes:
+            if node.get("class_name") != "android.view.View":
+                continue
+            b = node["bounds"]
+            w, h = b[2] - b[0], b[3] - b[1]
+            if (
+                lw * 0.07 <= w <= lw * 0.14
+                and 0.80 <= w / max(h, 1) <= 1.25
+                and b[0] >= lw * 0.82
+                and min(b[2], union[2]) > max(b[0], union[0])
+                and min(b[3], union[3]) > max(b[1], union[1])
+            ):
+                union = [min(union[0], b[0]), min(union[1], b[1]), max(union[2], b[2]), max(union[3], b[3])]
+        return map_bounds(tuple(union), observation.logical_size, observation.physical_size)
+    # Pass 2: geometry fallback when glyph text is absent, explicitly excluding toolbar action buttons (e.g. '重答').
+    toolbar_boxes = [
+        n["bounds"]
+        for n in all_nodes
+        if str(n.get("description") or "").strip() in _COMPLETION_DESCS
+    ]
+    candidates = []
+    for node in all_nodes:
+        if node.get("class_name") != "android.view.View":
+            continue
         b = node["bounds"]
         w, h = b[2] - b[0], b[3] - b[1]
-        txt = str(node.get("text") or "").strip()
-        if txt in {"\ue6cf", "1条新内容"} and b[0] >= lw * 0.80 and bot_top - lh * 0.12 <= b[1] <= bot_top + lh * 0.02:
-            # Expand slightly around the glyph to include circular shadow border.
-            box = (max(0, b[0] - lw * 0.03), max(0, b[1] - lh * 0.02), min(lw, b[2] + lw * 0.03), min(lh, b[3] + lh * 0.02))
-            return map_bounds(box, observation.logical_size, observation.physical_size)
         if (
-            node.get("class_name") == "android.view.View"
-            and lw * 0.07 <= w <= lw * 0.14
+            lw * 0.07 <= w <= lw * 0.14
             and 0.80 <= w / max(h, 1) <= 1.25
             and b[0] >= lw * 0.84
             and bot_top - lh * 0.10 <= b[1] < b[3] <= bot_top + lh * 0.02
         ):
-            return map_bounds(b, observation.logical_size, observation.physical_size)
+            if any(
+                abs(b[0] - tb[0]) <= 8 and abs(b[1] - tb[1]) <= 8
+                and abs(b[2] - tb[2]) <= 8 and abs(b[3] - tb[3]) <= 8
+                for tb in toolbar_boxes
+            ):
+                continue
+            candidates.append(b)
+    if candidates:
+        topmost = min(candidates, key=lambda box: box[1])
+        return map_bounds(topmost, observation.logical_size, observation.physical_size)
     return None
 
 
@@ -412,7 +460,7 @@ def capture_viewport_adjust(observation, base):
     floating = floating_scroll_button_physical(observation)
     if floating and base[1] < floating[1] < floating[3] <= base[3] + ph * 0.05:
         blockers.append(floating)
-        bottom = min(bottom, int(floating[1]) - math.ceil(ph * 0.012))
+        bottom = min(bottom, int(floating[1]) - math.ceil(ph * 0.016))
     elif not completion_toolbar_visible(observation):
         # Conservative safety margin above the floating down-arrow position on scrolled intermediate frames.
         bottom = min(bottom, int(base[3] - ph * 0.075))

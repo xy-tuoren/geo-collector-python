@@ -235,3 +235,80 @@ def test_match_overlap_handles_single_column_card_between_full_width_rows():
     frame2 = png(canvas.crop((0, 480, 600, 1660)))
     seam = match_product_overlap(frame1, frame2, expected_shift=480)
     assert seam["verified"] and seam["overlap"] == 700 and seam["shift"] == 480
+
+
+def test_dynamic_media_card_diagnoses_diff_bbox_and_verifies_via_static_column_3band():
+    from geo_collector.images import SeamError
+
+    width, height, shift = 540, 1200, 420
+    source = document(width, height * 2)
+    before = source.crop((0, 0, width, height)).copy()
+    after = source.crop((0, shift, width, shift + height)).copy()
+    # Place an auto-play video card on the left 50% of the overlap region [36, 480, 306, 1080] in frame 1
+    # -> shifts to [36, 60, 306, 660] in frame 2 (exact same overlap-relative box [36, 60, 306, 660]!).
+    video_box = [36, 60, 306, 660]
+    before.paste(texture(video_box[2] - video_box[0], video_box[3] - video_box[1], seed=101), (video_box[0], shift + video_box[1]))
+    after.paste(texture(video_box[2] - video_box[0], video_box[3] - video_box[1], seed=202), (video_box[0], video_box[1]))
+
+    # 1) Without media_regions: fails with weak_bands AND pinpoints diff_bbox + suspected_dynamic_media.
+    with pytest.raises(SeamError) as exc:
+        match_overlap(png(before), png(after), expected_shift=shift)
+    assert exc.value.code == "weak_bands"
+    details = exc.value.details
+    assert details.get("suspected_dynamic_media") is True
+    assert details.get("outside_diff_mean", 99.0) <= 0.5
+    bbox = details.get("diff_bbox")
+    assert bbox is not None and abs(bbox[0] - video_box[0]) <= 8 and abs(bbox[2] - video_box[2]) <= 8
+
+    # 2) With media_regions=[video_box]: verifies via 3 independent static-column bands on right side!
+    seam = match_overlap(png(before), png(after), expected_shift=shift, media_regions=[video_box])
+    assert seam["verified"] and seam["overlap"] == height - shift and seam["shift"] == shift
+    assert seam["media_regions"] == [video_box]
+
+    # 3) Tampering dosage text OUTSIDE the media mask MUST still fail original-pixel check!
+    tampered = after.copy()
+    ImageDraw.Draw(tampered).text((360, 120), "999mg", fill="black")
+    with pytest.raises(SeamError) as tamper_exc:
+        match_overlap(png(before), png(tampered), expected_shift=shift, media_regions=[video_box])
+    assert tamper_exc.value.code == "pixel_mismatch"
+
+    # 4) Oversized mask (> 65% width) MUST be rejected by kernel.
+    with pytest.raises(CaptureError):
+        match_overlap(png(before), png(after), expected_shift=shift, media_regions=[[10, 60, 450, 660]])
+
+    # 5) Centered video card (left + right static columns combined >= 35%) also verifies!
+    before_c = source.crop((0, 0, width, height)).copy()
+    after_c = source.crop((0, shift, width, shift + height)).copy()
+    center_box = [135, 80, 405, 620]
+    before_c.paste(texture(270, 540, seed=303), (135, shift + 80))
+    after_c.paste(texture(270, 540, seed=404), (135, 80))
+    seam_c = match_overlap(png(before_c), png(after_c), expected_shift=shift, media_regions=[center_box])
+    assert seam_c["verified"] and seam_c["overlap"] == height - shift and seam_c["shift"] == shift
+
+
+def test_stable_and_jitter_with_media_exclude_boxes_rejects_static_text_changes():
+    width, height = 540, 1200
+    base = document(width, height)
+    video_box = [40, 180, 310, 740]  # 50% width, ~23% area
+    frame_a = base.copy()
+    frame_b = base.copy()
+    frame_a.paste(texture(270, 560, seed=11), (40, 180))
+    frame_b.paste(texture(270, 560, seed=22), (40, 180))
+
+    # Without exclude_boxes: continuously changing video breaks stability.
+    assert not stable(png(frame_a), png(frame_b))
+    assert not stable_with_jitter(png(frame_a), png(frame_b), max_jitter=2)
+
+    # With exclude_boxes=[video_box]: static pixels outside video card settle cleanly.
+    assert stable(png(frame_a), png(frame_b), exclude_boxes=[video_box])
+    assert stable_with_jitter(png(frame_a), png(frame_b), max_jitter=2, exclude_boxes=[video_box])
+
+    # Changing answer text OUTSIDE video_box MUST still fail stability!
+    tampered = frame_b.copy()
+    ImageDraw.Draw(tampered).rectangle((360, 220, 510, 300), fill="black")
+    assert not stable(png(frame_a), png(tampered), exclude_boxes=[video_box])
+    assert not stable_with_jitter(png(frame_a), png(tampered), max_jitter=2, exclude_boxes=[video_box])
+
+    # Oversized mask (> 65% width) raises CaptureError.
+    with pytest.raises(CaptureError):
+        stable(png(frame_a), png(frame_b), exclude_boxes=[[10, 100, 460, 700]])

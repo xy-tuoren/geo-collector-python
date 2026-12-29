@@ -27,6 +27,7 @@ class FailedPair:
     physical_size: tuple[int, int]
     logical_size: tuple[int, int]
     app_version: str
+    media_regions: list = None  # type: ignore[assignment]
 
     def save(self, error, attempt, state):
         # Save only a terminal rejection. Failed intermediate backtracks must
@@ -55,6 +56,8 @@ class FailedPair:
                       "expected_shift": self.expected_shift, "dynamic_regions": self.dynamic_regions,
                       "app_version": self.app_version, "matcher_version": MATCHER_VERSION,
                       "rule_revisions": revisions}
+        if self.media_regions:
+            diagnostic["media_regions"] = list(self.media_regions)
         write_json(directory / "diagnostic.json", diagnostic)
         return diagnostic
 
@@ -104,22 +107,33 @@ def review_pair(request):
         scope = diagnostic["scope"]
         if scope not in {"body", "products", "product_horizontal", "citation_sheet"}:
             raise ValueError("未知接缝范围")
+        media_regions = diagnostic.get("media_regions") or []
         result.update(scope=scope, expected_shift=diagnostic["expected_shift"],
                       matcher_version=MATCHER_VERSION, dynamic_regions=diagnostic["dynamic_regions"],
                       viewports=[f["viewport_physical"] for f in diagnostic["frames"]])
+        if media_regions:
+            result["media_regions"] = media_regions
+        diag_details = diagnostic.get("details") or {}
+        for key in ("diff_bbox", "band_errors", "outside_diff_mean", "suspected_dynamic_media", "best_single_band_overlap"):
+            if key in diag_details:
+                result[key] = diag_details[key]
         try:
             if scope == "product_horizontal":
                 from .carousels import horizontal_overlap
-                if diagnostic["dynamic_regions"] or diagnostic["expected_shift"] is not None:
+                if diagnostic["dynamic_regions"] or media_regions or diagnostic["expected_shift"] is not None:
                     raise ValueError("横向药品接缝不能使用蒙版或手势位移作为依据")
                 seam = horizontal_overlap(*frames)
             elif scope == "products":
                 seam = match_product_overlap(*frames, expected_shift=diagnostic["expected_shift"])
             else:
                 seam = match_overlap(*frames, expected_shift=diagnostic["expected_shift"],
-                                     dynamic_regions=diagnostic["dynamic_regions"])
+                                     dynamic_regions=diagnostic["dynamic_regions"],
+                                     media_regions=media_regions or None)
         except SeamError as error:
             result.update(pair_check="reproduced" if error.code == code else "different_error", replay_code=error.code)
+            for key in ("diff_bbox", "band_errors", "outside_diff_mean", "suspected_dynamic_media", "best_single_band_overlap"):
+                if key in error.details:
+                    result[key] = error.details[key]
         else:
             result.update(pair_check="pair_only", shift=seam["shift"], overlap=seam["overlap"])
     except (OSError, KeyError, TypeError, ValueError, IndexError, OverflowError):

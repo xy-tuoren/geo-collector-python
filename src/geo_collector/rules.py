@@ -779,11 +779,21 @@ class RuleStore:
                         "note": item.get("note", ""),
                         "source": item.get("source", "agent"),
                     })
+            from .playbook import PlaybookStore
+            pb_store = PlaybookStore(self.root)
+            exported_playbooks, pb_templates = pb_store.export_entries(packages=packages)
+            for fname, data in pb_templates.items():
+                template_bytes[fname] = data
+                template_hashes[fname] = hashlib.sha256(data).hexdigest()
+            for item in exported_playbooks:
+                if item.get("package"):
+                    pkg_set.add(item["package"])
             manifest = {
                 "format": RULE_BUNDLE_FORMAT,
                 "version": RULE_BUNDLE_VERSION,
                 "exported_at": time.time(),
                 "rule_count": len(exported_rules),
+                "playbook_count": len(exported_playbooks),
                 "template_count": len(template_bytes),
                 "lesson_count": len(exported_lessons),
                 "packages": sorted(pkg_set),
@@ -792,6 +802,8 @@ class RuleStore:
             with zipfile.ZipFile(destination, "w", compression=zipfile.ZIP_DEFLATED) as archive:
                 archive.writestr("manifest.json", json.dumps(manifest, ensure_ascii=False, indent=2))
                 archive.writestr("rules.json", json.dumps({"version": 1, "rules": exported_rules}, ensure_ascii=False, indent=2))
+                if exported_playbooks:
+                    archive.writestr("playbooks.json", json.dumps({"version": 1, "playbooks": exported_playbooks}, ensure_ascii=False, indent=2))
                 if include_lessons:
                     archive.writestr("lessons.json", json.dumps({"version": 1, "lessons": exported_lessons}, ensure_ascii=False, indent=2))
                 for fname, data in sorted(template_bytes.items()):
@@ -799,6 +811,7 @@ class RuleStore:
         return {
             "bundle": str(destination),
             "exported_rules": len(exported_rules),
+            "exported_playbooks": len(exported_playbooks),
             "exported_templates": len(template_bytes),
             "exported_lessons": len(exported_lessons),
             "packages": sorted(pkg_set),
@@ -870,6 +883,21 @@ class RuleStore:
                         incoming_lessons = lpayload["lessons"]
                 except (ValueError, UnicodeDecodeError) as exc:
                     raise ValueError("规则包 lessons.json 无效") from exc
+            incoming_playbooks = []
+            if "playbooks.json" in archive.namelist():
+                from .playbook import playbook_template_files, validate_playbook_entry
+                try:
+                    ppayload = json.loads(archive.read("playbooks.json").decode("utf-8"))
+                    if not isinstance(ppayload.get("playbooks"), list):
+                        raise ValueError("playbooks 字段无效")
+                    for item in ppayload["playbooks"]:
+                        validated_pb = validate_playbook_entry(item)
+                        for fname in playbook_template_files(validated_pb):
+                            if fname not in validated_templates:
+                                raise ValueError(f"Playbook 引用的模板未在规则包中校验：{fname}")
+                        incoming_playbooks.append(validated_pb)
+                except (ValueError, UnicodeDecodeError) as exc:
+                    raise ValueError(f"规则包 playbooks.json 无效：{exc}") from exc
 
         added = merged = variants_added = replaced = templates_copied = 0
         with file_lock(self.root / ".rules.lock"):
@@ -935,6 +963,10 @@ class RuleStore:
                     variants_added += 1
             write_json(self.file, value)
 
+        pb_stats = {"playbooks_added": 0, "playbooks_merged": 0, "playbooks_replaced": 0}
+        if incoming_playbooks:
+            from .playbook import PlaybookStore
+            pb_stats = PlaybookStore(self.root).merge_entries(incoming_playbooks, replace=replace)
         lessons_imported = 0
         if include_lessons and incoming_lessons:
             from .lessons import LessonStore
@@ -949,6 +981,40 @@ class RuleStore:
             "merged": merged,
             "variants_added": variants_added,
             "replaced": replaced,
+            **pb_stats,
             "templates_copied": templates_copied,
             "lessons_imported": lessons_imported,
         }
+
+    def sync_from(self, source: Path, *, include_lessons: bool = True, replace: bool = False, packages: set[str] | None = None) -> dict:
+        """One-command team sync from either a portable ZIP bundle or another shared rule directory."""
+        import tempfile
+        source = Path(source).resolve()
+        if source.is_file():
+            return {"direction": "from_bundle", **self.import_bundle(source, include_lessons=include_lessons, replace=replace)}
+        if not source.is_dir():
+            raise ValueError(f"同步源路径不存在：{source}")
+        if source == self.root:
+            raise ValueError("同步源与当前规则目录相同")
+        peer = RuleStore(source)
+        with tempfile.TemporaryDirectory() as tmp:
+            bundle = Path(tmp) / "sync.zip"
+            peer.export_bundle(bundle, include_lessons=include_lessons, packages=packages)
+            result = self.import_bundle(bundle, include_lessons=include_lessons, replace=replace)
+        return {"direction": "from_dir", "source_dir": str(source), **{k: v for k, v in result.items() if k != "bundle"}}
+
+    def sync_to(self, destination: Path, *, include_lessons: bool = True, replace: bool = False, packages: set[str] | None = None) -> dict:
+        """One-command team push to either a portable ZIP bundle or a shared rule directory."""
+        import tempfile
+        destination = Path(destination).resolve()
+        if destination.suffix.lower() == ".zip":
+            return {"direction": "to_bundle", **self.export_bundle(destination, include_lessons=include_lessons, packages=packages)}
+        if destination == self.root:
+            raise ValueError("同步目标与当前规则目录相同")
+        destination.mkdir(parents=True, exist_ok=True)
+        peer = RuleStore(destination)
+        with tempfile.TemporaryDirectory() as tmp:
+            bundle = Path(tmp) / "sync.zip"
+            self.export_bundle(bundle, include_lessons=include_lessons, packages=packages)
+            result = peer.import_bundle(bundle, include_lessons=include_lessons, replace=replace)
+        return {"direction": "to_dir", "target_dir": str(destination), **{k: v for k, v in result.items() if k != "bundle"}}

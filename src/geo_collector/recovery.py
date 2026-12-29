@@ -321,17 +321,46 @@ class StepEngine:
         return self.store.candidates(observation.package, step, observation,
                                      entry=self.state.get("entry"), catalog=catalog)
 
+    def _playbooks(self):
+        from .playbook import PlaybookStore
+        return PlaybookStore(self.store.root)
+
+    def _saved_playbooks(self, step, observation):
+        if controlled(step) or step.endswith(".send"):
+            return []
+        try:
+            return self._playbooks().candidates(observation.package, step, observation, entry=self.state.get("entry"))
+        except Exception:
+            return []
+
+    def _used_playbook(self, step, playbook_id, observation):
+        if "batch_id" in self.state:
+            key = f"{observation.package}:{step}:{playbook_id}"
+            self.state.setdefault("playbook_uses", {})[key] = {
+                "step": step,
+                "playbook_id": playbook_id,
+                "context": self._context(observation),
+            }
+        else:
+            self._playbooks().record_success(observation.package, step, playbook_id, observation)
+
     def goal_pending(self, step):
         pending = self.state.get("pending_request")
         return bool((pending and read_json(Path(pending)).get("step") == step)
                     or self.state.get("exploration", {}).get("step") == step or pending_action(self.state) == step)
 
     def prefer_goal(self, step, observation):
-        """Use applicable Agent methods before the default navigation strategy."""
+        """Use applicable Agent methods or Fast-Path Playbooks before the default navigation strategy."""
         if step in self.teach or self.goal_pending(step):
             return True
         pending = self.state.get("flow_candidates", {}).get(step)
-        candidates = ([pending] if pending and pending["context"] == self._context(observation) else []) + self._saved(step, observation)
+        pending_pb = self.state.get("playbook_candidates", {}).get(step)
+        candidates = (
+            ([pending_pb] if pending_pb and pending_pb["context"] == self._context(observation) else [])
+            + self._saved_playbooks(step, observation)
+            + ([pending] if pending and pending["context"] == self._context(observation) else [])
+            + self._saved(step, observation)
+        )
         for item in candidates:
             recipe = item["recipe"]
             try:
@@ -593,6 +622,25 @@ class StepEngine:
                 value.update(status="verified", finished_at=time.time())
                 write_json(Path(item["request"]), value)
             self.log("flow_rule_promoted", step=step, capture_complete=outcome != "entry_not_found")
+        pending_playbooks = self.state.pop("playbook_candidates", {})
+        if pending_playbooks:
+            pb_store = self._playbooks()
+            for step, item in pending_playbooks.items():
+                if not self._supported_by_result(step, result):
+                    continue
+                ctx = item["context"]
+                pub = self._publication("playbook/" + step)
+                saved_pb = pb_store.promote(
+                    ctx["package"],
+                    step,
+                    item["steps"],
+                    ctx,
+                    entry=pub.get("entry") or self.state.get("entry"),
+                    source=item.get("source", "agent_session"),
+                    adoption_id=pub.get("adoption_id"),
+                )
+                self.log("playbook_promoted", step=step, playbook_id=saved_pb["id"],
+                         steps=len(saved_pb["steps"]), source=saved_pb.get("source"))
         pending_lessons = self.state.pop("lesson_candidates", [])
         self.state.pop("recalled_lessons", None)  # Display is not a successful application.
         if pending_lessons:
@@ -612,6 +660,16 @@ class StepEngine:
                 self.store.record_success(context.package, step, record["revision"], context, adoption_id=receipt)
                 used.append({"step": step, "revision": record["revision"]})
                 self.log("rule_reuse_verified", step=step, revision=record["revision"], source="saved")
+            pb_store = self._playbooks()
+            for name, record in self.state.pop("playbook_uses", {}).items():
+                step = record["step"]
+                if not self._supported_by_result(step, result):
+                    continue
+                context = SimpleNamespace(**record["context"])
+                receipt = self._publication("playbook_reuse/" + name)["adoption_id"]
+                pb_store.record_success(context.package, step, record["playbook_id"], context, adoption_id=receipt)
+                used.append({"step": step, "playbook_id": record["playbook_id"], "source": "playbook"})
+                self.log("playbook_reuse_verified", step=step, playbook_id=record["playbook_id"], source="playbook")
             active_task(self.state)["verified_reuses"] = used
         for (pkg, step, rev), obs in list(self.saved_rules_used.items()):
             if step.startswith("perception."):
@@ -1386,10 +1444,38 @@ class StepEngine:
             return observation
         self.state.pop("exploration", None)
         if trace and not trace.get("dispatched") and not trace.get("incomplete_guard") and trace["route"]:
-            pruned = prune_route(trace["route"])
-            if pruned:
-                self.state.setdefault("flow_candidates", {})[step] = {"recipe": {"route": pruned}, "context": trace["context"]}
-                self.log("goal_route_learned", step=step, steps=len(pruned), reusable=False)
+            raw_route = [{"action": h["action"], "before": h["before"], "after": h["after"]} for h in trace["route"]]
+            pb_source = trace.get("playbook_source")
+            if pb_source and not controlled(step) and not step.endswith(".send"):
+                from .playbook import compile_playbook
+                try:
+                    compiled = compile_playbook(
+                        trace["context"]["package"],
+                        step,
+                        trace["route"],
+                        trace["context"],
+                        entry=self.state.get("entry"),
+                        source=pb_source,
+                    )
+                    self.state.setdefault("playbook_candidates", {})[step] = {
+                        "id": compiled["id"],
+                        "recipe": compiled["recipe"],
+                        "steps": compiled["steps"],
+                        "context": trace["context"],
+                        "source": pb_source,
+                    }
+                    self.log("playbook_candidate_staged", step=step, playbook_id=compiled["id"],
+                             steps=len(compiled["steps"]), source=pb_source, reusable=False)
+                except ValueError:
+                    pruned = prune_route(raw_route)
+                    if pruned:
+                        self.state.setdefault("flow_candidates", {})[step] = {"recipe": {"route": pruned}, "context": trace["context"]}
+                        self.log("goal_route_learned", step=step, steps=len(pruned), reusable=False)
+            else:
+                pruned = prune_route(raw_route)
+                if pruned:
+                    self.state.setdefault("flow_candidates", {})[step] = {"recipe": {"route": pruned}, "context": trace["context"]}
+                    self.log("goal_route_learned", step=step, steps=len(pruned), reusable=False)
         self.teach.discard(step)
         return self._already_satisfied(step, observation)
 
@@ -1557,12 +1643,27 @@ class StepEngine:
         def pick_candidate(current_obs):
             if readonly or self.state.get("pending_request") or self.state.get("exploration") or step in self.teach or uncertain:
                 return None, "builtin", None, None
+            pending_pb = self.state.get("playbook_candidates", {}).get(step)
+            saved_pbs = self._saved_playbooks(step, current_obs) if risk != "send" else []
             pending = self.state.get("flow_candidates", {}).get(step)
-            records = ([pending] if pending and pending["context"] == self._context(current_obs) else []) + self._saved(step, current_obs)
+            records = (
+                ([{"_kind": "playbook_candidate", **pending_pb}]
+                 if pending_pb and risk != "send" and pending_pb["context"] == self._context(current_obs) else [])
+                + [{"_kind": "playbook", **pb} for pb in saved_pbs]
+                + ([pending] if pending and pending["context"] == self._context(current_obs) else [])
+                + self._saved(step, current_obs)
+            )
             resolved_defaults = defaults(current_obs) if callable(defaults) else defaults
             for idx, record in enumerate([*records, *({"recipe": r} for r in resolved_defaults)]):
-                candidate_source = "saved" if "revision" in record else "candidate" if record is pending else "builtin"
-                token = (candidate_source, record["revision"] if candidate_source == "saved" else idx)
+                if record.get("_kind") == "playbook":
+                    candidate_source = "playbook"
+                    token = ("playbook", record["id"])
+                elif record.get("_kind") == "playbook_candidate":
+                    candidate_source = "candidate"
+                    token = ("playbook_candidate", record["id"])
+                else:
+                    candidate_source = "saved" if "revision" in record else "candidate" if record is pending else "builtin"
+                    token = (candidate_source, record["revision"] if candidate_source == "saved" else idx)
                 if token in tried:
                     continue
                 tried.add(token)
@@ -1575,7 +1676,7 @@ class StepEngine:
                         first_hop = candidate["route"][0]["action"]
                         if first_hop["type"] == "tap" or "target" in first_hop:
                             locate(first_hop["target"], current_obs, self.store.assets)
-                        return candidate, ("saved" if "revision" in record else "candidate"), record, None
+                        return candidate, candidate_source, (record if candidate_source in {"saved", "playbook"} else None), None
                     first = candidate["actions"][0]
                     if first["type"] == "tap" or "target" in first:
                         locate(first["target"], current_obs, self.store.assets)
@@ -1585,6 +1686,8 @@ class StepEngine:
                 except (LocateError, ValueError, OSError):
                     if candidate_source == "saved":
                         self.store.invalidate(package, step, "缓存规则不能唯一定位", record["revision"], current_obs.version)
+                    elif candidate_source == "playbook":
+                        self._playbooks().invalidate(package, step, "快路径 Playbook 不能唯一定位", record["id"], current_obs.version)
                     continue
             return None, "builtin", None, None
 
@@ -1640,6 +1743,9 @@ class StepEngine:
                                                      saved=learned if source == "saved" and risk == "tap" and not force else None)
                     if source == "saved" and learned:
                         self._used(step, learned["revision"], rule_context)
+                    elif source == "playbook" and learned:
+                        self._used_playbook(step, learned["id"], rule_context)
+                        self.log("playbook_reused", step=step, playbook_id=learned["id"])
                     return self._already_satisfied(step, observation)
                 if risk in {"send", "toggle"} and (len(recipe["actions"]) != 1 or recipe["actions"][0]["type"] != "tap"):
                     raise LocateError("发送/切换步骤仅接受一次点击，不允许复合动作")
@@ -1766,6 +1872,8 @@ class StepEngine:
                 self.log("step_failed", step=step, source=source, error=str(error))
                 if source == "saved":
                     self.store.invalidate(package, step, str(error), learned["revision"], rule_context.version)
+                elif source == "playbook" and learned:
+                    self._playbooks().invalidate(package, step, str(error), learned["id"], rule_context.version)
                 if request_file:
                     request = read_json(request_file)
                     request.update(status="rejected", error=str(error))
@@ -1798,7 +1906,7 @@ class StepEngine:
                 if pending_action(self.state) == step:
                     self._request(step, goal, observation, hints, "动作可能已执行，仅允许只读确认，不重放",
                                   uncertain_send=risk == "send", uncertain_action=risk != "send")
-                if (source in {"saved", "candidate", "builtin"} and auto_attempts < max_auto_attempts
+                if (source in {"saved", "playbook", "candidate", "builtin"} and auto_attempts < max_auto_attempts
                         and risk != "send" and observation.package == package
                         and not self.state.get("inflight") and not self.state.get("exploration")):
                     recipe, source, learned, request_file = pick_candidate(observation)

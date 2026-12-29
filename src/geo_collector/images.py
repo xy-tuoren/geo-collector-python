@@ -120,33 +120,53 @@ def _stability_pair(a, b, bounds):
     return first[top:bottom, left:right], second[top:bottom, left:right]
 
 
-def _quiet_strips(first, second, threshold, changed_fraction):
+def _quiet_strips(first, second, threshold, changed_fraction, exclude_boxes=None):
     # Do not average away a line of moving text on an otherwise blank screen.
     # Work one strip at a time and stop as soon as one disqualifies the pair.
     if np.array_equal(first, second):
         return True
-    for a, b in zip(np.array_split(first, 8), np.array_split(second, 8)):
+    mask = None
+    if exclude_boxes:
+        h, w = first.shape[:2]
+        boxes = _validate_media_regions(exclude_boxes, w, h)
+        mask = np.ones((h, w), dtype=bool)
+        for l, t, r, b in boxes:
+            mask[t:b, l:r] = False
+        if float(mask.mean()) < 0.40:
+            return False
+    strip_masks = np.array_split(mask, 8) if mask is not None else [None] * 8
+    for a, b, m in zip(np.array_split(first, 8), np.array_split(second, 8), strip_masks):
         if not a.size:
             continue
         delta = np.subtract(a, b, dtype=np.int16)
         np.abs(delta, out=delta)
-        if delta.mean() > threshold:
-            return False
-        # Mean channel difference > 18 iff the sum of RGB differences > 54.
-        changed = delta[:, :, 0] + delta[:, :, 1] + delta[:, :, 2] > 54
-        if np.count_nonzero(changed) / changed.size > changed_fraction:
-            return False
+        if m is not None:
+            if not m.any():
+                continue
+            masked_delta = delta[m]
+            if masked_delta.mean() > threshold:
+                return False
+            changed = masked_delta[:, 0] + masked_delta[:, 1] + masked_delta[:, 2] > 54
+            if np.count_nonzero(changed) / changed.size > changed_fraction:
+                return False
+        else:
+            if delta.mean() > threshold:
+                return False
+            # Mean channel difference > 18 iff the sum of RGB differences > 54.
+            changed = delta[:, :, 0] + delta[:, :, 1] + delta[:, :, 2] > 54
+            if np.count_nonzero(changed) / changed.size > changed_fraction:
+                return False
     return True
 
 
-def stable(a: Frame, b: Frame, threshold: float = 2.0, *, bounds=None) -> bool:
+def stable(a: Frame, b: Frame, threshold: float = 2.0, *, bounds=None, exclude_boxes=None) -> bool:
     if not isfinite(threshold) or threshold < 0:
         raise CaptureError("Stability threshold must be finite and nonnegative")
     pair = _stability_pair(a, b, bounds)
-    return pair is not None and _quiet_strips(*pair, threshold, .008)
+    return pair is not None and _quiet_strips(*pair, threshold, .008, exclude_boxes=exclude_boxes)
 
 
-def stable_with_jitter(a: Frame, b: Frame, max_jitter: int = 3, threshold: float = 0.8, *, bounds=None) -> bool:
+def stable_with_jitter(a: Frame, b: Frame, max_jitter: int = 3, threshold: float = 0.8, *, bounds=None, exclude_boxes=None) -> bool:
     """Compare the same viewport allowing only bounded vertical WebView bounce."""
     if not isfinite(threshold) or threshold < 0:
         raise CaptureError("Stability threshold must be finite and nonnegative")
@@ -154,7 +174,7 @@ def stable_with_jitter(a: Frame, b: Frame, max_jitter: int = 3, threshold: float
     if pair is None:
         return False
     first, second = pair
-    if _quiet_strips(first, second, 2.0, .008):
+    if _quiet_strips(first, second, 2.0, .008, exclude_boxes=exclude_boxes):
         return True
     if max_jitter <= 0 or len(first) <= max_jitter * 4:
         return False
@@ -163,7 +183,15 @@ def stable_with_jitter(a: Frame, b: Frame, max_jitter: int = 3, threshold: float
             continue
         slice_a = first[dy:] if dy > 0 else first[:dy]
         slice_b = second[:-dy] if dy > 0 else second[-dy:]
-        if _quiet_strips(slice_a, slice_b, threshold, .004):
+        sh = slice_a.shape[0]
+        shifted_boxes = None
+        if exclude_boxes:
+            shifted_boxes = [
+                [l, max(0, t - max(0, dy)), r, min(sh, b - max(0, dy))]
+                for (l, t, r, b) in exclude_boxes
+                if max(0, t - max(0, dy)) < min(sh, b - max(0, dy))
+            ] or None
+        if _quiet_strips(slice_a, slice_b, threshold, .004, exclude_boxes=shifted_boxes):
             return True
     return False
 
@@ -273,13 +301,124 @@ def _validate_dynamic_regions(regions, width: int, height: int) -> list[tuple[in
     return validated
 
 
-def _match_overlap_images(first: Image.Image, second: Image.Image, expected_shift: float | None = None, *, unique_content: bool = False, dynamic_regions=None) -> dict:
+def _validate_media_regions(regions, width: int, height: int) -> list[tuple[int, int, int, int]]:
+    """Validate embedded dynamic media rectangles (e.g. auto-playing video/animation cards).
+
+    Unlike tight 0.8% badge masks, embedded video cards can occupy one side of a chat bubble
+    (up to 65% width and 48% frame area) provided at least 30% horizontal static width remains
+    for 3-band independent verification and unmasked pixels still pass strict original-pixel checks.
+    """
+    if not regions:
+        return []
+    if not isinstance(regions, (list, tuple)) or len(regions) > 2:
+        raise CaptureError("Dynamic media regions must contain at most 2 rectangles")
+    validated = []
+    total_area = 0
+    for box in regions:
+        if (not isinstance(box, (list, tuple)) or len(box) != 4
+                or any(isinstance(v, bool) or not isinstance(v, int) for v in box)):
+            raise CaptureError("Dynamic media region must be 4 integer coordinates")
+        l, t, r, b = box
+        if not (0 <= l < r <= width and 0 <= t < b <= height):
+            raise CaptureError("Dynamic media region lies outside frame bounds")
+        if (r - l) > width * 0.65:
+            raise CaptureError("Dynamic media region exceeds 65% horizontal width limit")
+        total_area += (r - l) * (b - t)
+        validated.append((l, t, r, b))
+    if total_area > width * height * 0.48:
+        raise CaptureError("Total dynamic media region area exceeds 48% limit")
+    return validated
+
+
+def _static_column_bands(width: int, media_boxes: list[tuple[int, int, int, int]],
+                         base_bands=((0.04, 0.32), (0.36, 0.64), (0.68, 0.96))) -> tuple[tuple[float, float], ...]:
+    """Place 3 independent vertical bands strictly inside horizontal columns free of media masks."""
+    blocked = np.zeros(width, dtype=bool)
+    for l, _, r, _ in media_boxes:
+        blocked[max(0, l):min(width, r)] = True
+    free = ~blocked
+    edges = np.diff(np.r_[False, free, False].astype(np.int8))
+    starts = np.flatnonzero(edges == 1)
+    ends = np.flatnonzero(edges == -1)
+    runs = sorted(((int(e - s), int(s), int(e)) for s, e in zip(starts, ends)), reverse=True)
+    if runs and runs[0][0] >= max(24, int(width * 0.30)):
+        span_px, s, _ = runs[0]
+        start, span = s / width, span_px / width
+        return tuple((start + l * span, start + r * span) for l, r in base_bands)
+    # Fallback for centered media cards: split 3 bands across uncovered left + right spans if >= 35% width is free.
+    usable = [(s, e) for ln, s, e in runs if ln >= max(16, int(width * 0.14))]
+    if sum(e - s for s, e in usable) >= max(36, int(width * 0.35)):
+        usable.sort()
+        chosen: list[tuple[float, float]] = []
+        if len(usable) >= 2:
+            s0, e0 = usable[0]
+            s1, e1 = usable[-1]
+            span0, span1 = (e0 - s0) / width, (e1 - s1) / width
+            chosen.append((s0 / width + 0.08 * span0, s0 / width + 0.92 * span0))
+            chosen.append((s1 / width + 0.06 * span1, s1 / width + 0.48 * span1))
+            chosen.append((s1 / width + 0.52 * span1, s1 / width + 0.94 * span1))
+            return tuple(chosen)
+    raise CaptureError("Dynamic media regions leave insufficient static horizontal width (<30%)")
+
+
+def _diagnose_seam_failure(first: Image.Image, second: Image.Image, overlaps: np.ndarray,
+                           errors: np.ndarray, information: np.ndarray, bands) -> dict:
+    """Compute compact per-band errors and pixel-diff bounding box to guide self-healing."""
+    diag: dict = {}
+    if not information.any():
+        return diag
+    masked_err = np.where(information, errors, np.inf)
+    best_per_ov = masked_err.min(axis=0)
+    best_idx = int(np.argmin(best_per_ov))
+    best_err = float(best_per_ov[best_idx])
+    if not isfinite(best_err):
+        return diag
+    cand_ov = int(overlaps[best_idx])
+    band_errs = [
+        round(float(errors[b, best_idx]), 6) if bool(information[b, best_idx]) else None
+        for b in range(len(bands))
+    ]
+    diag["best_single_band_overlap"] = cand_ov
+    diag["best_single_band_shift"] = int(first.height - cand_ov)
+    diag["band_errors"] = band_errs
+    if best_err <= 0.03 and cand_ov > 0:
+        arr1 = np.asarray(first, dtype=np.int16)[-cand_ov:]
+        arr2 = np.asarray(second, dtype=np.int16)[:cand_ov]
+        diff = np.abs(arr1 - arr2)
+        hot = diff.max(axis=2) > 18
+        ys, xs = np.where(hot)
+        if ys.size > 0:
+            x1, y1, x2, y2 = int(xs.min()), int(ys.min()), int(xs.max()) + 1, int(ys.max()) + 1
+            diag["diff_bbox"] = [x1, y1, x2, y2]
+            outside = diff.copy()
+            outside[y1:y2, x1:x2] = 0
+            outside_px = max(1, cand_ov * first.width - (x2 - x1) * (y2 - y1))
+            outside_mean = float(outside.sum()) / (outside_px * 3.0)
+            diag["outside_diff_mean"] = round(outside_mean, 4)
+            bw, bh = x2 - x1, y2 - y1
+            diag["suspected_dynamic_media"] = bool(
+                outside_mean <= 0.5
+                and first.width * 0.12 <= bw <= first.width * 0.65
+                and bh >= max(24, int(cand_ov * 0.08))
+                and (bw * bh) <= first.width * first.height * 0.48
+            )
+    return diag
+
+
+def _match_overlap_images(first: Image.Image, second: Image.Image, expected_shift: float | None = None, *,
+                          unique_content: bool = False, dynamic_regions=None, media_regions=None,
+                          media_space: str = "current") -> dict:
     """Core overlap verification operating directly on decoded RGB images."""
     if first.width != second.width:
         raise CaptureError("Adjacent frames have different widths")
     if expected_shift is not None and (not isfinite(expected_shift) or expected_shift < 0):
         raise CaptureError("Expected shift must be finite and nonnegative")
+    if media_space not in {"current", "previous"}:
+        raise CaptureError("Invalid media_space; expected 'current' or 'previous'")
     masked_boxes = _validate_dynamic_regions(dynamic_regions, second.width, second.height) if dynamic_regions else []
+    media_height = first.height if media_space == "previous" else second.height
+    media_boxes = _validate_media_regions(media_regions, second.width, media_height) if media_regions else []
+    all_masked = [*masked_boxes, *media_boxes]
     minimum = max(24, round(min(first.height, second.height) * 0.06))
     maximum = min(first.height, second.height)
     if maximum < minimum or first.width < 24:
@@ -289,9 +428,9 @@ def _match_overlap_images(first: Image.Image, second: Image.Image, expected_shif
     reduced = [np.asarray(image.convert("L").resize((width, image.height), Image.Resampling.BILINEAR), dtype=np.float64) / 255
                for image in (first, second)]
     base_bands = ((0.04, 0.32), (0.36, 0.64), (0.68, 0.96))
-    bands = base_bands
+    bands = _static_column_bands(first.width, media_boxes, base_bands) if media_boxes else base_bands
     active = np.flatnonzero(np.minimum(reduced[0].var(axis=0), reduced[1].var(axis=0)) > .0004)
-    narrow = len(active) >= 12 and active[-1] - active[0] < width * .65
+    narrow = (not media_boxes) and len(active) >= 12 and active[-1] - active[0] < width * .65
     if narrow:
         # Keep independent bands inside the actual medicine column. The blank
         # remainder is still checked at full RGB resolution before cropping.
@@ -343,7 +482,8 @@ def _match_overlap_images(first: Image.Image, second: Image.Image, expected_shif
                 if len(tried) >= 3:
                     break
     if not eligible.any():
-        raise SeamError("weak_bands", minimum_overlap=minimum, maximum_overlap=maximum)
+        diag = _diagnose_seam_failure(first, second, overlaps, errors, information, bands)
+        raise SeamError("weak_bands", minimum_overlap=minimum, maximum_overlap=maximum, **diag)
     ranked = np.sort(np.where(information, errors, np.inf), axis=0)[:2].mean(axis=0)
     distance_hint = np.abs(first.height - overlaps - expected_shift) if expected_shift is not None else np.zeros_like(overlaps)
     order = np.lexsort((distance_hint, np.where(eligible, ranked, np.inf)))
@@ -377,16 +517,28 @@ def _match_overlap_images(first: Image.Image, second: Image.Image, expected_shif
             # Bands locate the seam; every discarded pixel region must also
             # match. Callers must crop fixed controls out before matching.
             difference = np.abs(np.asarray(first, dtype=np.int16)[-overlap:] - np.asarray(second, dtype=np.int16)[:overlap])
-            if masked_boxes:
+            if all_masked:
+                mask_flags = np.zeros((overlap, first.width), dtype=bool)
                 for l, t, r, b in masked_boxes:
                     if t < overlap:
                         difference[t:min(b, overlap), l:r] = 0
+                        mask_flags[t:min(b, overlap), l:r] = True
+                cand_shift = first.height - overlap
+                for l, t, r, b in media_boxes:
+                    ot = max(0, t - cand_shift) if media_space == "previous" else t
+                    ob = min(overlap, b - cand_shift) if media_space == "previous" else min(overlap, b)
+                    if ot < ob:
+                        difference[ot:ob, l:r] = 0
+                        mask_flags[ot:ob, l:r] = True
+                if media_boxes and float((~mask_flags).mean()) < 0.40:
+                    continue
             if difference.max() > 18 or any(float(strip.mean()) > 2
                                           for strip in np.array_split(difference, 8, axis=0) if strip.size):
                 continue
             verified.append((float(np.mean(sorted(band_errors)[:2])), overlap))
     if not verified:
-        raise SeamError("pixel_mismatch", candidate_overlaps=candidates)
+        diag = _diagnose_seam_failure(first, second, overlaps, errors, information, bands)
+        raise SeamError("pixel_mismatch", candidate_overlaps=candidates, **diag)
     verified.sort()
     best_error, best_overlap = verified[0]
     tolerance = max(3, round(minimum * 0.05))
@@ -407,17 +559,35 @@ def _match_overlap_images(first: Image.Image, second: Image.Image, expected_shif
         active_masked = [list(box) for box in masked_boxes if box[1] < best_overlap]
         if active_masked:
             result["dynamic_regions"] = active_masked
+    if media_boxes:
+        if media_space == "previous":
+            best_shift = first.height - best_overlap
+            active_media = [
+                [l, max(0, t - best_shift), r, min(best_overlap, b - best_shift)]
+                for (l, t, r, b) in media_boxes
+                if max(0, t - best_shift) < min(best_overlap, b - best_shift)
+            ]
+        else:
+            active_media = [[l, t, r, min(b, best_overlap)] for (l, t, r, b) in media_boxes if t < best_overlap]
+        if active_media:
+            result["media_regions"] = active_media
     return result
 
 
-def match_overlap(previous: bytes, current: bytes, expected_shift: float | None = None, *, unique_content: bool = False, dynamic_regions=None) -> dict:
+def match_overlap(previous: bytes, current: bytes, expected_shift: float | None = None, *,
+                  unique_content: bool = False, dynamic_regions=None, media_regions=None,
+                  media_space: str = "current") -> dict:
     """Return a verified suffix/prefix seam; score is confidence (1 is best).
 
     ``shift`` is previous-frame height minus overlap, including when the first
     frame was cropped. The requested gesture distance is only a search hint,
     never evidence that authorizes cropping. Ambiguous seams raise CaptureError.
     """
-    return _match_overlap_images(_image(previous), _image(current), expected_shift, unique_content=unique_content, dynamic_regions=dynamic_regions)
+    return _match_overlap_images(
+        _image(previous), _image(current), expected_shift,
+        unique_content=unique_content, dynamic_regions=dynamic_regions,
+        media_regions=media_regions, media_space=media_space,
+    )
 
 
 def match_product_overlap(previous: bytes, current: bytes, expected_shift: float | None = None) -> dict:

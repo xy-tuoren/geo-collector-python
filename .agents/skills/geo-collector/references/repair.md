@@ -20,6 +20,12 @@
   - 若需要多步导航，用 `geo-collect teach <批次> tap ...` 每次观察推进一步。打开入口时遇到新增菜单，教到原路径的下一页后先 `resume`，程序会复核已验证路径并尝试继续。仍需接管时从新现场往下走。
 - **可复用版本更新/广告弹窗**：单轮注册并恢复 `geo-collect teach <批次> interrupt --name <名> --detect-ocr '<特征词>' --node text=<关闭词> && geo-collect resume <批次>`。
 - **`triage.failure_class == "seam_review"`** 先看 `seam.code`、`scope` 和 `pair_check`。仅用相同视口、遮罩和阈值复验原始帧对。`unavailable` 表示旧现场没有完整帧对，不能猜测或宣告已通过。即使 `pair_only` 也要恢复后重新验收整题。
+  - 若 `triage.suspected_dynamic_media` 为真（返回了 `diff_bbox` 且 `outside_diff_mean <= 0.5`）：核对原图确认 `diff_bbox` 确为自动播放的视频/直播卡片（非回答正文），直接执行 `geo-collect agent <批次> capture-scroll --kind answer --media-box X1 Y1 X2 Y2 && geo-collect resume <批次>`，由确定性内核完成静态列 3-band + 遮罩外全宽零差异复验并继续采集。
+- **7 工具极简接管与快路径 Playbook（推荐用于未知弹窗、多步 UI 改版）**：
+  - `geo-collect agent <批次> observe` 查看实时受守卫截图、交互控件物理坐标、发送锁与接缝诊断；
+  - `geo-collect agent <批次> tap --point X Y [--transient] --intent '<意图>'`（自动提取语义选择器或视觉模板，非临时动作自动录制为快路径 Playbook，整题验收后晋升至 `playbooks.json` 供后续 0-token 复用）；
+  - 也支持 `swipe`、`press --key back|launch`、`type`、`dispatch-send`（唯一受发送锁保护的发送工具）、`capture-scroll`、`finish`，以及标准 MCP 形态 `geo-collect mcp --run <批次>`；
+  - 团队一键同步：`geo-collect rules sync --from <共享目录或ZIP>` / `--to <共享目录或ZIP>`。
 - **`layout.*` / `capture.review` / `products.images_wait`**：严格按 `allowed_resolutions` 选择 `--candidate <id> --role <role>`、布局方案或列出的 `recover` 命令，绝不移动已采集视口或调低像素接缝/到底验收标准。
   - 若 `capture.review` 因**悬浮按钮、底部快捷条、跳动倒计时角标或顶部/底部半透明渐变带**导致接缝或视口不通过：
     - 悬浮按钮 / 快捷条 / 倒计时角标 / 生成完成标志：绑定角色 `floating_control`、`shortcut_strip`、`dynamic_region` 或 `completion_marker`；

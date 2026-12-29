@@ -6,7 +6,7 @@ import time
 import unicodedata
 from pathlib import Path
 
-from ..device import DeviceError
+from ..device import DeviceError, map_bounds
 from ..goals import role_nodes
 from ..recovery import StepSatisfied, load_observation, save_observation
 from ..storage import read_json, write_json
@@ -25,6 +25,166 @@ def labels(observation):
     values = [str(node.get("text") or node.get("description") or "") for node in nodes(observation)]
     values.extend(str(line["text"]) for line in observation.texts if line.get("confidence", 0) >= .78)
     return {exact(value) for value in values if value}
+
+
+def ocr_pattern_visible(observation, pattern, *, y_min: float = 0.0, y_max: float = 1.0, min_confidence: float = 0.78) -> bool:
+    """Shared OCR readiness fallback for canvas-rendered pages that omit accessibility text nodes."""
+    _, ph = getattr(observation, "physical_size", (0, 0))
+    if ph <= 0:
+        return False
+    compiled = re.compile(pattern) if isinstance(pattern, str) else pattern
+    for line in getattr(observation, "texts", ()) or ():
+        if float(line.get("confidence", 0)) < min_confidence:
+            continue
+        txt = str(line.get("text") or "").strip()
+        b = line.get("bounds") or ()
+        if txt and len(b) == 4 and ph * y_min <= b[1] <= ph * y_max and compiled.search(txt):
+            return True
+    return False
+
+
+_SEARCH_CLEAR_LABELS = frozenset({"清除", "清空", "清除搜索内容", "清空搜索框", "清除输入"})
+
+
+def clear_search_input(engine, observation, editor, *, package: str, entry: str, extra_rids=(), log_event: str | None = None):
+    """Tap a search bar's native clear button before replacing a prior query."""
+    if observation.package != package or not str(editor.get("text") or "").strip():
+        return observation
+    lw, lh = observation.logical_size
+    eb = editor["bounds"]
+    extra = set(extra_rids or ())
+    clear_btn = None
+    for node in nodes(observation):
+        if not node.get("clickable"):
+            continue
+        desc = str(node.get("description") or "").strip()
+        txt = str(node.get("text") or "").strip()
+        rid = str(node.get("resource_id") or "")
+        b = node["bounds"]
+        if (
+            (desc in _SEARCH_CLEAR_LABELS or txt in _SEARCH_CLEAR_LABELS or (extra and rid in extra))
+            and b[0] >= eb[2] - lw * 0.08
+            and b[2] <= lw * 0.96
+            and 0 <= b[1] < b[3] <= lh * 0.18
+        ):
+            clear_btn = node
+            break
+    if clear_btn is None:
+        return observation
+    cb = clear_btn["bounds"]
+    engine.device.tap(((cb[0] + cb[2]) / 2, (cb[1] + cb[3]) / 2), expected_package=package)
+    time.sleep(0.15)
+    fresh = engine.observe()
+    if fresh.package == package and edit(fresh, entry, focused=True) is None:
+        refocus = edit(fresh, entry)
+        if refocus is not None:
+            rb = refocus["bounds"]
+            engine.device.tap(((rb[0] + rb[2]) / 2, (rb[1] + rb[3]) / 2), expected_package=package)
+            time.sleep(0.15)
+            fresh = engine.observe()
+    engine.log(log_event or "search_input_cleared", previous_length=len(str(editor.get("text") or "")))
+    return fresh
+
+
+_MEDIA_ID_RE = re.compile(r"(?:video|player|play_cover|media_card|media_cover|live_card)", re.I)
+_MEDIA_CTRL_RE = re.compile(r"(?:video|player|play_btn|mute|unmute)", re.I)
+_MEDIA_CTRL_DESCS = frozenset({"播放", "暂停", "静音", "取消静音", "播放视频", "视频"})
+
+
+def detect_dynamic_media_regions(observation, frame_bounds, *, package: str | None = None, container_bounds=None) -> list[list[int]]:
+    """Shared detector for embedded auto-play video/livestream surfaces inside an answer viewport.
+
+    Returns frame-relative physical ``[x1, y1, x2, y2]`` boxes constrained to the kernel's
+    static-column budget (15%..65% width, 8%..85% height, <= 48% total area, max 2 boxes).
+    """
+    if observation is None or not frame_bounds:
+        return []
+    if package is not None and observation.package != package:
+        return []
+    fb = tuple(int(v) for v in frame_bounds)
+    fw, fh = fb[2] - fb[0], fb[3] - fb[1]
+    if fw <= 0 or fh <= 0:
+        return []
+    vis = nodes(observation)
+    raw_boxes: list[tuple[int, int, int, int]] = []
+
+    def _inside_v(outer, inner) -> bool:
+        return inner[1] >= outer[1] - 4 and inner[3] <= outer[3] + 4
+
+    def _box_contains(outer, inner) -> bool:
+        return outer[0] <= inner[0] and outer[1] <= inner[1] and outer[2] >= inner[2] and outer[3] >= inner[3]
+
+    def _short_rid(node) -> str:
+        rid = str(node.get("resource_id") or "")
+        return rid.rsplit("/", 1)[-1] if "/" in rid else rid
+
+    def _to_frame_box(logical_bounds) -> tuple[int, int, int, int] | None:
+        try:
+            phys = map_bounds(logical_bounds, observation.logical_size, observation.physical_size)
+        except Exception:
+            return None
+        x1 = max(0, max(fb[0], phys[0]) - fb[0] - 4)
+        y1 = max(0, max(fb[1], phys[1]) - fb[1] - 4)
+        x2 = min(fw, min(fb[2], phys[2]) - fb[0] + 4)
+        y2 = min(fh, min(fb[3], phys[3]) - fb[1] + 4)
+        if x2 <= x1 or y2 <= y1:
+            return None
+        bw, bh = x2 - x1, y2 - y1
+        if bw < fw * 0.15 or bw > fw * 0.65 or bh < fh * 0.08 or bh > fh * 0.85:
+            return None
+        return (int(x1), int(y1), int(x2), int(y2))
+
+    ctrl_nodes = [
+        n for n in vis
+        if (container_bounds is None or _inside_v(container_bounds, n["bounds"]))
+        and (str(n.get("description") or "").strip() in _MEDIA_CTRL_DESCS or bool(_MEDIA_CTRL_RE.search(_short_rid(n))))
+    ]
+    for node in vis:
+        if container_bounds is not None and not _inside_v(container_bounds, node["bounds"]):
+            continue
+        cls = str(node.get("class_name") or "")
+        sid = _short_rid(node)
+        is_surface = cls.endswith(("SurfaceView", "TextureView", "VideoView"))
+        is_media_id = bool(sid and _MEDIA_ID_RE.search(sid)) and not cls.endswith(("TextView", "EditText"))
+        if is_surface or is_media_id:
+            box = _to_frame_box(node["bounds"])
+            if box is not None:
+                raw_boxes.append(box)
+            continue
+        if ctrl_nodes and not cls.endswith(("TextView", "EditText", "RecyclerView")):
+            box = _to_frame_box(node["bounds"])
+            if box is None:
+                continue
+            bw, bh = box[2] - box[0], box[3] - box[1]
+            if bw < fw * 0.20 or bh < fh * 0.12:
+                continue
+            if not any(_box_contains(node["bounds"], c["bounds"]) for c in ctrl_nodes):
+                continue
+            has_long_text = any(
+                n.get("class_name", "").endswith("TextView")
+                and _box_contains(node["bounds"], n["bounds"])
+                and len(str(n.get("text") or "").strip()) > 40
+                for n in vis
+            )
+            if not has_long_text:
+                raw_boxes.append(box)
+
+    if not raw_boxes:
+        return []
+    selected: list[list[int]] = []
+    total_area = 0.0
+    frame_area = float(fw * fh)
+    for box in sorted(set(raw_boxes), key=lambda b: (b[2] - b[0]) * (b[3] - b[1]), reverse=True):
+        if any(s[0] <= box[0] and s[1] <= box[1] and box[2] <= s[2] and box[3] <= s[3] for s in selected):
+            continue
+        area = float((box[2] - box[0]) * (box[3] - box[1]))
+        if total_area + area > frame_area * 0.48:
+            continue
+        selected.append([box[0], box[1], box[2], box[3]])
+        total_area += area
+        if len(selected) >= 2:
+            break
+    return selected
 
 
 def edits(observation, entry):

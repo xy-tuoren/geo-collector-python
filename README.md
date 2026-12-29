@@ -176,7 +176,26 @@ uv run geo-collect repair "$request" --sha256 "$sha256" --preview --strict --can
 4. Agent 用 `repair` 提交锚点方案或原始截图中的点。CLI 检查请求身份和页面是否仍与现场一致。
 5. 操作后仍检查原目标的成功条件；采集路径及页面角色还必须等整题验收通过才入库。失败的修复不进入可用规则库，旧版本保存在本地历史中。
 
-规则按入口、Activity、竖屏尺寸和版本选择。同包不同入口分别保存。某版本连续失败会停用对应规则，在其他版本成功不会解除原版本的停用。`geo-collect rules` 可以查看已验证版本、停用版本和错误。布局规则只能为检测器补充真实节点角色。支持 `answer_container`、`product_list`、`product_images`。药品照片区域会与已有检测结果合并，不能隐藏未加载图片。
+规则按入口、Activity、竖屏尺寸和版本选择。同包不同入口分别保存。某版本连续失败会停用对应规则，在其他版本成功不会解除原版本的停用。`geo-collect rules` 可以查看已验证版本、停用版本和错误（同时列出已晋升的快路径 Playbook）。布局规则只能为检测器补充真实节点角色。支持 `answer_container`、`product_list`、`product_images`。药品照片区域会与已有检测结果合并，不能隐藏未加载图片。
+
+### 极简 7 工具 Agent 接管、MCP 与 Playbook 团队同步
+
+除原有 `teach` / `repair` 外，CLI 提供双墙自愈接口（全程由当前对话 Agent 驱动，零额外模型/API Key 配置）：
+
+```bash
+# 极简 7 工具接管（--point 自动编译语义选择器或视觉模板，整题通过后晋升 0-token Playbook）
+uv run geo-collect agent /绝对路径/batch_日期时间 observe
+uv run geo-collect agent /绝对路径/batch_日期时间 tap --point 203 176 --intent '点击新建对话'
+uv run geo-collect agent /绝对路径/batch_日期时间 capture-scroll --kind answer --media-box 77 184 617 1113
+uv run geo-collect agent /绝对路径/batch_日期时间 finish && uv run geo-collect resume /绝对路径/batch_日期时间
+
+# 纯标准库 stdio JSON-RPC 2.0 MCP Server（向外部 Agent 客户端暴露 7 工具 + batch_status/batch_resume）
+uv run geo-collect mcp --run /绝对路径/batch_日期时间
+
+# 一键团队同步规则、快路径 Playbook、模板与经验（支持共享目录或 ZIP 规则包）
+uv run geo-collect rules sync --from /共享路径/rules_team
+uv run geo-collect rules sync --to /共享路径/team-rules.zip
+```
 
 布局请求的 `repair --plan` 示例（替换成现场存在的节点属性）：
 
@@ -311,6 +330,44 @@ geo-collect feishu sync captures/batch_YYYYMMDD-HHMMSS --product '博叶-口服�
 - 采集端只做客观信息收集：流水表同步仅写截图、日期、正文、引用/文献落款与药品卡等采集事实，并将 `评测状态` 设为 `待评测`，不写入 `本品露出结果` / `药品卡命中` / `变化结论` 等业务判定列（统一交由下游 `geo-eval` 评测服务回写）；
 - 同一唯一键重复同步默认跳过防重（`skipped_existing`），加 `--overwrite` 仅刷新客观采集字段，**永不覆盖 `人工备注` 与 `geo-eval` 评测结果列**；
 - 切到旧宽表时传入 `--table-id <legacy_table_id> --match-only` 即可自动按宽表列回填。
+
+### 多台采集机共用 geo-eval
+
+每台采集机只需配置一次。`geo-collect feishu sync` 成功新增或更新监测流水后，向同一台评测机提交该行的**飞书唯一键**。评测机读飞书、找历史轮次、查知识库并生成对比结论。采集端只等待服务接单，随后继续同步。无需在采集机安装评测程序或配置模型密钥。
+
+**首次配置**。先确认两端绑定同一张监测流水表。由评测机为每台采集机单独执行 `geo-eval service grant 采集机编号 --workspace 工作区路径`，编号使用英文字母、数字、短横线或下划线，例如 `collector-01`。将输出的令牌文件和评测机的公开证书 `server.crt` 分发到对应机器的私有目录。服务私钥留在评测机。Windows PowerShell 示例中的 IP、文件名和批次路径请换成实际值。使用安装压缩包时，在解压目录运行，下列命令前加 `uv run --locked --no-dev`。
+
+```powershell
+geo-collect eval config --url https://192.168.10.20:8765 --token-file C:\GEO\client\collector-01.token --ca-file C:\GEO\client\server.crt --mode offline_preview
+geo-collect eval check
+geo-collect feishu sync .\captures\batch_YYYYMMDD-HHMMSS --round auto --limit 1 --dry-run
+```
+
+`eval check` 返回 `complete=true` 表示服务就绪、当前模式所需开关已打开，且本机飞书表配置与启用联动时一致。具体任务权限和预算由服务端接单时校验。演练的 `evaluation_plan` 显示模式、最多通知条数及本批拟申请的总额度（分），不产生评测任务。**下一条命令会真实写入一条飞书采集流水**，默认评测预览不调用模型、不回填评测结果。
+
+```powershell
+geo-collect feishu sync .\captures\batch_YYYYMMDD-HHMMSS --round auto --limit 1
+geo-collect eval status
+geo-collect eval status job_替换成返回的任务号
+geo-collect eval status job_替换成返回的任务号 --results
+```
+
+| 采集机配置 | 评测机权限及行为 |
+|---|---|
+| `geo-collect eval config --mode offline_preview` | 默认预览。读飞书，必要时用本地 OCR，不调用付费模型 |
+| `geo-collect eval config --mode model_preview --max-cost-fen 100` | 需 `model` 权限并打开模型，调用模型预览，不改评测结果 |
+| `geo-collect eval config --mode apply --max-cost-fen 100` | 需 `apply` 权限并打开模型和回填，评测服务核查并回填 |
+
+费用参数是**每条**流水的预估上限，示例为 100 分。付费模式需明确授权，先用 `--limit 1` 验收。服务端的总额、单任务上限和队列容量仍然生效。正式回填由评测服务处理「评测状态、评测备注、变化方向、变化标签、实际对比行」，不改人工备注、品牌中心和月报。
+
+**日常使用与恢复**
+
+- 配置保存后，照常执行 `geo-collect feishu sync 批次目录 --round auto` 即可。`run`、`resume`、`retry-failed`、旧表迁移、宽表写入和 `--dry-run` 均不触发评测。`--no-eval` 仅本次跳过联动。`geo-collect eval config --disable` 暂停自动通知，`--enable` 恢复。
+- 开启联动时，按产品、问题、平台和批次 ID 核对轮次，历史查询不受运营视图筛选影响。重跑相同批次的 `auto` 默认跳过已同步行。只通知带截图、关联问题、唯一键和「待评测」状态的有效采集行。`--no-images`、失败、未匹配、已完成评测的行均不通知。截图保留原文件名，以便评测机在正文缺失时识别回答图。
+- 同步返回 `evaluation` 统计和每行的 `items[].evaluation`。`submitted` 表示已接单，用 `job_id` 查询最终结果。`skipped` 可看该行的 `reason` 或 `action`。`pending` 表示通知保存在本机，飞书已写入。服务恢复后用 `geo-collect eval retry --limit 10`，或 `geo-collect eval retry --unique-key R1-0123456789ab` 只补发一条。补发沿用原请求标识，不重传图片、不新增轮次、不重跑已接单任务。`eval status` 不带任务号显示本机最近的接单记录和待补发数。
+- 遇到 `token_changed` 或 `policy_changed`，先核对原令牌、模式和单条费用上限，避免重复扣费。`local_error` 表示本地通知存储异常，检查磁盘及权限，核对飞书流水与服务端任务后再处理。不要通过覆盖流水重试通知。
+- 配置和本地通知默认放在 `.geo-collector/eval/`。配置只记令牌和证书路径，通知库不存原文或截图。自定义飞书配置时，所有命令使用相同的 `--config 飞书配置文件`，或固定 `GEO_FEISHU_CONFIG`。每个配置对应独立的通知目录。
+- 也可只设置 `GEO_EVAL_SERVICE_URL`、`GEO_EVAL_TOKEN_FILE` 和 `GEO_EVAL_CA_FILE`。没有已保存的配置时，显式加 `feishu sync ... --eval` 才会按默认预览模式通知。跨机仅使用 HTTPS，本机调试可使用 `http://127.0.0.1:8765`。
 
 ## 实现范围
 

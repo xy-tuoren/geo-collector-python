@@ -21,7 +21,7 @@ from .baidu_common import (
     reuse_foreground,
     tight_region,
 )
-from .common import confirm_chat_submission, exact, label_taps, nodes, tap
+from .common import confirm_chat_submission, exact, label_taps, nodes, ocr_pattern_visible, tap
 
 
 ID = HEALTH_ID
@@ -106,7 +106,7 @@ def health_tab_ready(observation) -> bool:
         b = node["bounds"]
         if txt and _HEALTH_CHAT_ENTRY_RE.search(txt) and lh * 0.18 <= b[1] <= lh * 0.88:
             return True
-    return False
+    return ocr_pattern_visible(observation, _HEALTH_CHAT_ENTRY_RE, y_min=0.18, y_max=0.88)
 
 
 def _open_health_chat_defaults(observation) -> list[dict]:

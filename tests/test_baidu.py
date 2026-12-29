@@ -635,3 +635,50 @@ def test_health_1589_completion_toolbar_without_sharenew(tmp_path):
     )
     pt = locate({"kind": "node", "attr": "resource_id", "value": "android:id/tabs", "offset": [0.70, 0.50]}, tabs_obs, tmp_path)
     assert 660 <= pt[0] <= 858 and 2268 <= pt[1] <= 2400
+
+
+def test_wenxin_floating_scroll_button_beats_retry_toolbar_node():
+    # Regression for real baidu-wenxin/003 seam mismatch: when the completion toolbar's '重答'
+    # button (y=1943..2012) appears earlier in XML than the floating scroll button (y=1877..1981),
+    # floating_scroll_button_physical must still detect the higher floating button and exclude its shadow.
+    obs_with_glyph = _obs(_wenxin_base_nodes(extra=[
+        _node("android.view.View", bounds=(948, 1943, 1034, 2012)),
+        _node("android.widget.Button", desc="重答", bounds=(948, 1943, 1034, 2012), clickable=True),
+        _node("android.view.View", bounds=(954, 1877, 1058, 1981)),
+        _node("android.widget.TextView", text="1条新内容", bounds=(979, 1899, 1080, 1962)),
+        _node("android.widget.TextView", text="\ue6cf", bounds=(979, 1907, 1034, 1962)),
+    ]))
+    vp = answer_viewport(obs_with_glyph)
+    fl = baidu_wenxin.floating_scroll_button_physical(obs_with_glyph)
+    assert fl is not None and fl[1] <= 1877
+    _, bottom, blockers = baidu_wenxin.capture_viewport_adjust(obs_with_glyph, vp)
+    assert blockers == [fl]
+    assert bottom <= 1843
+
+    # Pass 2 (geometry fallback without glyph text) must also skip the '重答' toolbar container.
+    obs_no_glyph = _obs(_wenxin_base_nodes(extra=[
+        _node("android.view.View", bounds=(948, 1943, 1034, 2012)),
+        _node("android.widget.Button", desc="重答", bounds=(948, 1943, 1034, 2012), clickable=True),
+        _node("android.view.View", bounds=(954, 1877, 1058, 1981)),
+    ]))
+    fl2 = baidu_wenxin.floating_scroll_button_physical(obs_no_glyph)
+    assert fl2 == (954, 1877, 1058, 1981)
+
+
+def test_health_tab_ready_uses_ocr_fallback_for_canvas_rendered_tab():
+    obs_empty = _obs([], activity="com.baidu.searchbox.MainActivity")
+    assert baidu_health.health_tab_ready(obs_empty) is False
+
+    obs_canvas = _obs(
+        [],
+        activity="com.baidu.searchbox.MainActivity",
+        texts=[{"text": "有什么健康问题尽管问我", "confidence": 0.96, "bounds": [120, 720, 760, 790]}],
+    )
+    assert baidu_health.health_tab_ready(obs_canvas) is True
+
+    obs_low_conf = _obs(
+        [],
+        activity="com.baidu.searchbox.MainActivity",
+        texts=[{"text": "问管家", "confidence": 0.50, "bounds": [120, 720, 320, 790]}],
+    )
+    assert baidu_health.health_tab_ready(obs_low_conf) is False

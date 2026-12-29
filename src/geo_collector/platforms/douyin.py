@@ -6,7 +6,7 @@ import re
 from ..device import map_bounds
 from ..goals import role_nodes
 from ..images import CaptureError, crop, match_overlap, stable
-from .common import edit, enter_search_answer, exact, exact_question_visible, label_taps, labels, nodes, reenter_search_answer, tap
+from .common import clear_search_input, edit, enter_search_answer, exact, exact_question_visible, label_taps, labels, nodes, reenter_search_answer, tap
 
 
 ID = "douyin"
@@ -245,6 +245,18 @@ def open(engine, task):
 
 def focus_defaults():
     return [tap("resource_id", PACKAGE + ":id/et_search_kw")]
+
+
+def clear_input(engine, observation, editor):
+    """Tap Douyin's native search-bar clear button before replacing a prior query."""
+    return clear_search_input(
+        engine,
+        observation,
+        editor,
+        package=PACKAGE,
+        entry=ID,
+        log_event="douyin_input_cleared",
+    )
 
 
 def send_defaults():

@@ -581,3 +581,110 @@ def test_huawei_displays_foreground_and_fast_probe_fallback(connected):
     fallback = device.probe_image()
     assert isinstance(fallback, bytes) and fallback.startswith(b"\x89PNG\r\n\x1a\n")
     assert device._fast_probe is False
+
+
+def test_launch_waits_for_hierarchy_mount_on_slow_cold_start(connected, monkeypatch):
+    device, fake, _, _ = connected
+    clock = [0.0]
+    monkeypatch.setattr(module.time, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(module.time, "sleep", lambda duration: clock.__setitem__(0, clock[0] + duration))
+    dumps = []
+
+    def delayed_hierarchy(**kwargs):
+        dumps.append(clock[0])
+        return xml(PACKAGE if clock[0] >= 2.0 else "com.huawei.android.launcher")
+
+    fake.dump_hierarchy = delayed_hierarchy
+    device.launch(PACKAGE)
+    assert clock[0] == 2.0
+    assert len(dumps) >= 4
+
+    # If the target hierarchy never mounts before the 20s deadline, raise LaunchForegroundError.
+    clock[0] = 0.0
+    fake.dump_hierarchy = lambda **kwargs: xml("com.huawei.android.launcher")
+    with pytest.raises(module.LaunchForegroundError):
+        device.launch(PACKAGE)
+    assert clock[0] == 20.0
+
+
+def test_input_text_preclear_falls_back_to_single_focused_non_edittext(connected, monkeypatch):
+    device, fake, _, _ = connected
+    cleared = []
+
+    class FakeSelector:
+        def __init__(self, exists, count=1):
+            self.exists = exists
+            self.count = count
+            self.info = {"text": ""}
+
+        def set_text(self, value):
+            cleared.append(value)
+
+    def selector(self_obj, **kwargs):
+        if kwargs.get("className") == "android.widget.EditText":
+            return FakeSelector(exists=False, count=0)
+        if kwargs == {"packageName": PACKAGE, "focused": True}:
+            return FakeSelector(exists=True, count=1)
+        return FakeSelector(exists=False, count=0)
+
+    monkeypatch.setattr(type(fake), "__call__", selector, raising=False)
+    device.observe()
+    device.input_text("口腔溃疡用什么药好得快？", PACKAGE, clear=True)
+    assert cleared == [""]
+    assert any(call[0] == "send_keys" for call in fake.calls)
+
+
+def test_transient_remote_disconnected_auto_reconnects_readonly_and_launch_never_tap(connected, monkeypatch):
+    import http.client
+
+    device, fake, _, _ = connected
+    reconnects = []
+    orig_connect = module.u2.connect
+
+    def counting_connect(serial):
+        reconnects.append(serial)
+        return orig_connect(serial)
+
+    monkeypatch.setattr(module.u2, "connect", counting_connect)
+
+    # 1) Read-only observe() recovers from transient RemoteDisconnected via a single reconnect.
+    orig_dump = fake.dump_hierarchy
+    dump_calls = [0]
+
+    def flaky_dump(**kwargs):
+        dump_calls[0] += 1
+        if dump_calls[0] == 1:
+            raise http.client.RemoteDisconnected("Remote end closed connection without response")
+        return orig_dump(**kwargs)
+
+    fake.dump_hierarchy = flaky_dump
+    obs = device.observe()
+    assert obs.package == PACKAGE
+    assert len(reconnects) == 1
+
+    # 2) Pre-send launch() recovers from transient RemoteDisconnected on app_start.
+    orig_start = fake.app_start
+    start_calls = [0]
+
+    def flaky_start(package, **kwargs):
+        start_calls[0] += 1
+        if start_calls[0] == 1:
+            raise http.client.RemoteDisconnected("Remote end closed connection without response")
+        return orig_start(package, **kwargs)
+
+    fake.app_start = flaky_start
+    device.launch(PACKAGE)
+    assert len(reconnects) == 2
+
+    # 3) Mutating tap() must NEVER auto-retry after RemoteDisconnected (zero double-tap risk).
+    click_calls = [0]
+
+    def flaky_click(x, y):
+        click_calls[0] += 1
+        raise http.client.RemoteDisconnected("Remote end closed connection without response")
+
+    fake.click = flaky_click
+    with pytest.raises(http.client.RemoteDisconnected):
+        device.tap((360, 400), PACKAGE)
+    assert click_calls[0] == 1
+    assert len(reconnects) == 2

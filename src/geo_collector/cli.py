@@ -101,6 +101,14 @@ def parser():
     rule_import.add_argument("--rule-dir", dest="sub_rule_dir", type=Path, default=None)
     rule_import.add_argument("--replace", action="store_true", help="同键不同方案时将导入规则设为主规则（原本地规则保留至 variants/history）")
     rule_import.add_argument("--no-lessons", action="store_true", help="不导入 lessons.json 排障经验")
+    rule_sync = rule_actions.add_parser("sync", help="团队一键同步规则、快路径 Playbook、模板与经验（支持共享目录或 ZIP 包）")
+    sync_dir = rule_sync.add_mutually_exclusive_group(required=True)
+    sync_dir.add_argument("--from", dest="sync_from", type=Path, help="从共享规则目录或 ZIP 规则包拉取合并到本地")
+    sync_dir.add_argument("--to", dest="sync_to", type=Path, help="将本地活跃规则与 Playbook 推送到共享目录或 ZIP 规则包")
+    rule_sync.add_argument("--rule-dir", dest="sub_rule_dir", type=Path, default=None)
+    rule_sync.add_argument("--package", action="append", default=[], help="仅同步指定应用包名（可重复）")
+    rule_sync.add_argument("--replace", action="store_true", help="同键冲突时覆盖主规则/主 Playbook（原规则保留历史）")
+    rule_sync.add_argument("--no-lessons", action="store_true", help="不同步 lessons.json 排障经验")
     rule_prof_show = rule_actions.add_parser("profile-show", help="查看平台声明式热更新画像覆盖参数")
     rule_prof_show.add_argument("--entry", choices=list(PLATFORMS), help="指定单个平台入口；省略则列出全部入口")
     rule_prof_show.add_argument("--rule-dir", dest="sub_rule_dir", type=Path, default=None)
@@ -179,6 +187,66 @@ def parser():
         command.add_argument("--region", type=float, nargs=4, metavar=("L", "T", "R", "B"), help="归一化区域 0～1")
         if command is not perception:
             command.add_argument("--offset", type=float, nargs=2, metavar=("X", "Y"))
+
+    agent_cmd = commands.add_parser(
+        "agent",
+        help="极简 7 工具 Agent 接管会话：observe / tap / type / swipe / press / dispatch-send / capture-scroll / finish（自动编译快路径 Playbook）",
+    )
+    agent_cmd.add_argument("run_directory", type=Path)
+    agent_cmd.add_argument("--serial")
+    agent_cmd.add_argument("--adb")
+    agent_cmd.add_argument("--revision", type=int, help="仅在批次仍处于该断点修订时执行")
+    agent_sub = agent_cmd.add_subparsers(dest="agent_action", required=True)
+    ag_obs = agent_sub.add_parser("observe", help="采集最新受守卫截图、交互控件物理坐标、发送锁与接缝诊断")
+    ag_obs.add_argument("--no-ocr", action="store_true", help="跳过本地 OCR 加速观察")
+    ag_tap = agent_sub.add_parser("tap", help="点击（传物理坐标 --point 或 --node/--ocr，自动编译语义选择器或视觉模板并录制 Playbook）")
+    ag_tap.add_argument("--point", type=float, nargs=2, metavar=("X", "Y"))
+    ag_tap.add_argument("--node", help="attr=value")
+    ag_tap.add_argument("--ocr", help="OCR 正则")
+    ag_tap.add_argument("--region", type=float, nargs=4, metavar=("L", "T", "R", "B"))
+    ag_tap.add_argument("--offset", type=float, nargs=2, metavar=("X", "Y"))
+    ag_tap.add_argument("--intent", default="", help="记录该动作的语义意图")
+    ag_tap.add_argument("--transient", action="store_true", help="一次性排障动作，不写入 Playbook")
+    ag_type = agent_sub.add_parser("type", help="输入当前题目原文并强制回读验证（受发送锁保护，禁止改题）")
+    ag_type.add_argument("--text", default=None, help="可选；默认自动取本题原题（若传入必须与原题完全一致）")
+    ag_type.add_argument("--no-clear", action="store_true", help="输入前不清空旧草稿")
+    ag_type.add_argument("--point", type=float, nargs=2, metavar=("X", "Y"), help="输入前先点击聚焦输入框的物理坐标")
+    ag_type.add_argument("--node", help="输入前先点击聚焦输入框的节点 attr=value")
+    ag_swipe = agent_sub.add_parser("swipe", help="受守卫滑动并记录 Playbook（支持 --direction/--distance 或 --from/--to 物理坐标）")
+    ag_swipe.add_argument("--direction", choices=["up", "down"])
+    ag_swipe.add_argument("--distance", type=float)
+    ag_swipe.add_argument("--from", dest="start_point", type=float, nargs=2, metavar=("X1", "Y1"))
+    ag_swipe.add_argument("--to", dest="end_point", type=float, nargs=2, metavar=("X2", "Y2"))
+    ag_swipe.add_argument("--node", help="滑动起点锚点 attr=value")
+    ag_swipe.add_argument("--ocr", help="滑动起点 OCR 正则")
+    ag_swipe.add_argument("--region", type=float, nargs=4, metavar=("L", "T", "R", "B"))
+    ag_swipe.add_argument("--offset", type=float, nargs=2, metavar=("X", "Y"))
+    ag_swipe.add_argument("--intent", default="")
+    ag_swipe.add_argument("--transient", action="store_true")
+    ag_press = agent_sub.add_parser("press", help="按键：back（受守卫返回）或 launch（拉回目标应用前台）")
+    ag_press.add_argument("--key", choices=["back", "launch"], default="back")
+    ag_press.add_argument("--intent", default="")
+    ag_press.add_argument("--transient", action="store_true")
+    ag_send = agent_sub.add_parser("dispatch-send", help="唯一允许触发不可逆发送的工具：受硬件发送锁与完整原题回读双重保护")
+    ag_send.add_argument("--point", type=float, nargs=2, metavar=("X", "Y"))
+    ag_send.add_argument("--node", help="attr=value")
+    ag_send.add_argument("--ocr", help="OCR 正则")
+    ag_send.add_argument("--region", type=float, nargs=4, metavar=("L", "T", "R", "B"))
+    ag_send.add_argument("--offset", type=float, nargs=2, metavar=("X", "Y"))
+    ag_cap = agent_sub.add_parser("capture-scroll", help="将动态视频/媒体卡片遮罩交由确定性静态列 3-band 内核复验并登记")
+    ag_cap.add_argument("--kind", choices=["answer", "citations", "products"], default="answer")
+    ag_cap.add_argument("--media-box", dest="media_boxes", action="append", type=float, nargs=4,
+                        metavar=("X1", "Y1", "X2", "Y2"), help="动态视频/媒体卡片物理坐标（最多 2 个，单宽 <= 65%%，总面积 <= 48%%）")
+    agent_sub.add_parser("finish", help="检查当前目标是否达成并预览将晋升的快路径 Playbook")
+
+    mcp_cmd = commands.add_parser(
+        "mcp",
+        help="启动纯标准库 stdio JSON-RPC 2.0 MCP Server，向外部 Agent 客户端暴露 7 工具接管接口",
+    )
+    mcp_cmd.add_argument("--run", dest="run_directory", type=Path, required=True, help="目标批次目录")
+    mcp_cmd.add_argument("--serial")
+    mcp_cmd.add_argument("--adb")
+    mcp_cmd.add_argument("--rule-dir", type=Path)
     verify = commands.add_parser("verify")
     verify.add_argument("run_directory", type=Path)
     status_cmd = commands.add_parser("status", help="离线输出精简批次或多机进度摘要（~300字节，供 Agent 省 token 同步进度）；不连接手机")
@@ -326,7 +394,11 @@ def parser():
     f_sync.add_argument("--overwrite", action="store_true", help="同轮次记录已存在时强制覆盖自动字段（默认跳过防重复）")
     f_sync.add_argument("--limit", type=int, help="最多同步前 N 条记录（便于小批量试跑）")
     f_sync.add_argument("--re-extract", action="store_true", help="同步前重新离线抽取结构化数据")
-    f_sync.add_argument("--dry-run", action="store_true", help="演练模式：只输出匹配与写入计划，不上传图片也不修改表格")
+    f_sync.add_argument("--dry-run", action="store_true", help="只输出计划，不上传图片、不改表、不通知评测")
+    f_sync.add_argument("--eval", dest="notify_eval", action=argparse.BooleanOptionalAction,
+                        help="对本次成功写入的监测流水通知 geo-eval，默认沿用 eval config")
+    from .eval_cli import add_commands
+    add_commands(commands)
     return root
 
 
@@ -651,6 +723,9 @@ def verify_run(directory):
 
 
 def execute(args):
+    if args.command == "eval":
+        from .eval_cli import execute_eval
+        return execute_eval(args)
     if args.command == "agent-guide":
         from .setup import agent_guide
         return {"format": "markdown", "guide": agent_guide()}
@@ -695,12 +770,18 @@ def execute(args):
         store = RuleStore(root)
         sub = getattr(args, "rule_action", None) or "list"
         if sub == "list":
-            return {"rules": store.health()}
+            from .playbook import PlaybookStore
+            return {"rules": store.health(), "playbooks": PlaybookStore(root).health()}
         if sub == "export":
             pkgs = set(args.package) if args.package else None
             return store.export_bundle(args.bundle, include_lessons=not args.no_lessons, packages=pkgs)
         if sub == "import":
             return store.import_bundle(args.bundle, include_lessons=not args.no_lessons, replace=args.replace)
+        if sub == "sync":
+            pkgs = set(args.package) if args.package else None
+            if args.sync_from is not None:
+                return store.sync_from(args.sync_from, include_lessons=not args.no_lessons, replace=args.replace, packages=pkgs)
+            return store.sync_to(args.sync_to, include_lessons=not args.no_lessons, replace=args.replace, packages=pkgs)
         if sub == "profile-show":
             entries = [args.entry] if args.entry else list(PLATFORMS)
             return {"profiles": {ent: store.get_profile(ent) for ent in entries}}
@@ -877,6 +958,7 @@ def execute(args):
                 output_csv=args.pull_output,
             )
         if args.feishu_action == "sync":
+            from .eval_cli import for_sync
             overrides: dict[str, str] = {}
             for item in args.platform_map:
                 if "=" not in item:
@@ -905,6 +987,7 @@ def execute(args):
                 dry_run=bool(args.dry_run),
                 limit=args.limit,
                 re_extract=bool(args.re_extract),
+                evaluation=for_sync(args, cfg, target_table_id),
             )
         raise ValueError(f"未知飞书操作：{args.feishu_action}")
     if args.command == "screen":
@@ -956,7 +1039,7 @@ def execute(args):
     directory, state, retried_tasks = None, None, None
     if args.command == "run":
         directory, state = new_run(args)
-    elif args.command in {"resume", "recover", "teach", "retry-failed"}:
+    elif args.command in {"resume", "recover", "teach", "agent", "mcp", "retry-failed"}:
         directory = args.run_directory.resolve()
         state = read_json(directory / "调试产物" / "run.json")
         if args.serial and state.get("serial") and args.serial != state["serial"]:
@@ -969,9 +1052,9 @@ def execute(args):
     if not serial:
         from .screen import select_adb_device
         adb, serial = select_adb_device(adb=adb)
-    batch_lock = file_lock(directory / "调试产物" / "batch.lock") if directory else nullcontext()
+    batch_lock = file_lock(directory / "调试产物" / "batch.lock") if (directory and args.command != "mcp") else nullcontext()
     with DeviceLease(Path.home() / ".cache" / "geo-collector", serial), batch_lock:
-        if directory:
+        if directory and args.command != "mcp":
             current = read_json(directory / "调试产物" / "run.json")
             revision = getattr(args, "revision", None)
             if current != state or (revision is not None and current.get("revision", 0) != revision):
@@ -987,6 +1070,11 @@ def execute(args):
         try:
             if device.serial != serial:
                 raise ValueError("已连接设备与租约不符")
+            if args.command == "mcp":
+                from .mcp_server import CollectorMCPServer
+                server = CollectorMCPServer(device, RuleStore(rule_root), directory)
+                server.serve_stdio()
+                return {"status": "closed", "run_directory": str(directory)}
             if args.command in {"doctor", "inspect"}:
                 observation = device.observe(ocr=True)
                 save_observation(args.output.resolve(), observation)
@@ -1001,6 +1089,36 @@ def execute(args):
                 claim = nullcontext() if args.teach_action in {"status", "observe"} else claim_request(state)
                 with claim:
                     return teach(device, RuleStore(rule_root), directory, args, state=state)
+            if args.command == "agent":
+                from .agent_session import AgentTakeoverSession
+                if state.get("serial") and state["serial"] != device.serial:
+                    raise ValueError("不能在另一台手机上接管当前批次")
+                claim = nullcontext() if args.agent_action in {"observe", "finish"} else claim_request(state)
+                with claim:
+                    session = AgentTakeoverSession(device, RuleStore(rule_root), directory, state, source="agent_session")
+                    act = args.agent_action
+                    if act == "observe":
+                        return session.observe(ocr=not args.no_ocr)
+                    if act == "tap":
+                        return session.tap(point=args.point, node=args.node, ocr=args.ocr, region=args.region,
+                                           offset=args.offset, intent=args.intent, transient=args.transient)
+                    if act == "type":
+                        return session.type_text(text=args.text, clear=not args.no_clear, point=args.point, node=args.node)
+                    if act == "swipe":
+                        return session.swipe(direction=args.direction, distance=args.distance,
+                                             start_point=args.start_point, end_point=args.end_point,
+                                             node=args.node, ocr=args.ocr, region=args.region, offset=args.offset,
+                                             intent=args.intent, transient=args.transient)
+                    if act == "press":
+                        return session.press(key=args.key, intent=args.intent, transient=args.transient)
+                    if act == "dispatch-send":
+                        return session.dispatch_send(point=args.point, node=args.node, ocr=args.ocr,
+                                                     region=args.region, offset=args.offset)
+                    if act == "capture-scroll":
+                        return session.capture_scroll(kind=args.kind, media_boxes=args.media_boxes)
+                    if act == "finish":
+                        return session.finish()
+                    raise ValueError(f"未知 Agent 接管动作：{act}")
             if args.wait_timeout < 0:
                 raise ValueError("wait-timeout不能小于0")
             from .workflow import run_questions
@@ -1067,8 +1185,10 @@ def main(argv=None):
         args = parser().parse_args(argv)
         with event_output(getattr(args, "events", False)):
             result = execute(args)
+        if args.command == "mcp":
+            return 0
         print(json.dumps(result, ensure_ascii=False, separators=(",", ":")), flush=True)
-        if result.get("status") == "needs_repair":
+        if result.get("status") == "needs_repair" and args.command != "agent":
             return 20
         if getattr(args, "strict", False) and result.get("next") != "submit_then_resume":
             return 1

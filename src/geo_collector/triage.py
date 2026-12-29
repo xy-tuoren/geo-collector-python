@@ -178,9 +178,28 @@ def classify_failure(request: dict, observation: dict, candidates: list[dict] | 
 
     from .images import seam_code
     if code := seam_code(request):
-        return {"failure_class": "seam_review", "code": code, "recommended_action": "review_pair",
-                "reason": "先对照同一次采集的两帧、视口和位移提示。不能直接滑动、遮去缺页或放宽像素验收",
-                "signals": [f"seam:{code}"], "skip_ai": False}
+        details = (request.get("seam") or {}).get("details") or {}
+        if details.get("suspected_dynamic_media") and details.get("diff_bbox"):
+            return {
+                "failure_class": "seam_review",
+                "code": code,
+                "suspected_dynamic_media": True,
+                "diff_bbox": details["diff_bbox"],
+                "band_errors": details.get("band_errors"),
+                "outside_diff_mean": details.get("outside_diff_mean"),
+                "recommended_action": "mask_dynamic_media",
+                "reason": "检测到局部动态媒体区（如内嵌自动播放视频/动图）污染了部分条带，其余静态区域像素高度一致；可通过 agent capture-scroll --media-box 或静态列 3-band 复验",
+                "signals": [f"seam:{code}", "dynamic_media_bbox"],
+                "skip_ai": False,
+            }
+        result = {"failure_class": "seam_review", "code": code, "recommended_action": "review_pair",
+                  "reason": "先对照同一次采集的两帧、视口和位移提示。不能直接滑动、遮去缺页或放宽像素验收",
+                  "signals": [f"seam:{code}"], "skip_ai": False}
+        if details.get("band_errors"):
+            result["band_errors"] = details["band_errors"]
+        if details.get("diff_bbox"):
+            result["diff_bbox"] = details["diff_bbox"]
+        return result
 
     # 3. Capture / product image / layout detector boundaries.
     diagnostic_text = " ".join([reason, *missing])

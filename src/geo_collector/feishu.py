@@ -27,6 +27,7 @@ from urllib.request import Request, urlopen
 import uuid
 
 from .extract import extract_run, normalize_question
+from .evaluation import Outbox
 from .storage import read_json
 
 
@@ -1357,6 +1358,7 @@ def _sync_longitudinal(
     match_only: bool,
     overwrite: bool,
     dry_run: bool,
+    evaluation: Outbox | None = None,
 ) -> dict[str, Any]:
     field_names = set(field_map)
     platform_opts = [
@@ -1387,10 +1389,13 @@ def _sync_longitudinal(
         product_filter=product.strip(),
     )
 
-    needed_log_fields = [n for n in ("唯一键", "产品", "提问", "平台", "测试阶段", "轮次", "测试日期", "测试截图") if n in field_names]
+    history_fields = ("唯一键", "产品", "提问", "平台", "测试阶段", "轮次")
+    history_fields += ("批次ID", "评测状态") if evaluation else ("测试日期", "测试截图")
+    needed_log_fields = [n for n in history_fields if n in field_names]
     existing_logs = client.list_records(
         table_id,
-        view_id=view_id,
+        # A filtered operations view can hide completed rounds and lead to duplicate keys.
+        view_id="" if evaluation else view_id,
         field_names=needed_log_fields or None,
         product_filter=product.strip() if (product.strip() and "产品" in field_names) else "",
     )
@@ -1398,6 +1403,7 @@ def _sync_longitudinal(
     by_unique_key: dict[str, dict[str, Any]] = {}
     by_slot: dict[tuple[str, str, str, str, int], dict[str, Any]] = {}
     rounds_by_qp: dict[tuple[str, str, str], list[tuple[str, int, str]]] = {}
+    synced_batch: dict[tuple[str, str, str], tuple[str, int]] = {}
     for row in existing_logs:
         f = row.get("fields") or {}
         uk = _cell_text(f.get("唯一键"))
@@ -1412,6 +1418,8 @@ def _sync_longitudinal(
         if q_norm:
             by_slot[(p_norm, q_norm, plat_norm, stage, rnum)] = row
             rounds_by_qp.setdefault((p_norm, q_norm, plat_norm), []).append((stage, rnum, rid))
+            if evaluation and _cell_text(f.get("批次ID")) == resolved_dir.name:
+                synced_batch[(p_norm, q_norm, plat_norm)] = (stage, rnum)
 
     def _pick_baseline_record_id(qp_key: tuple[str, str, str], curr_rnum: int) -> str:
         if curr_rnum <= 0:
@@ -1497,7 +1505,11 @@ def _sync_longitudinal(
             qbank_exact[(p_norm, q_norm)] = qbank_row
             qbank_by_q[q_norm] = qbank_row
 
-        if round_spec.strip().casefold() == "auto":
+        slot = (p_norm, q_norm, plat_norm)
+        if round_spec.strip().casefold() == "auto" and slot in synced_batch:
+            # A retry of this exact capture batch must not advance the round.
+            stage, rnum = synced_batch[slot]
+        elif round_spec.strip().casefold() == "auto":
             prior = rounds_by_qp.get((p_norm, q_norm, plat_norm), [])
             if not prior:
                 stage, rnum = "上线前", 0
@@ -1569,7 +1581,12 @@ def _sync_longitudinal(
             payload["测试日期"] = date_ms
         if "采集状态" in field_names:
             payload["采集状态"] = outcome
-        if "评测状态" in field_names:
+        previous = (existing or {}).get("fields") or {}
+        preserve_status = evaluation and (
+            _cell_text(previous.get("评测状态")) == "已评测"
+            or _cell_text(previous.get("批次ID")).startswith("legacy_")
+        )
+        if "评测状态" in field_names and not preserve_status:
             payload["评测状态"] = "待评测"
         if "回答正文" in field_names and rec.get("answer_text"):
             payload["回答正文"] = str(rec["answer_text"])[:50000]
@@ -1617,7 +1634,8 @@ def _sync_longitudinal(
         if image_paths and "测试截图" in field_names:
             attachments: list[dict[str, str]] = []
             for img in image_paths:
-                upload_name = f"{entry}_{int(rec.get('index') or 0):03d}_{img.name}"
+                # The service recognizes a single 回答_001.png for OCR, never a citation sheet.
+                upload_name = img.name if evaluation else f"{entry}_{int(rec.get('index') or 0):03d}_{img.name}"
                 ftok = client.upload_media(img, parent_type="bitable_image", file_name=upload_name)
                 attachments.append({"file_token": ftok})
                 counts["images_uploaded"] += 1
@@ -1642,7 +1660,18 @@ def _sync_longitudinal(
         if baseline_rid:
             counts["baselines_linked"] += 1
 
+        notification = {}
+        if evaluation:
+            synced_batch[slot] = (stage, rnum)
+            expected_id = str(existing["record_id"]) if existing is not None else record_id
+            returned = saved.get("fields") or {}
+            if any(k in returned and _cell_text(returned[k]) != payload[k]
+                   for k in ("唯一键", "评测状态", "采集状态", "批次ID") if k in payload):
+                notification["evaluation"] = {"state": "skipped", "reason": "unconfirmed_fields"}
+            else:
+                notification["evaluation"] = evaluation.confirmed(expected_id, saved, payload)
         results.append({
+            **notification,
             "entry": entry,
             "index": rec.get("index"),
             "question": question,
@@ -1662,7 +1691,14 @@ def _sync_longitudinal(
             "product_card_count": cards_count,
         })
 
+    sync_info = {}
+    if evaluation:
+        if dry_run:
+            sync_info["evaluation_plan"] = evaluation.plan(results)
+        else:
+            sync_info["evaluation"] = evaluation.summary(results)
     return {
+        **sync_info,
         "app_token": client.app_token,
         "table_id": table_id,
         "question_table_id": question_table_id,
@@ -1698,6 +1734,7 @@ def sync_run_to_feishu(
     dry_run: bool = False,
     limit: int | None = None,
     re_extract: bool = False,
+    evaluation: Outbox | None = None,
 ) -> dict[str, Any]:
     if not table_id:
         raise ValueError("缺少 table_id，请通过 --table-id / --url 或 geo-collect feishu config 指定")
@@ -1734,6 +1771,7 @@ def sync_run_to_feishu(
             match_only=match_only,
             overwrite=overwrite,
             dry_run=dry_run,
+            evaluation=evaluation,
         )
 
     # Legacy wide-table sync mode (e.g. `小荷AI效果测试` with 上线前 / 上线后1..30 columns).

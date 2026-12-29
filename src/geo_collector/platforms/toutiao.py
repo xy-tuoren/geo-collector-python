@@ -11,7 +11,7 @@ from ..device import DeviceError, LaunchForegroundError, map_bounds
 from ..goals import role_nodes
 from ..images import CaptureError
 from ..recovery import save_observation
-from .common import edit, enter_search_answer, exact, exact_question_visible, label_taps, nodes, reenter_search_answer, tap
+from .common import clear_search_input, edit, enter_search_answer, exact, exact_question_visible, label_taps, nodes, reenter_search_answer, tap
 
 
 ID = "toutiao"
@@ -237,6 +237,19 @@ def open(engine, task):
 def focus_defaults():
     return [tap("resource_id", PACKAGE + ":id/" + suffix, [0, 0, 1, .16]) for suffix in ("cx", "d0")] + [
         tap("class_name", "android.widget.EditText", [0, 0, 1, .16])]
+
+
+def clear_input(engine, observation, editor):
+    """Tap Toutiao's native search-bar clear button before replacing a previous query."""
+    return clear_search_input(
+        engine,
+        observation,
+        editor,
+        package=PACKAGE,
+        entry=ID,
+        extra_rids=(PACKAGE + ":id/ee",),
+        log_event="toutiao_input_cleared",
+    )
 
 
 def send_defaults():

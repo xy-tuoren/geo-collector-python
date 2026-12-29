@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import base64
 import ctypes
+import http.client
 import io
 from collections import OrderedDict
 from copy import deepcopy
@@ -278,6 +279,24 @@ def _set_windows_active_state(active: bool) -> None:
         pass
 
 
+def _is_transient_transport_error(exc: BaseException) -> bool:
+    """Return True for recoverable ADB/u2 HTTP socket drops (never for DeviceError)."""
+    seen: set[int] = set()
+    cur: BaseException | None = exc
+    for _ in range(5):
+        if cur is None or id(cur) in seen:
+            break
+        seen.add(id(cur))
+        if isinstance(cur, DeviceError):
+            return False
+        if isinstance(cur, (http.client.RemoteDisconnected, ConnectionResetError, BrokenPipeError, ConnectionAbortedError)):
+            return True
+        if type(cur).__name__ in {"RemoteDisconnected", "ProtocolError", "ConnectionError", "ReadTimeout", "ConnectTimeout"}:
+            return True
+        cur = cur.__cause__ or cur.__context__
+    return False
+
+
 class Device:
     def __init__(self, serial=None, adb=None):
         self.adb = _resolve_adb(adb)
@@ -316,8 +335,33 @@ class Device:
         if self._closed:
             raise DeviceError("设备连接已关闭。")
 
-    def _shell(self, *args):
-        result = self._device.shell(list(args), timeout=10)
+    def _reconnect(self) -> None:
+        """Re-establish the uiautomator2 HTTP client after a transient socket reset."""
+        self._open()
+        self._device = u2.connect(self.serial)
+        self._device.settings["wait_timeout"] = 2.0
+        self._device.settings["max_depth"] = 70
+        self._device.jsonrpc.setConfigurator({"waitForIdleTimeout": 0, "waitForSelectorTimeout": 0})
+        self._adb_device = getattr(self._device, "_adb_device", None) or getattr(self._device, "adb_device", None)
+        self._fast_screencap = self._adb_device is not None
+        self._fast_probe = self._adb_device is not None
+        self._compound_state = self._adb_device is not None
+
+    def _with_readonly_reconnect(self, fn):
+        """Retry a strictly read-only or idempotent pre-action call once after a transient socket drop."""
+        try:
+            return fn()
+        except DeviceError:
+            raise
+        except Exception as exc:
+            if not _is_transient_transport_error(exc):
+                raise
+            self._reconnect()
+            return fn()
+
+    def _shell(self, *args, retry: bool = True):
+        call = lambda: self._device.shell(list(args), timeout=10)
+        result = self._with_readonly_reconnect(call) if retry else call()
         if getattr(result, "exit_code", 0) != 0:
             raise DeviceError("无法读取Android系统状态。")
         return str(getattr(result, "output", result) or "")
@@ -407,7 +451,7 @@ class Device:
 
     def _state(self, expected_package=None, *, post_check=False, tap_point=None):
         self._open()
-        info = self._device.info
+        info = self._with_readonly_reconnect(lambda: self._device.info)
         logical_size, rotation = _logical_geometry(info)
         if not info.get("screenOn"):
             raise DeviceError("手机屏幕未点亮；请解锁后继续。")
@@ -471,6 +515,7 @@ class Device:
 
     def observe(self, ocr=False):
         changes = 0
+        transport_retries = 0
         for attempt in range(13):
             try:
                 return self._observe_once(ocr)
@@ -483,6 +528,12 @@ class Device:
                 if changes == 3 or attempt == 12:
                     raise
                 time.sleep(.2)
+            except Exception as exc:
+                if not _is_transient_transport_error(exc) or transport_retries >= 2 or attempt == 12:
+                    raise
+                transport_retries += 1
+                self._reconnect()
+                time.sleep(.25)
 
     def _observe_once(self, ocr=False):
         logical_size, rotation, package, activity = self._state()
@@ -634,6 +685,20 @@ class Device:
             raise DeviceError("舍入后的操作坐标超出窗口。")
         return rounded
 
+    def _hierarchy_ready(self, package: str) -> bool:
+        """Confirm target package UI hierarchy has mounted (EMUI/Honor registers window focus before first frame)."""
+        dump = getattr(self._device, "dump_hierarchy", None)
+        if not callable(dump):
+            return True
+        try:
+            try:
+                raw_xml = dump(compressed=False, pretty=False, max_depth=32)
+            except TypeError:
+                raw_xml = dump()
+            return any(n.get("package") == package for n in parse_nodes(raw_xml))
+        except Exception:
+            return False
+
     def launch(self, package, restart=False):
         if not re.fullmatch(r"[A-Za-z0-9_]+(?:\.[A-Za-z0-9_]+)+", package):
             raise DeviceError("应用包名无效。")
@@ -642,14 +707,21 @@ class Device:
             self._device.app_stop(package)
         deadline = time.monotonic() + 20.0
         # u2's wait checks a process ID and may time out even when Android has
-        # opened the target. Dispatch once and wait on the actual window instead.
-        self._device.app_start(package, wait=False, use_monkey=False)
+        # opened the target. Dispatch once and wait on both window focus and UI tree readiness.
+        self._with_readonly_reconnect(lambda: self._device.app_start(package, wait=False, use_monkey=False))
+        transport_retries = 0
         while True:
             try:
-                if self.foreground()[0] == package:
+                if self.foreground()[0] == package and self._hierarchy_ready(package):
                     return
             except ForegroundUnavailable:
                 pass  # Window focus may briefly be empty during app switching.
+            except Exception as exc:
+                if _is_transient_transport_error(exc) and transport_retries < 2:
+                    transport_retries += 1
+                    self._reconnect()
+                else:
+                    raise
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 raise LaunchForegroundError("应用启动后前台不匹配，未执行后续操作。")
@@ -705,6 +777,10 @@ class Device:
                 target = self._device(packageName=expected_package, className="android.widget.EditText", focused=True)
                 if not getattr(target, "exists", False):
                     target = self._device(packageName=expected_package, className="android.widget.EditText")
+                if not getattr(target, "exists", False):
+                    focused_target = self._device(packageName=expected_package, focused=True)
+                    if getattr(focused_target, "exists", False) and getattr(focused_target, "count", 1) == 1:
+                        target = focused_target
                 if getattr(target, "exists", False):
                     target.set_text("")
             except Exception:
@@ -722,7 +798,7 @@ class Device:
         finally:
             try:
                 if original_ime and self._device.current_ime() != original_ime:
-                    self._shell("ime", "set", original_ime)
+                    self._shell("ime", "set", original_ime, retry=False)
             except Exception as exc:
                 if primary_error:
                     primary_error.add_note("恢复原输入法失败；输入操作没有重放。")
@@ -736,6 +812,10 @@ class Device:
             target = self._device(packageName=expected_package, className="android.widget.EditText", focused=True)
             if not getattr(target, "exists", False):
                 target = self._device(packageName=expected_package, className="android.widget.EditText")
+            if not getattr(target, "exists", False):
+                focused_target = self._device(packageName=expected_package, focused=True)
+                if getattr(focused_target, "exists", False) and getattr(focused_target, "count", 1) == 1:
+                    target = focused_target
             if getattr(target, "exists", False):
                 target.set_text("")
                 if not str((target.info or {}).get("text") or ""):
@@ -755,7 +835,7 @@ class Device:
         finally:
             try:
                 if original_ime and self._device.current_ime() != original_ime:
-                    self._shell("ime", "set", original_ime)
+                    self._shell("ime", "set", original_ime, retry=False)
             except Exception as exc:
                 if primary_error:
                     primary_error.add_note("恢复原输入法失败；清空操作没有重放。")

@@ -122,7 +122,8 @@ def _verify_end_probes(metadata, attempt, previous, viewport, *, last_frame, jit
                                or origin.physical_size != observed.physical_size)):
             raise CaptureError("末端观察的应用或窗口发生变化")
         current = crop_image(observed.png, viewport)
-        if not stable_with_jitter(previous, current, max_jitter=jitter):
+        probe_media = probe.get("media_regions") if not products else None
+        if not stable_with_jitter(previous, current, max_jitter=jitter, exclude_boxes=probe_media):
             raise CaptureError("末端仍有滚动位移，不能证明到底")
         previous = current
 
@@ -342,8 +343,16 @@ def verify_capture_images(result, debug, delivery, *, match_overlap_fn=None, mat
                 raise CaptureError("原始接缝记录无效")
             matcher = _match_product_overlap if metadata is products else _match_overlap
             dyn_regions = seam.get("dynamic_regions") if metadata is not products else None
-            measured = (matcher(frames[index], frames[index + 1], dynamic_regions=dyn_regions)
-                        if dyn_regions else matcher(frames[index], frames[index + 1]))
+            med_regions = seam.get("media_regions") if metadata is not products else None
+            if metadata is products:
+                measured = matcher(frames[index], frames[index + 1])
+            else:
+                kwargs = {}
+                if dyn_regions:
+                    kwargs["dynamic_regions"] = dyn_regions
+                if med_regions:
+                    kwargs["media_regions"] = med_regions
+                measured = matcher(frames[index], frames[index + 1], **kwargs)
             if measured["overlap"] != seam["overlap"] or image_size(frames[index + 1])[1] <= measured["overlap"]:
                 raise CaptureError("记录的接缝与原始帧不一致")
             overlaps.append(measured["overlap"])

@@ -81,6 +81,7 @@ def _input_and_send(engine, task):
         return submit(engine, task)
     verify_draft = getattr(platform, "validate_draft", None)
     draft_step = entry + ".before_send"
+    input_step = entry + ".input_question"
     reveal = getattr(platform, "reveal_session", None)
     native_input = False
 
@@ -91,10 +92,25 @@ def _input_and_send(engine, task):
         return bool(field and (field.get("focused") or top_limit and (
             field["bounds"][1] < current.logical_size[1] * top_limit or field.get("text") == question)))
 
+    def input_ready(current):
+        field = _readback_editor(current, entry, platform)
+        if current.package != package or field is None or str(field.get("text", "")) != question:
+            return False
+        return not verify_draft or verify_draft(current, task)
+
     if verify_draft and (engine.goal_pending(draft_step) or task.get("draft_ready") and not engine.goal_pending(entry + ".send")):
         # Returning to the draft checkpoint must never refocus or rewrite the editor.
         observation = engine.perform(draft_step, "核对原题草稿和新会话，不能重新输入", package,
                                      lambda o: verify_draft(o, task))
+    elif engine.goal_pending(input_step):
+        observation = engine.perform(
+            input_step,
+            "清空并输入完整原题，确认唯一输入框完整回读原题（禁止点击发送）",
+            package,
+            input_ready,
+            defaults=(),
+            hints=platform.INPUT_HINTS,
+        )
     elif engine.goal_pending(entry + ".send"):
         observation = engine.observe()
     else:
@@ -123,6 +139,11 @@ def _input_and_send(engine, task):
         if (engine.goal_pending(entry + ".send") or (not native_input and not ready(observation))
                 or verify_draft and not platform.clean_session(observation, expected_draft=question)):
             raise DeviceError("原题或草稿已变化，未修改输入框。")
+        if not native_input and callable(clear_input := getattr(platform, "clear_input", None)) and str(editor.get("text", "")).strip():
+            observation = clear_input(engine, observation, editor)
+            editor = _readback_editor(observation, entry, platform)
+            if observation.package != package or editor is None:
+                raise DeviceError("清空旧搜索词后未确认唯一聚焦输入框，已停止输入。")
         prefer_a11y = bool(getattr(platform, "PREFER_ACCESSIBILITY_INPUT", False))
         if native_input:
             engine.device.input_editor(question, expected_package=package, editor=editor)
@@ -135,6 +156,17 @@ def _input_and_send(engine, task):
             observation = reveal(engine, task, observation)
         editor = _readback_editor(observation, entry, platform)
         if observation.package != package or editor is None or str(editor.get("text", "")) != question:
+            if (not native_input and not verify_draft
+                    and task.get("submission") == {"status": "unattempted"}
+                    and not platform.sent(observation, task)):
+                actual_text = str(editor.get("text", "")) if editor is not None else "<未检测到输入框>"
+                engine._request(
+                    input_step,
+                    "清空并输入完整原题，确认唯一输入框完整回读原题（禁止点击发送）",
+                    observation,
+                    platform.INPUT_HINTS,
+                    f"输入后无法完整回读原题（当前内容：{actual_text!r}），未执行发送；可先点击清除/清空按钮再用 agent type-text 重新输入原题。",
+                )
             raise DeviceError("输入后无法完整回读原题，未执行发送。")
     engine.log("question_input_verified", characters=len(question), entry_id=entry)
     if verify_draft:
@@ -186,7 +218,7 @@ def _accept_result(engine, task, debug, result, *, capture=None):
         capture.record_verified(result)
     write_json(file, result)
     task.update(status="accepted", **updates, acceptance_sha256=hashlib.sha256(file.read_bytes()).hexdigest())
-    for key in ("entry_scan_resume", "products_resume", "body_resume", "capture_objective", "conservative_scroll", "last_pause"):
+    for key in ("entry_scan_resume", "products_resume", "body_resume", "capture_objective", "conservative_scroll", "last_pause", "capture_media_masks"):
         engine.state.pop(key, None)
     _phase(engine, task, "publishing")
 
@@ -351,7 +383,8 @@ def recover_current(device, store, run_dir, state, action, reason, *, restore_an
         record["superseded_attempt"] = task["attempt_id"]
         task["attempt_id"] = uuid.uuid4().hex
         for key in ("layout_candidates", "profile_candidates", "flow_candidates", "lesson_candidates",
-                    "rule_uses", "last_pause", "progress", "entry_scan_resume"):
+                    "rule_uses", "last_pause", "progress", "entry_scan_resume",
+                    "playbook_candidates", "playbook_uses", "capture_media_masks"):
             state.pop(key, None)
         state.pop("capture_preparation", None)
         state.pop("capture_objective", None)
