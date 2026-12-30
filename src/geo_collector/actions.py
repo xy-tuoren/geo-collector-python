@@ -12,8 +12,16 @@ NAME_SEARCH = "douyin-direct.name_search"
 CONFIRM_SESSION = "douyin-direct.confirm_session"
 SPECIAL = {NAME_SEARCH, CONFIRM_SESSION}
 _SEND = re.compile(r"(?:确认|重新|立即|点击)?(?:发送|提交)(?:问题|消息|讯息|提问|咨询)?|send|submit", re.I)
+_SEARCH = frozenset({"搜索", "搜一搜", "立即搜索", "Search", "search"})
 _FORBIDDEN = re.compile(r"(?:去|立即|确认)?(?:购买|支付|付款|下单|转账|订阅)|删除.*|buy|pay|delete", re.I)
 _SESSION = re.compile(r"(?:开启|创建|开始|发起)?新建?(?:会话|对话|聊天)|输入问题.*|输入消息")
+_NON_SEND_COMPOSER = frozenset({
+    "清除", "清空", "清除搜索内容", "清空搜索框", "清除输入", "返回", "关闭", "close", "取消",
+    "更多", "语音", "按住说话", "切换语音", "切换文字输入", "语音通话", "拍照", "相册", "图片",
+    "上传", "添加", "附件", "工具", "联网", "深度思考", "思考研究", "历史", "历史记录", "历史对话",
+    "菜单", "设置", "分享", "收藏", "点赞", "点踩", "复制", "重答", "新建对话", "新对话", "开启新会话",
+})
+_NON_SEND_ID_RE = re.compile(r"(?:^|_)(?:clear|close|cancel|back|voice|mic|speak|camera|photo|album|gallery|attach|plus|add|more|menu|delete|buy|pay|new_chat|new_session)(?:_|$)", re.I)
 
 
 def controlled(step):
@@ -91,6 +99,133 @@ def guard_navigation(action, point, scene, state, *, exploration=True):
         raise LocateError("搜索提交由原题提交器执行")
 
 
+def _expected_question(state) -> str | None:
+    if not isinstance(state, dict):
+        return None
+    if isinstance(state.get("question"), str) and state["question"]:
+        return state["question"]
+    entry, index = state.get("entry"), state.get("index")
+    for task in state.get("tasks") or ():
+        if (task.get("entry"), task.get("index")) == (entry, index) and isinstance(task.get("text"), str):
+            return task["text"]
+    return None
+
+
+def _repaired_send_control_valid(step, point, scene, state, *, entry, built_in_found: bool) -> bool:
+    """Allow safe Agent self-healing of a redesigned send/search button when strict proofs hold.
+
+    Never relaxes:
+    - Exact EditText draft readback (must be non-empty and match task question when known)
+    - Forbidden/session/auth/non-send composer blacklists
+    - Spatial proximity to the verified composer/search bar (never inside typing area or answer body)
+    Pure-icon fallback (without explicit send/search text) is allowed ONLY when built-in
+    `send_defaults()` failed to locate any send control on the current screen.
+    """
+    from .platforms import PLATFORMS, douyin_direct
+    from .platforms.common import edit, exact
+
+    if not (step.endswith(".send") or step == NAME_SEARCH):
+        return False
+    w, h = scene.logical_size
+    px, py = point
+
+    # 1) Full label & node inspection at the hit point (including OCR and resource_id cues).
+    all_labels = _labels(scene, point, ocr=True)
+    if any(_FORBIDDEN.fullmatch(s) or _SESSION.fullmatch(s) or account_control(s) or s in _NON_SEND_COMPOSER for s in all_labels):
+        return False
+    local_nodes = []
+    for node in scene.nodes:
+        box = node["bounds"]
+        if not _contains(box, point):
+            continue
+        if node.get("package") not in (None, "", scene.package):
+            continue
+        if node.get("enabled") is False:
+            return False
+        rid_short = str(node.get("resource_id") or "").rsplit("/", 1)[-1]
+        if rid_short and _NON_SEND_ID_RE.search(rid_short):
+            return False
+        area = (box[2] - box[0]) * (box[3] - box[1])
+        if area < w * h * 0.12:
+            local_nodes.append(node)
+
+    # 2) Verified non-empty EditText matching the original question (or mini-app query).
+    if entry == douyin_direct.ID and step != NAME_SEARCH:
+        editor = (douyin_direct.chat_state(scene) or {}).get("input") or edit(scene, entry)
+    else:
+        search_entry = "douyin" if step == NAME_SEARCH else entry
+        editor = edit(scene, search_entry, focused=True) or edit(scene, search_entry)
+    if editor is None:
+        return False
+    draft = str(editor.get("text") or "")
+    if not draft.strip():
+        return False
+    if step == NAME_SEARCH:
+        if exact(draft).casefold() != exact(douyin_direct.QUERY).casefold():
+            return False
+    elif expected := _expected_question(state):
+        if draft != expected:
+            return False
+    eb = editor["bounds"]
+    if _contains(eb, point):
+        return False
+
+    platform = PLATFORMS["douyin" if step == NAME_SEARCH else entry]
+    is_search = step == NAME_SEARCH or bool(getattr(platform, "REENTER_SUPPORTED", False))
+    ew, eh = max(1.0, eb[2] - eb[0]), max(1.0, eb[3] - eb[1])
+
+    # 3) Proof A: Explicit semantic send/search label in the composer/search-bar band.
+    has_semantic_send = any(
+        _SEND.fullmatch(s) or (is_search and s in _SEARCH)
+        for s in all_labels
+    )
+    if has_semantic_send:
+        if is_search:
+            return py <= max(eb[3] + h * 0.10, h * 0.30)
+        return py >= eb[1] - max(eh * 1.2, h * 0.08)
+
+    # 4) Proof B: Redesigned pure-icon send button adjacent to editor (only when built-in defaults drifted).
+    if built_in_found:
+        return False
+    if any(len(s) > 2 for s in all_labels):
+        return False
+    in_right_band = px >= max(eb[0] + ew * 0.50, w * 0.52)
+    in_vertical_band = (eb[1] - max(eh * 1.0, h * 0.05)) <= py <= (eb[3] + max(eh * 1.8, h * 0.14))
+    if not (in_right_band and in_vertical_band):
+        return False
+
+    # Confirm a distinct button-sized clickable node OR non-blank visual icon texture (never blank whitespace).
+    has_clickable_btn = any(
+        not n.get("class_name", "").endswith("EditText")
+        and n.get("clickable")
+        and (n["bounds"][2] - n["bounds"][0]) <= w * 0.28
+        and (n["bounds"][3] - n["bounds"][1]) <= h * 0.10
+        and (n["bounds"][2] - n["bounds"][0]) * (n["bounds"][3] - n["bounds"][1]) < w * h * 0.035
+        for n in local_nodes
+    )
+    if has_clickable_btn:
+        return True
+    if any(not n.get("clickable") and str(n.get("text") or "").strip() for n in local_nodes):
+        return False
+    png_bytes = getattr(scene, "png", None)
+    if isinstance(png_bytes, (bytes, bytearray)) and png_bytes:
+        try:
+            import io
+            import numpy as np
+            from PIL import Image
+            pw, ph = scene.physical_size
+            ppx, ppy = logical_to_physical(point, scene.logical_size, scene.physical_size)
+            hw, hh = max(8, int(pw * 0.035)), max(8, int(ph * 0.020))
+            box = (max(0, int(ppx - hw)), max(0, int(ppy - hh)), min(pw, int(ppx + hw)), min(ph, int(ppy + hh)))
+            if box[2] > box[0] and box[3] > box[1]:
+                with Image.open(io.BytesIO(png_bytes)) as im:
+                    patch = np.asarray(im.convert("RGB").crop(box), dtype=np.float32)
+                return float(patch.std()) >= 12.0
+        except Exception:
+            return False
+    return False
+
+
 def guard_dispatch(step, point, scene, state, assets):
     """A click can select a known dispatch control, never redefine its purpose."""
     from .platforms import PACKAGES, PLATFORMS, douyin_direct
@@ -112,16 +247,22 @@ def guard_dispatch(step, point, scene, state, assets):
         return
     if entry == douyin_direct.ID and step != NAME_SEARCH:
         target = douyin_direct.send_target(scene)
-        if not target or not _contains(target["bounds"], point):
-            raise LocateError("未确认直达入口的发送控件")
-        return
+        if target and _contains(target["bounds"], point):
+            return
+        if _repaired_send_control_valid(step, point, scene, state, entry=entry, built_in_found=target is not None):
+            return
+        raise LocateError("未确认直达入口的发送控件")
     platform = PLATFORMS["douyin" if step == NAME_SEARCH else entry]
     defaults = platform.send_defaults()
+    built_in_found = False
     for default in defaults(scene) if callable(defaults) else defaults:
         try:
             expected = locate(default["actions"][0]["target"], scene, assets)
-            if all(abs(x-y) <= 1 for x, y in zip(expected, point)):
+            built_in_found = True
+            if all(abs(x - y) <= 1 for x, y in zip(expected, point)):
                 return
         except (ValueError, RuntimeError, OSError):
             continue
+    if _repaired_send_control_valid(step, point, scene, state, entry=entry, built_in_found=built_in_found):
+        return
     raise LocateError("无法将落点核实为当前唯一发送或搜索控件")

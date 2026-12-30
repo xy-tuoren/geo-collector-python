@@ -384,7 +384,8 @@ def recover_current(device, store, run_dir, state, action, reason, *, restore_an
         task["attempt_id"] = uuid.uuid4().hex
         for key in ("layout_candidates", "profile_candidates", "flow_candidates", "lesson_candidates",
                     "rule_uses", "last_pause", "progress", "entry_scan_resume",
-                    "playbook_candidates", "playbook_uses", "capture_media_masks"):
+                    "playbook_candidates", "playbook_uses", "capture_media_masks",
+                    "media_mask_candidates", "media_mask_uses"):
             state.pop(key, None)
         state.pop("capture_preparation", None)
         state.pop("capture_objective", None)

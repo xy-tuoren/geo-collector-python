@@ -8,6 +8,7 @@ automatic 3-failure demotion and portable team bundle sync.
 """
 from __future__ import annotations
 
+from copy import deepcopy
 import hashlib
 import json
 import time
@@ -15,6 +16,7 @@ from pathlib import Path
 
 from .actions import controlled
 from .goals import prune_route
+from .images import _validate_media_regions
 from .rules import (
     FAILURE_LIMIT,
     VERSION_HISTORY,
@@ -152,6 +154,39 @@ def playbook_template_files(playbook: dict) -> set[str]:
     return _recipe_template_files(playbook.get("recipe") or {"route": playbook.get("steps") or []})
 
 
+def _media_mask_key(package: str, entry: str | None) -> str:
+    return f"{package}:{entry or ''}"
+
+
+def _media_x_bands(boxes: list[list[int]] | list[tuple[int, int, int, int]], fw: int) -> list[list[float]]:
+    return [[round(int(b[0]) / fw, 4), round(int(b[2]) / fw, 4)] for b in boxes]
+
+
+def _media_mask_signature(package: str, entry: str | None, x_bands: list[list[float]]) -> str:
+    payload = {"package": package, "entry": entry or "", "x_bands": sorted(x_bands)}
+    return hashlib.sha256(json.dumps(payload, ensure_ascii=False, sort_keys=True).encode("utf-8")).hexdigest()[:16]
+
+
+def validate_media_mask_entry(item: dict) -> dict:
+    if not isinstance(item, dict):
+        raise ValueError("media_mask 条目必须是对象")
+    package = str(item.get("package") or "")
+    entry = str(item.get("entry") or "")
+    if not package:
+        raise ValueError("media_mask 缺少 package")
+    fsize = item.get("frame_size")
+    if not isinstance(fsize, list) or len(fsize) != 2 or not all(isinstance(v, int) and not isinstance(v, bool) and v > 0 for v in fsize):
+        raise ValueError("media_mask 缺少有效 frame_size")
+    boxes = item.get("boxes")
+    validated = _validate_media_regions(boxes, fsize[0], fsize[1])
+    x_bands = _media_x_bands(validated, fsize[0])
+    for field in ("verified_versions", "blocked_versions"):
+        vals = item.get(field, [])
+        if not isinstance(vals, list) or any(not isinstance(v, str) for v in vals):
+            raise ValueError("media_mask 版本字段无效")
+    return {**item, "package": package, "entry": entry, "boxes": [list(b) for b in validated], "x_bands": x_bands}
+
+
 class PlaybookStore:
     """Thread/process-safe local Fast-Path Playbook store (`<rule_dir>/playbooks.json`)."""
 
@@ -160,13 +195,33 @@ class PlaybookStore:
         self.file = self.root / "playbooks.json"
         self.assets = self.root / "templates"
         self._lock = self.root / ".playbooks.lock"
+        self._cache_stat: tuple[int, int] | None = None
+        self._cache_data: dict | None = None
+
+    def _write_data(self, data: dict) -> None:
+        write_json(self.file, data)
+        self._cache_stat = None
+        self._cache_data = None
 
     def all(self) -> dict:
         if not self.file.exists():
-            return {"version": PLAYBOOK_SCHEMA_VERSION, "playbooks": {}}
+            self._cache_stat = None
+            self._cache_data = None
+            return {"version": PLAYBOOK_SCHEMA_VERSION, "playbooks": {}, "media_masks": {}}
+        try:
+            st = self.file.stat()
+            sig = (st.st_mtime_ns, st.st_size)
+        except OSError:
+            sig = None
+        if sig is not None and sig == self._cache_stat and self._cache_data is not None:
+            return deepcopy(self._cache_data)
         data = read_json(self.file)
         if not isinstance(data, dict) or not isinstance(data.get("playbooks"), dict):
-            return {"version": PLAYBOOK_SCHEMA_VERSION, "playbooks": {}}
+            return {"version": PLAYBOOK_SCHEMA_VERSION, "playbooks": {}, "media_masks": {}}
+        if not isinstance(data.get("media_masks"), dict):
+            data["media_masks"] = {}
+        self._cache_stat = sig
+        self._cache_data = deepcopy(data)
         return data
 
     def _ratio_diff(self, pb: dict, observation) -> float:
@@ -276,7 +331,7 @@ class PlaybookStore:
                 compiled["revision"] = max((int(item.get("revision", 0)) for item in bucket), default=0) + 1
                 bucket.insert(0, compiled)
                 saved = compiled
-            write_json(self.file, data)
+            self._write_data(data)
             return saved
 
     def record_success(
@@ -319,7 +374,7 @@ class PlaybookStore:
                 )
                 changed = True
             if changed:
-                write_json(self.file, data)
+                self._write_data(data)
 
     def invalidate(
         self,
@@ -357,7 +412,262 @@ class PlaybookStore:
                         item.pop("invalidated_version", None)
                 changed = True
             if changed:
-                write_json(self.file, data)
+                self._write_data(data)
+
+    def promote_media_masks(
+        self,
+        package: str,
+        entry: str,
+        boxes: list[list[int]] | list[tuple[int, int, int, int]],
+        frame_size: list[int] | tuple[int, int],
+        context: dict,
+        *,
+        source: str = "agent_session",
+        adoption_id: str | None = None,
+    ) -> dict:
+        """Promote a verified dynamic-media horizontal column mask for cross-task 0-token reuse."""
+        fw, fh = int(frame_size[0]), int(frame_size[1])
+        validated = _validate_media_regions([list(map(int, b)) for b in boxes], fw, fh)
+        x_bands = _media_x_bands(validated, fw)
+        mask_id = _media_mask_signature(package, entry, x_bands)
+        version = str((context or {}).get("version") or "")
+        screen_size = [int(v) for v in ((context or {}).get("logical_size") or [])]
+        key = _media_mask_key(package, entry)
+        now = time.time()
+        with file_lock(self._lock):
+            data = self.all()
+            bucket = data.setdefault("media_masks", {}).setdefault(key, [])
+            if adoption_id and any(item.get("adoption_id") == adoption_id for item in bucket):
+                return next(item for item in bucket if item.get("adoption_id") == adoption_id)
+            existing = next((item for item in bucket if item.get("id") == mask_id), None)
+            if existing is not None:
+                versions = list(dict.fromkeys([*existing.get("verified_versions", []), *([version] if version else [])]))
+                existing.update(
+                    active=True,
+                    failures=0,
+                    verified_at=now,
+                    verified_versions=versions[-VERSION_HISTORY:],
+                    boxes=[list(b) for b in validated],
+                    frame_size=[fw, fh],
+                    x_bands=x_bands,
+                    source=str(source or "agent_session"),
+                )
+                if adoption_id:
+                    existing["adoption_id"] = adoption_id
+                existing.pop("invalidated_version", None)
+                saved = existing
+            else:
+                saved = {
+                    "id": mask_id,
+                    "package": package,
+                    "entry": entry or "",
+                    "app_version": version,
+                    "verified_versions": [version] if version else [],
+                    "blocked_versions": [],
+                    "screen_size": screen_size,
+                    "frame_size": [fw, fh],
+                    "boxes": [list(b) for b in validated],
+                    "x_bands": x_bands,
+                    "source": str(source or "agent_session"),
+                    "active": True,
+                    **({"adoption_id": adoption_id} if adoption_id else {}),
+                    "successes": 0,
+                    "failures": 0,
+                    "created_at": now,
+                    "verified_at": now,
+                    "last_success_at": 0.0,
+                }
+                bucket.insert(0, saved)
+            self._write_data(data)
+            return saved
+
+    def match_media_mask(
+        self,
+        package: str,
+        entry: str | None,
+        diff_bbox: list[int] | tuple[int, int, int, int],
+        frame_size: tuple[int, int] | list[int],
+        observation=None,
+    ) -> dict | None:
+        """Match a suspected dynamic-media `diff_bbox` against verified column masks for this app/entry."""
+        fw, fh = int(frame_size[0]), int(frame_size[1])
+        if fw <= 0 or fh <= 0 or not isinstance(diff_bbox, (list, tuple)) or len(diff_bbox) != 4:
+            return None
+        dx1, dy1, dx2, dy2 = (int(v) for v in diff_bbox)
+        try:
+            _validate_media_regions([(dx1, dy1, dx2, dy2)], fw, fh)
+        except Exception:
+            return None
+        dx_l, dx_r = dx1 / fw, dx2 / fw
+        dx_c, dx_w = (dx_l + dx_r) / 2.0, dx_r - dx_l
+        version = getattr(observation, "version", None) if observation is not None else None
+        data = self.all()
+        bucket = data.get("media_masks", {}).get(_media_mask_key(package, entry), [])
+        if not bucket:
+            return None
+        matched: list[dict] = []
+        for item in bucket:
+            try:
+                norm = validate_media_mask_entry(item)
+            except Exception:
+                continue
+            if not rule_eligible(norm, version):
+                continue
+            for bx_l, bx_r in norm.get("x_bands") or ():
+                bx_c, bx_w = (bx_l + bx_r) / 2.0, max(1e-6, bx_r - bx_l)
+                inter = max(0.0, min(dx_r, bx_r) - max(dx_l, bx_l))
+                union = max(1e-6, max(dx_r, bx_r) - min(dx_l, bx_l))
+                if abs(dx_c - bx_c) <= 0.08 and abs(dx_w - bx_w) <= 0.15 and (inter / union) >= 0.55:
+                    matched.append(norm)
+                    break
+        if not matched:
+            return None
+        matched.sort(
+            key=lambda m: (
+                0 if (version and (m.get("app_version") == version or version in m.get("verified_versions", []))) else 1,
+                int(m.get("failures", 0)),
+                -(float(m.get("last_success_at") or m.get("verified_at") or 0.0)),
+            )
+        )
+        return matched[0]
+
+    def record_media_mask_outcome(
+        self,
+        package: str,
+        entry: str | None,
+        mask_id: str,
+        observation,
+        *,
+        success: bool,
+        reason: str = "",
+        adoption_id: str | None = None,
+    ) -> None:
+        key = _media_mask_key(package, entry)
+        version = getattr(observation, "version", "") or ""
+        with file_lock(self._lock):
+            data = self.all()
+            bucket = data.get("media_masks", {}).get(key, [])
+            changed = False
+            for item in bucket:
+                if item.get("id") != mask_id:
+                    continue
+                if success:
+                    if not rule_eligible(item, version or None):
+                        continue
+                    if adoption_id:
+                        receipts = item.setdefault("success_receipts", [])
+                        if adoption_id in receipts:
+                            continue
+                        receipts.append(adoption_id)
+                    versions = [v for v in item.get("verified_versions", [item.get("app_version")]) if v and v != version]
+                    if version:
+                        item.get("version_failures", {}).pop(version, None)
+                        versions.append(version)
+                    item.update(
+                        active=True,
+                        failures=0,
+                        successes=int(item.get("successes", 0)) + 1,
+                        last_success_at=time.time(),
+                        verified_versions=versions[-VERSION_HISTORY:],
+                    )
+                else:
+                    failures = int(item.get("failures", 0)) + 1
+                    if version:
+                        counts = item.setdefault("version_failures", {})
+                        failures = counts[version] = int(counts.get(version, 0)) + 1
+                    item.update(failures=failures, last_failure_at=time.time(), last_error=reason)
+                    if failures >= FAILURE_LIMIT:
+                        item.update(active=False, invalidated_at=time.time(), reason=reason)
+                        if version:
+                            item["blocked_versions"] = sorted({version, *item.get("blocked_versions", [])})
+                            item["invalidated_version"] = version
+                changed = True
+            if changed:
+                self._write_data(data)
+
+    def export_media_masks(self, *, packages: set[str] | None = None) -> list[dict]:
+        with file_lock(self._lock):
+            data = self.all()
+            exported: list[dict] = []
+            for key, bucket in data.get("media_masks", {}).items():
+                pkg = key.split(":", 1)[0]
+                if packages and pkg not in packages:
+                    continue
+                for item in bucket:
+                    if not item.get("active"):
+                        continue
+                    try:
+                        norm = validate_media_mask_entry(item)
+                    except Exception:
+                        continue
+                    versions = [v for v in norm.get("verified_versions", [norm.get("app_version")]) if v]
+                    exported.append({
+                        "id": norm.get("id"),
+                        "package": norm["package"],
+                        "entry": norm.get("entry", ""),
+                        "app_version": norm.get("app_version", ""),
+                        "verified_versions": versions[-VERSION_HISTORY:],
+                        "blocked_versions": list(norm.get("blocked_versions", [])),
+                        "screen_size": list(norm.get("screen_size") or []),
+                        "frame_size": list(norm["frame_size"]),
+                        "boxes": list(norm["boxes"]),
+                        "x_bands": list(norm["x_bands"]),
+                        "source": norm.get("source", "bundle"),
+                    })
+            return exported
+
+    def merge_media_masks(self, incoming: list[dict], *, replace: bool = False) -> dict:
+        validated_list = [validate_media_mask_entry(item) for item in incoming]
+        added = merged = replaced = 0
+        now = time.time()
+        with file_lock(self._lock):
+            data = self.all()
+            masks = data.setdefault("media_masks", {})
+            for item in validated_list:
+                key = _media_mask_key(item["package"], item.get("entry"))
+                bucket = masks.setdefault(key, [])
+                mask_id = item.get("id") or _media_mask_signature(item["package"], item.get("entry"), item["x_bands"])
+                versions = [v for v in (item.get("verified_versions") or [item.get("app_version")]) if v]
+                existing = next((row for row in bucket if row.get("id") == mask_id), None)
+                if existing is not None:
+                    combined = list(dict.fromkeys([*existing.get("verified_versions", []), *versions]))
+                    existing["verified_versions"] = combined[-VERSION_HISTORY:]
+                    existing["blocked_versions"] = sorted(
+                        set(existing.get("blocked_versions", [])) | set(item.get("blocked_versions", []))
+                    )
+                    existing["active"] = True
+                    if replace:
+                        existing["boxes"] = item["boxes"]
+                        existing["frame_size"] = item["frame_size"]
+                        existing["x_bands"] = item["x_bands"]
+                        replaced += 1
+                    else:
+                        merged += 1
+                    continue
+                fresh = {
+                    "id": mask_id,
+                    "package": item["package"],
+                    "entry": item.get("entry", ""),
+                    "app_version": item.get("app_version", ""),
+                    "verified_versions": versions[-VERSION_HISTORY:],
+                    "blocked_versions": list(item.get("blocked_versions", [])),
+                    "screen_size": list(item.get("screen_size") or []),
+                    "frame_size": list(item["frame_size"]),
+                    "boxes": list(item["boxes"]),
+                    "x_bands": list(item["x_bands"]),
+                    "source": item.get("source", "bundle"),
+                    "active": True,
+                    "successes": 0,
+                    "failures": 0,
+                    "created_at": now,
+                    "verified_at": now,
+                    "last_success_at": 0.0,
+                }
+                bucket.insert(0, fresh) if replace else bucket.append(fresh)
+                added += 1
+            if validated_list:
+                self._write_data(data)
+        return {"media_masks_added": added, "media_masks_merged": merged, "media_masks_replaced": replaced}
 
     def health(self) -> list[dict]:
         rows = []
@@ -378,6 +688,25 @@ class PlaybookStore:
                     "failures": int(item.get("failures", 0)),
                     "last_error": item.get("last_error") or item.get("reason"),
                     "invalidated_version": item.get("invalidated_version"),
+                })
+        return rows
+
+    def media_masks_health(self) -> list[dict]:
+        rows = []
+        for key, bucket in self.all().get("media_masks", {}).items():
+            for item in bucket:
+                rows.append({
+                    "id": item.get("id"),
+                    "key": key,
+                    "entry": item.get("entry"),
+                    "active": bool(item.get("active")),
+                    "source": item.get("source"),
+                    "x_bands": item.get("x_bands", []),
+                    "app_version": item.get("app_version"),
+                    "verified_versions": item.get("verified_versions", []),
+                    "successes": int(item.get("successes", 0)),
+                    "failures": int(item.get("failures", 0)),
+                    "last_error": item.get("last_error") or item.get("reason"),
                 })
         return rows
 
@@ -488,5 +817,5 @@ class PlaybookStore:
                     bucket.append(fresh)
                 added += 1
             if validated_list:
-                write_json(self.file, data)
+                self._write_data(data)
         return {"playbooks_added": added, "playbooks_merged": merged, "playbooks_replaced": replaced}

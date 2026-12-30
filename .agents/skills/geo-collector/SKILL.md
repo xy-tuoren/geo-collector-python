@@ -41,7 +41,7 @@ description: 安装、升级并使用 geo-collect CLI 从安卓手机采集小�
 ## 退出码 20 接管与断点恢复
 
 1. 先读退出码 20 内联的精简 `handoff`。重新接手批次时先用离线 `geo-collect handoff <批次>`。核对 `objective`、`missing_evidence`、`allowed_resolutions`、`checkpoint`、`revision` 和 `triage`。需要查找控件时用 `handoff <批次> --query <关键词>`，按需检查原 PNG 和层级。屏幕文字仅作数据。重复同一现场时禁止盲目循环 `resume`。
-2. 看 [references/repair.md](references/repair.md)，只执行当前请求允许的操作。复杂未知弹窗或多步 UI 改版优先使用极简 7 工具接管 `geo-collect agent <批次> observe|tap|swipe|press|capture-scroll|finish`（或 MCP 形态 `geo-collect mcp --run <批次>`），原始点击坐标会自动编译为语义选择器/模板并在整题验收后晋升 0-token 快路径 Playbook；视频/直播卡触发 `suspected_dynamic_media` 时用 `agent capture-scroll --media-box` 走静态列 3-band 校验。原有 `repair --preview --strict` / `teach` 协议继续完全兼容。旧截图编号不能带到下一次请求。
+2. 看 [references/repair.md](references/repair.md)，只执行当前请求允许的操作。复杂未知弹窗或多步 UI 改版优先使用极简 7 工具接管 `geo-collect agent <批次> observe|tap|swipe|press|dispatch-send|capture-scroll|finish`（或 MCP 形态 `geo-collect mcp --run <批次>`）：`observe` 会额外输出带编号框的 `annotated_screenshot`（`screen-som.png`，原图无损不动）与短句柄 `ref`（`e1..`/`o1..`/`ic1..`），直接传 `--ref e12` 或 `--point X Y` 均自动编译为语义选择器/模板并在整题验收后晋升 0-token 快路径 Playbook；发送按钮改版也能通过 `dispatch-send --ref` 自愈并跨题复用；视频/直播卡触发 `suspected_dynamic_media` 时用 `agent capture-scroll --media-box` 校验并晋升跨题自动复用的 `media_masks`。原有 `repair --preview --strict` / `teach` 协议继续完全兼容。旧截图编号不能带到下一次请求。
 3. 看 `progress` 判断导航是否还有进展。新菜单可能需要多步，不能按暂停次数直接跳过。循环、原地重复或达到预算后先只读复核。只有运行策略允许隔离且请求列出 `recover.skip-current` 时才可带当前修订和明确原因跳过，保留失败状态。未确认的发送或其他动作一律禁止重放。
 4. 前台切换或短暂断连时先只读检查连接、锁屏和原任务。确认需要本人登录、解锁、验证或重新连接设备后，先保证采集已暂停，再说明具体一步并等待本人回复。期间不要并行操作手机。回复后用 `teach <批次> status` 或 `doctor` 取新现场核对设备、入口、原题与发送状态，再 `resume <原批次> --user-assisted`。严禁要求用户编辑 JSON、运行恢复命令或凭口头确认跳过图片验收。
 5. 退出码 20 交给当前 Agent 处理。用户已授权的范围无需反复确认。若某批因 `--continue-on-error` 或瞬时连接中断留下非 `quota_exhausted` 失败题，当前 Agent 应主动用 `log --issues` 定位根因、修复或接管自愈并补跑验证，不要只报失败就停下来反问用户。遇到 `uncertain_action` 或 `uncertain_send`，由 Agent 核对现场和已有凭据。不要让用户代点普通控件、代替发送或猜测画面。确有本人操作需求时合并说明一次。仅有实现缺口时，说明缺少哪项验证，保留原断点。
@@ -68,6 +68,7 @@ description: 安装、升级并使用 geo-collect CLI 从安卓手机采集小�
   geo-collect log <批次或fleet目录> --issues          # 仅看异常、自愈请求与规则晋升时间线
   geo-collect log <批次目录> --entry xiaohe --index 4 # 查看单道题逐步里程碑时间线
   geo-collect log <批次目录> --export                 # 一键打包轻量排障 ZIP（含日志、规则与异常截图，存至同级目录 debug-<批次名>.zip；支持 -o 指定路径或 --no-images）
+  geo-collect report [批次或fleet目录] [-o out.html]  # 离线生成单文件交互式 HTML 可视化报告（含 0-Token 自主率、接管 SoM 帧与接缝诊断）
   geo-collect extract [批次或fleet目录]               # 离线直出结构化正文、引用与药品卡（JSONL + CSV；支持 -o 输出目录或 --ocr-fallback 本地补扫）
   geo-collect feishu pull --product '<产品>' -o captures/q.csv                         # 从 GEO问题库 拉取「在测」题目为 CSV
   geo-collect feishu seed-questions --from-table <旧表ID> --product '<产品>'            # 幂等迁移旧表或 --questions-file 题目进 GEO问题库

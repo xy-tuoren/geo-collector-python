@@ -81,14 +81,16 @@
 
 在保留原有 `repair`/`teach`/`recover` 兼容协议的基础上，新增面向现代 Agent 与 MCP 的双墙自愈体系（全程由当前对话 Agent 驱动，无需额外配置模型或 API Key）：
 
-1. **Agent 接管墙（极简 7 工具，CLI 与 MCP 双形态）**：
+1. **Agent 接管墙（极简 7 工具，CLI 与 MCP 双形态 + Set-of-Mark 短句柄）**：
    - CLI 形态：`geo-collect agent <批次目录> {observe|tap|type|swipe|press|dispatch-send|capture-scroll|finish}`。
-   - MCP 形态：`geo-collect mcp --run <批次目录>`（纯标准库 stdio JSON-RPC 2.0，暴露 `phone_observe`、`phone_tap`、`phone_type`、`phone_swipe`、`phone_press`、`phone_dispatch_send`、`kernel_capture_scroll`、`batch_status`、`batch_resume`）。
-   - `tap --point X Y` 自动编译为可复用的语义选择器（优先 `resource_id`/`description`/`text`）或带区域约束的 SHA256 视觉模板，永不保存裸坐标；`dispatch-send` 受硬件发送锁（`unattempted -> submitting/uncertain -> confirmed`）与完整原题回读双重保护，绝不重复发送。
-2. **快路径 Playbook 录制与团队同步**：
+   - MCP 形态：`geo-collect mcp --run <批次目录>`（纯标准库 stdio JSON-RPC 2.0，暴露 `phone_observe`、`phone_tap`、`phone_type`、`phone_swipe`、`phone_press`、`phone_dispatch_send`、`kernel_capture_scroll`、`batch_status`、`batch_resume`），所有变更工具均受 `batch.lock` 与 `.response.lock`（`claim_request`）双重并发保护。
+   - `observe`（以及离线 `handoff`）在不修改原始无损 `screen.png` 的前提下，自动生成带彩色编号框的 Set-of-Mark 标注图 `annotated_screenshot`（`screen-som.png`）与短句柄（`e1..` 交互节点、`o1..` OCR 文本、`ic1..` 纯图标），并返回 `triage` 与 `prior_lessons`。Agent 可直接传 `--ref e3` / `ref="ic1"` 或 `--point X Y`，底层均自动编译为可复用的语义选择器或带区域约束的 SHA256 视觉模板，永不保存裸坐标。
+   - `dispatch-send` 受硬件发送锁（`unattempted -> submitting/uncertain -> confirmed`）与完整原题回读双重保护，绝不重复发送；当 App 改版导致内置发送按钮定位失效时，`guard_dispatch` 在严格排除购买/删除/清空/登录/新会话并核对原题完整草稿的前提下，允许自愈新版发送按钮并在整题验收后 0-token 跨题复用。
+2. **快路径 Playbook 录制、跨题动态媒体遮罩与团队同步**：
    - Agent 接管成功的导航轨迹在整题通过独立验收后编译晋升到 `<rule_dir>/playbooks.json`（保留前后页面守卫、剪去死循环与临时排障动作、绝不包含发送步骤）。
    - 后续新题由 `StepEngine` 直接 0-token 回放 Playbook；同一版本连续失败 3 次自动失活降级。
-   - 团队共享：`geo-collect rules export/import` 自动打包并 SHA256 校验 `playbooks.json` 与模板；`geo-collect rules sync --from <目录或ZIP>` / `--to <目录或ZIP>` 一键完成规则、Playbook、画像与模板同步。
-3. **动态媒体/视频卡静态列 3-band 校验与冷启动加固**：
-   - `Device.launch()` 在窗口切换后显式等待目标应用 UI 层级挂载就绪，消除 EMUI/荣耀冷启动 `ObservationChanged`。
-   - 豆包等入口内嵌自动播放视频/直播卡（如 `ttlive_player_render_view`）时，在保留 `>=30%` 静态水平列与 `>=40%` 遮罩外像素面积的前提下，采用静态列 3-band 独立投票 + 遮罩外全宽逐像素零差异核验，并同步用于帧稳定与滚动到底探测；离线 `verify` 复验同一 `media_regions` 证据。遇到未暴露原生 ID 的视频卡导致 `weak_bands` 时，诊断自动输出 `diff_bbox` 与 `suspected_dynamic_media`，可通过 `agent capture-scroll --media-box` 验证并登记。
+   - 团队共享：`geo-collect rules export/import` 自动打包并 SHA256 校验 `playbooks.json`（含已验证动态媒体列遮罩）与模板；`geo-collect rules sync --from <目录或ZIP>` / `--to <目录或ZIP>` 一键完成规则、Playbook、动态媒体遮罩、画像与模板同步。
+3. **动态媒体/视频卡静态列 3-band 校验、跨题复用与离线可视化报告**：
+   - `Device.launch()` 在窗口切换后显式等待目标应用 UI 层级挂载就绪，消除 EMUI/荣耀冷启动 `ObservationChanged`；`Device.screenshot()` 优先走无损 raw RGBA `screencap` 宿主机快速编码（自动兼容回退 `screencap -p`），并全局共享单一 RapidOCR 实例与 `mtime` 规则缓存。
+   - 豆包等入口内嵌自动播放视频/直播卡（如 `ttlive_player_render_view`）时，在保留 `>=30%` 静态水平列与 `>=40%` 遮罩外像素面积的前提下，采用静态列 3-band 独立投票 + 遮罩外全宽逐像素零差异核验，并同步用于帧稳定与滚动到底探测；离线 `verify` 复验同一 `media_regions` 证据。遇到未暴露原生 ID 的视频卡导致 `weak_bands` 时，诊断自动输出 `diff_bbox` 与 `suspected_dynamic_media`，通过 `agent capture-scroll --media-box` 验证并整题通过后，自动将动态媒体水平列签名晋升至 `playbooks.json`，后续同入口新题出现同类视频卡（即使纵向位置变化）自动 0-token 复验复用，不再重复暂停。
+   - 离线可视化排障：`geo-collect report [批次或fleet目录] [-o report.html]` 生成零外部依赖、严格转义的交互式单文件 HTML 报告（汇总 0-Token 自主完成率、规则/Playbook 复用、Agent SoM 接管帧与接缝对比诊断）。

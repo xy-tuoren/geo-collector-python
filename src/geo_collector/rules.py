@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from copy import deepcopy
 import hashlib
 import io
 import json
@@ -520,9 +521,30 @@ class RuleStore:
         self.root = Path(root).resolve()
         self.file = self.root / "rules.json"
         self.assets = self.root / "templates"
+        self._cache_stat: tuple[int, int] | None = None
+        self._cache_data: dict | None = None
+
+    def _write_data(self, value: dict) -> None:
+        write_json(self.file, value)
+        self._cache_stat = None
+        self._cache_data = None
 
     def all(self):
-        return read_json(self.file) if self.file.exists() else {"version": 1, "rules": {}}
+        if not self.file.exists():
+            self._cache_stat = None
+            self._cache_data = None
+            return {"version": 1, "rules": {}}
+        try:
+            st = self.file.stat()
+            sig = (st.st_mtime_ns, st.st_size)
+        except OSError:
+            sig = None
+        if sig is not None and sig == self._cache_stat and self._cache_data is not None:
+            return deepcopy(self._cache_data)
+        data = read_json(self.file)
+        self._cache_stat = sig
+        self._cache_data = deepcopy(data)
+        return data
 
     def candidates(self, package, step, observation=None, *, entry=None, catalog=None):
         """Same activity is required; semantic rules generalize across portrait aspect ratios.
@@ -614,7 +636,7 @@ class RuleStore:
                                     "verified_at": time.time(), "app_version": observation.version, "activity": observation.activity,
                                     "screen_size": list(observation.logical_size), "verified_versions": [observation.version],
                                     "successes": 0, "failures": 0, "variants": variants}
-            write_json(self.file, value)
+            self._write_data(value)
 
     def _rules(self, value, package, step, revision=None):
         entry = value["rules"].get(f"{package}:{step}")
@@ -642,7 +664,7 @@ class RuleStore:
                             verified_versions=[*versions[-(VERSION_HISTORY - 1):], observation.version])
                 changed = True
             if changed:
-                write_json(self.file, value)
+                self._write_data(value)
 
     def invalidate(self, package, step, reason, revision=None, version=None, *, immediate=False):
         """Count a failure; disable the rule after FAILURE_LIMIT in a row or when immediate."""
@@ -665,7 +687,7 @@ class RuleStore:
                     else:
                         rule.pop("invalidated_version", None)
             if rules:
-                write_json(self.file, value)
+                self._write_data(value)
 
     def health(self):
         """Per-rule status for `geo-collect rules`; recipes are omitted."""
@@ -782,10 +804,11 @@ class RuleStore:
             from .playbook import PlaybookStore
             pb_store = PlaybookStore(self.root)
             exported_playbooks, pb_templates = pb_store.export_entries(packages=packages)
+            exported_media_masks = pb_store.export_media_masks(packages=packages)
             for fname, data in pb_templates.items():
                 template_bytes[fname] = data
                 template_hashes[fname] = hashlib.sha256(data).hexdigest()
-            for item in exported_playbooks:
+            for item in (*exported_playbooks, *exported_media_masks):
                 if item.get("package"):
                     pkg_set.add(item["package"])
             manifest = {
@@ -794,6 +817,7 @@ class RuleStore:
                 "exported_at": time.time(),
                 "rule_count": len(exported_rules),
                 "playbook_count": len(exported_playbooks),
+                "media_mask_count": len(exported_media_masks),
                 "template_count": len(template_bytes),
                 "lesson_count": len(exported_lessons),
                 "packages": sorted(pkg_set),
@@ -802,8 +826,15 @@ class RuleStore:
             with zipfile.ZipFile(destination, "w", compression=zipfile.ZIP_DEFLATED) as archive:
                 archive.writestr("manifest.json", json.dumps(manifest, ensure_ascii=False, indent=2))
                 archive.writestr("rules.json", json.dumps({"version": 1, "rules": exported_rules}, ensure_ascii=False, indent=2))
-                if exported_playbooks:
-                    archive.writestr("playbooks.json", json.dumps({"version": 1, "playbooks": exported_playbooks}, ensure_ascii=False, indent=2))
+                if exported_playbooks or exported_media_masks:
+                    archive.writestr(
+                        "playbooks.json",
+                        json.dumps(
+                            {"version": 1, "playbooks": exported_playbooks, "media_masks": exported_media_masks},
+                            ensure_ascii=False,
+                            indent=2,
+                        ),
+                    )
                 if include_lessons:
                     archive.writestr("lessons.json", json.dumps({"version": 1, "lessons": exported_lessons}, ensure_ascii=False, indent=2))
                 for fname, data in sorted(template_bytes.items()):
@@ -812,6 +843,7 @@ class RuleStore:
             "bundle": str(destination),
             "exported_rules": len(exported_rules),
             "exported_playbooks": len(exported_playbooks),
+            "exported_media_masks": len(exported_media_masks),
             "exported_templates": len(template_bytes),
             "exported_lessons": len(exported_lessons),
             "packages": sorted(pkg_set),
@@ -884,18 +916,24 @@ class RuleStore:
                 except (ValueError, UnicodeDecodeError) as exc:
                     raise ValueError("规则包 lessons.json 无效") from exc
             incoming_playbooks = []
+            incoming_media_masks = []
             if "playbooks.json" in archive.namelist():
-                from .playbook import playbook_template_files, validate_playbook_entry
+                from .playbook import playbook_template_files, validate_media_mask_entry, validate_playbook_entry
                 try:
                     ppayload = json.loads(archive.read("playbooks.json").decode("utf-8"))
-                    if not isinstance(ppayload.get("playbooks"), list):
+                    if not isinstance(ppayload.get("playbooks", []), list):
                         raise ValueError("playbooks 字段无效")
-                    for item in ppayload["playbooks"]:
+                    for item in ppayload.get("playbooks", []):
                         validated_pb = validate_playbook_entry(item)
                         for fname in playbook_template_files(validated_pb):
                             if fname not in validated_templates:
                                 raise ValueError(f"Playbook 引用的模板未在规则包中校验：{fname}")
                         incoming_playbooks.append(validated_pb)
+                    raw_masks = ppayload.get("media_masks", [])
+                    if not isinstance(raw_masks, list):
+                        raise ValueError("media_masks 字段无效")
+                    for mitem in raw_masks:
+                        incoming_media_masks.append(validate_media_mask_entry(mitem))
                 except (ValueError, UnicodeDecodeError) as exc:
                     raise ValueError(f"规则包 playbooks.json 无效：{exc}") from exc
 
@@ -961,12 +999,17 @@ class RuleStore:
                 else:
                     variants.append(fresh_rule)
                     variants_added += 1
-            write_json(self.file, value)
+            self._write_data(value)
 
         pb_stats = {"playbooks_added": 0, "playbooks_merged": 0, "playbooks_replaced": 0}
-        if incoming_playbooks:
+        mask_stats = {"media_masks_added": 0, "media_masks_merged": 0, "media_masks_replaced": 0}
+        if incoming_playbooks or incoming_media_masks:
             from .playbook import PlaybookStore
-            pb_stats = PlaybookStore(self.root).merge_entries(incoming_playbooks, replace=replace)
+            pb_store = PlaybookStore(self.root)
+            if incoming_playbooks:
+                pb_stats = pb_store.merge_entries(incoming_playbooks, replace=replace)
+            if incoming_media_masks:
+                mask_stats = pb_store.merge_media_masks(incoming_media_masks, replace=replace)
         lessons_imported = 0
         if include_lessons and incoming_lessons:
             from .lessons import LessonStore
@@ -982,6 +1025,7 @@ class RuleStore:
             "variants_added": variants_added,
             "replaced": replaced,
             **pb_stats,
+            **mask_stats,
             "templates_copied": templates_copied,
             "lessons_imported": lessons_imported,
         }

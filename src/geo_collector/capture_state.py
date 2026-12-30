@@ -198,16 +198,8 @@ def _roi_bubble_ocr(observation, box, expected: str) -> list[dict]:
     try:
         from PIL import Image
         if _ROI_OCR_ENGINE is None:
-            from rapidocr import RapidOCR
-            from rapidocr.utils.log import logger
-            from .device import rapidocr_params
-            logger.setLevel(logging.WARNING)
-            for handler in logger.handlers:
-                handler.setLevel(logging.WARNING)
-            try:
-                _ROI_OCR_ENGINE = RapidOCR(params=rapidocr_params())
-            except TypeError:
-                _ROI_OCR_ENGINE = RapidOCR()
+            from .device import get_rapidocr
+            _ROI_OCR_ENGINE = get_rapidocr()
         src_img = _image(observation.png)
         # A coloured background can change recognition of fine strokes. Read
         # the unpadded bubble in luminance too, with the same exact-text gate.
@@ -1024,7 +1016,51 @@ def product_state(observation, viewport, pending=False, image_evidence=False, te
                    and other.strip() not in ("去购买", "参考药品", "推荐药品") and len(normalized(other)) >= 2}
         full_width_name = any(normalized(_label(node)) in aligned and node["bounds"][2] - node["bounds"][0] >= observation.logical_size[0] * .65
                               for node in observation.nodes if _label(node) and node.get("package") in ("", observation.package))
-        text_only = not image_boxes and (text_only_evidence or len(aligned) >= 2 and full_width_name)
+        pw, ph = observation.physical_size
+        compact_text_card = False
+        if not image_boxes and purchases:
+            cta = min(purchases, key=lambda c: c[1])
+            if cta[0] >= pw * .65:
+                raw_fragments = []
+                for other, candidate in visible:
+                    norm_other = normalized(other)
+                    if (not norm_other or len(norm_other) < 2
+                            or other.strip() in ("去购买", "购买", "参考药品", "推荐药品")
+                            or not (box[3] < candidate[1] < box[3] + ph * .25)
+                            or candidate[0] < box[0] - pw * .02
+                            or candidate[2] > cta[0] + pw * .02
+                            or candidate[3] < cta[1] - ph * .04
+                            or candidate[1] > cta[3] + ph * .05):
+                        continue
+                    raw_fragments.append(tuple(candidate))
+                # Merge horizontal OCR fragments split by a centered floating scroll-to-bottom button.
+                merged_rows: list[list[float]] = []
+                for frag in sorted(raw_fragments, key=lambda c: (c[1], c[0])):
+                    fh = max(1.0, frag[3] - frag[1])
+                    placed = False
+                    for row in merged_rows:
+                        ov = min(row[3], frag[3]) - max(row[1], frag[1])
+                        rh = max(1.0, row[3] - row[1])
+                        if ov >= min(fh, rh) * .5:
+                            row[0] = min(row[0], frag[0])
+                            row[1] = min(row[1], frag[1])
+                            row[2] = max(row[2], frag[2])
+                            row[3] = max(row[3], frag[3])
+                            placed = True
+                            break
+                    if not placed:
+                        merged_rows.append([float(frag[0]), float(frag[1]), float(frag[2]), float(frag[3])])
+                left_limit = min(box[0] + pw * .065, pw * .16)
+                stacked = [r for r in sorted(merged_rows, key=lambda c: c[1]) if r[0] <= left_limit]
+                if len(stacked) >= 2:
+                    lefts = [r[0] for r in stacked]
+                    widest = max(r[2] - r[0] for r in stacked)
+                    rightmost = max(r[2] for r in stacked)
+                    if (max(lefts) - min(lefts) <= pw * .025
+                            and widest >= pw * .48
+                            and rightmost >= cta[0] - pw * .15):
+                        compact_text_card = True
+        text_only = not image_boxes and (text_only_evidence or (len(aligned) >= 2 and full_width_name) or compact_text_card)
         card_anchors = purchases or [
             candidate for other, candidate in visible
             if box[3] <= candidate[1] < box[3] + observation.physical_size[1] * .40

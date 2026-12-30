@@ -18,7 +18,7 @@ from .recovery import NeedsRepair
 from .rules import RuleStore
 from .setup import package_version
 from .storage import file_lock, read_json
-from .tasks import bind_tasks
+from .tasks import bind_tasks, claim_request
 
 
 MCP_PROTOCOL_VERSION = "2024-11-05"
@@ -26,21 +26,23 @@ MCP_PROTOCOL_VERSION = "2024-11-05"
 TOOL_DEFINITIONS: list[dict] = [
     {
         "name": "phone_observe",
-        "description": "Observe the live Android screen and return compact state, controls with physical points, OCR, send_lock status, seam diagnostics, and goal_reached.",
+        "description": "Observe the live Android screen and return compact state, numbered Set-of-Mark controls (ref: e1../o1../ic1..) with physical points, OCR, triage, prior_lessons, send_lock status, seam diagnostics, and goal_reached.",
         "inputSchema": {
             "type": "object",
             "properties": {
                 "ocr": {"type": "boolean", "default": True, "description": "Run local RapidOCR when needed."},
-                "include_image": {"type": "boolean", "default": False, "description": "Attach raw base64 PNG image content block."},
+                "include_image": {"type": "boolean", "default": False, "description": "Attach base64 PNG image content block."},
+                "annotated": {"type": "boolean", "default": True, "description": "When include_image=True, attach the Set-of-Mark numbered screenshot (screen-som.png) instead of raw screen.png."},
             },
         },
     },
     {
         "name": "phone_tap",
-        "description": "Guarded tap by physical point [x, y], node selector (attr=value), or OCR regex. Auto-compiles to a reusable semantic selector or SHA256 template (never raw coords) and records a Fast-Path Playbook hop.",
+        "description": "Guarded tap by short handle ref (e.g. 'e3', 'ic1' from phone_observe), physical point [x, y], node selector (attr=value), or OCR regex. Auto-compiles to a reusable semantic selector or SHA256 template (never raw coords) and records a Fast-Path Playbook hop.",
         "inputSchema": {
             "type": "object",
             "properties": {
+                "ref": {"type": "string", "description": "Short handle from latest observe (e.g. 'e1', 'o1', 'ic1')."},
                 "point": {"type": "array", "items": {"type": "number"}, "minItems": 2, "maxItems": 2},
                 "node": {"type": "string", "description": "attr=value (text|description|resource_id|class_name)"},
                 "ocr": {"type": "string", "description": "OCR regex pattern"},
@@ -59,6 +61,7 @@ TOOL_DEFINITIONS: list[dict] = [
             "properties": {
                 "text": {"type": "string", "description": "Optional; defaults to exact task question (must match task text)."},
                 "clear": {"type": "boolean", "default": True},
+                "ref": {"type": "string", "description": "Optional short handle of editor to focus before typing."},
                 "point": {"type": "array", "items": {"type": "number"}, "minItems": 2, "maxItems": 2},
                 "node": {"type": "string"},
             },
@@ -74,6 +77,7 @@ TOOL_DEFINITIONS: list[dict] = [
                 "distance": {"type": "number", "minimum": 0.05, "maximum": 0.8},
                 "start_point": {"type": "array", "items": {"type": "number"}, "minItems": 2, "maxItems": 2},
                 "end_point": {"type": "array", "items": {"type": "number"}, "minItems": 2, "maxItems": 2},
+                "ref": {"type": "string", "description": "Optional short handle for swipe anchor."},
                 "node": {"type": "string"},
                 "ocr": {"type": "string"},
                 "intent": {"type": "string"},
@@ -99,6 +103,7 @@ TOOL_DEFINITIONS: list[dict] = [
         "inputSchema": {
             "type": "object",
             "properties": {
+                "ref": {"type": "string", "description": "Short handle of send/search button from latest observe."},
                 "point": {"type": "array", "items": {"type": "number"}, "minItems": 2, "maxItems": 2},
                 "node": {"type": "string"},
                 "ocr": {"type": "string"},
@@ -177,61 +182,68 @@ class CollectorMCPServer:
             session = AgentTakeoverSession(self.device, self.store, self.run_dir, state, source="agent_session")
             if name == "phone_observe":
                 include_image = bool(args.pop("include_image", False))
+                annotated = bool(args.pop("annotated", True))
                 payload = session.observe(ocr=bool(args.get("ocr", True)))
                 content: list[dict] = [{"type": "text", "text": json.dumps(payload, ensure_ascii=False)}]
-                if include_image and payload.get("screenshot") and Path(payload["screenshot"]).is_file():
-                    b64 = base64.b64encode(Path(payload["screenshot"]).read_bytes()).decode("ascii")
+                image_path = (payload.get("annotated_screenshot") if annotated else None) or payload.get("screenshot")
+                if include_image and image_path and Path(image_path).is_file():
+                    b64 = base64.b64encode(Path(image_path).read_bytes()).decode("ascii")
                     content.append({"type": "image", "data": b64, "mimeType": "image/png"})
                 return {"content": content, "isError": False}
-            if name == "phone_tap":
-                payload = session.tap(
-                    point=args.get("point"),
-                    node=args.get("node"),
-                    ocr=args.get("ocr"),
-                    region=args.get("region"),
-                    offset=args.get("offset"),
-                    intent=str(args.get("intent") or ""),
-                    transient=bool(args.get("transient", False)),
-                )
-            elif name == "phone_type":
-                payload = session.type_text(
-                    text=args.get("text"),
-                    clear=bool(args.get("clear", True)),
-                    point=args.get("point"),
-                    node=args.get("node"),
-                )
-            elif name == "phone_swipe":
-                payload = session.swipe(
-                    direction=args.get("direction"),
-                    distance=args.get("distance"),
-                    start_point=args.get("start_point"),
-                    end_point=args.get("end_point"),
-                    node=args.get("node"),
-                    ocr=args.get("ocr"),
-                    intent=str(args.get("intent") or ""),
-                    transient=bool(args.get("transient", False)),
-                )
-            elif name == "phone_press":
-                payload = session.press(
-                    key=str(args.get("key") or "back"),
-                    intent=str(args.get("intent") or ""),
-                    transient=bool(args.get("transient", False)),
-                )
-            elif name == "phone_dispatch_send":
-                payload = session.dispatch_send(
-                    point=args.get("point"),
-                    node=args.get("node"),
-                    ocr=args.get("ocr"),
-                    region=args.get("region"),
-                    offset=args.get("offset"),
-                )
-            elif name == "kernel_capture_scroll":
-                payload = session.capture_scroll(
-                    kind=str(args.get("kind") or "answer"),
-                    media_boxes=args.get("media_boxes"),
-                )
-            else:
-                raise ValueError(f"未知 MCP 工具：{name}")
+            with claim_request(state):
+                if name == "phone_tap":
+                    payload = session.tap(
+                        ref=args.get("ref"),
+                        point=args.get("point"),
+                        node=args.get("node"),
+                        ocr=args.get("ocr"),
+                        region=args.get("region"),
+                        offset=args.get("offset"),
+                        intent=str(args.get("intent") or ""),
+                        transient=bool(args.get("transient", False)),
+                    )
+                elif name == "phone_type":
+                    payload = session.type_text(
+                        text=args.get("text"),
+                        clear=bool(args.get("clear", True)),
+                        ref=args.get("ref"),
+                        point=args.get("point"),
+                        node=args.get("node"),
+                    )
+                elif name == "phone_swipe":
+                    payload = session.swipe(
+                        direction=args.get("direction"),
+                        distance=args.get("distance"),
+                        start_point=args.get("start_point"),
+                        end_point=args.get("end_point"),
+                        ref=args.get("ref"),
+                        node=args.get("node"),
+                        ocr=args.get("ocr"),
+                        intent=str(args.get("intent") or ""),
+                        transient=bool(args.get("transient", False)),
+                    )
+                elif name == "phone_press":
+                    payload = session.press(
+                        key=str(args.get("key") or "back"),
+                        intent=str(args.get("intent") or ""),
+                        transient=bool(args.get("transient", False)),
+                    )
+                elif name == "phone_dispatch_send":
+                    payload = session.dispatch_send(
+                        ref=args.get("ref"),
+                        point=args.get("point"),
+                        node=args.get("node"),
+                        ocr=args.get("ocr"),
+                        region=args.get("region"),
+                        offset=args.get("offset"),
+                    )
+                elif name == "kernel_capture_scroll":
+                    payload = session.capture_scroll(
+                        kind=str(args.get("kind") or "answer"),
+                        media_boxes=args.get("media_boxes"),
+                    )
+                else:
+                    raise ValueError(f"未知 MCP 工具：{name}")
             return {"content": [{"type": "text", "text": json.dumps(payload, ensure_ascii=False)}], "isError": False}
 
     def handle_message(self, message: dict) -> dict | None:

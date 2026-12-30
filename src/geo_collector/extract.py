@@ -221,15 +221,11 @@ def _load_step_observation(step_dir: Path, *, ocr_fallback: bool = False, ocr_en
 def _run_local_ocr(png: Path, holder: list[Any] | None = None) -> list[dict[str, Any]]:
     from PIL import Image
     import numpy as np
-    from rapidocr import RapidOCR
-    from .device import rapidocr_params
+    from .device import get_rapidocr
 
     engine = holder[0] if holder else None
     if engine is None:
-        try:
-            engine = RapidOCR(params=rapidocr_params())
-        except TypeError:
-            engine = RapidOCR()
+        engine = get_rapidocr()
         if holder is not None:
             holder.append(engine)
     arr = np.asarray(Image.open(png).convert("RGB"))
@@ -349,7 +345,7 @@ def _parse_product_card_lines(lines: list[str], *, rank: int) -> dict[str, Any] 
     cleaned = [line for line in cleaned if not _PRODUCT_CTA_RE.fullmatch(line)]
     if not cleaned:
         return None
-    title = cleaned[0]
+    title = re.sub(r"\s*[>›»]+$", "", cleaned[0]).strip()
     if len(_norm_dedupe(title)) < 2:
         return None
     rest = cleaned[1:]
@@ -386,7 +382,7 @@ def _merge_card(existing: dict[str, Any], incoming: dict[str, Any]) -> None:
         existing["brand"] = incoming["brand"]
         existing["generic_name"] = incoming["generic_name"]
         existing["truncated"] = False
-    if not existing.get("spec") and incoming.get("spec"):
+    if incoming.get("spec") and (not existing.get("spec") or len(incoming["spec"]) > len(existing["spec"])):
         existing["spec"] = incoming["spec"]
     if not existing.get("price") and incoming.get("price"):
         existing["price"] = incoming["price"]
@@ -674,6 +670,7 @@ def _extract_inline_cards(body_steps: list[dict[str, Any]]) -> tuple[list[dict[s
             None,
         )
         if ocr_heading is not None:
+            hx0 = ocr_heading["bounds"][0]
             y_top = ocr_heading["bounds"][3]
             heading_y_seen = y_top
             ctas = sorted(
@@ -687,19 +684,49 @@ def _extract_inline_cards(body_steps: list[dict[str, Any]]) -> tuple[list[dict[s
             )
             for cta in ctas:
                 cy = (cta["bounds"][1] + cta["bounds"][3]) / 2
-                band_top = cy - ph * 0.045
+                band_top = max(y_top, cy - ph * 0.045)
                 band_bot = cy + ph * 0.055
-                row_lines = sorted(
-                    (
-                        (item["bounds"][1], item["bounds"][0], normalize_question(item.get("text") or ""))
-                        for item in ocr_lines
-                        if band_top <= (item["bounds"][1] + item["bounds"][3]) / 2 <= band_bot
-                        and pw * 0.24 <= item["bounds"][0]
-                        and item["bounds"][2] <= cta["bounds"][0] + pw * 0.02
-                        and not _PRODUCT_CTA_RE.fullmatch(normalize_question(item.get("text") or ""))
-                    )
-                )
-                parsed = _parse_product_card_lines([r[2] for r in row_lines], rank=len(cards) + 1)
+                band_items: list[tuple[list[int], str]] = []
+                for item in ocr_lines:
+                    b = item.get("bounds")
+                    txt = normalize_question(item.get("text") or "")
+                    if not txt or not isinstance(b, list) or len(b) != 4:
+                        continue
+                    if _PRODUCT_CTA_RE.fullmatch(txt) or _PRODUCT_HEADING_RE.fullmatch(txt) or _is_chrome(txt):
+                        continue
+                    item_cy = (b[1] + b[3]) / 2
+                    if band_top <= item_cy <= band_bot and b[2] <= cta["bounds"][0] + pw * 0.02:
+                        band_items.append((b, txt))
+                indented = [(b, txt) for b, txt in band_items if b[0] >= pw * 0.24]
+                left_aligned = [(b, txt) for b, txt in band_items if hx0 - pw * 0.02 <= b[0] < pw * 0.24]
+                # Compact text-only inline cards (no left thumbnail slot) start near the
+                # 参考药品 heading and extend across the thumbnail boundary; keep horizontal
+                # fragments on the same row together while still ignoring thumbnail OCR noise
+                # on indented thumbnail+text cards.
+                if any(b[2] > pw * 0.26 for b, _ in left_aligned):
+                    chosen_items = [pair for pair in band_items if pair[0][0] >= hx0 - pw * 0.02]
+                elif indented:
+                    chosen_items = indented
+                else:
+                    chosen_items = left_aligned
+                # Merge horizontal OCR fragments split on the same visual line (e.g. by a centered floating button).
+                merged_rows: list[list[tuple[list[int], str]]] = []
+                for b, txt in sorted(chosen_items, key=lambda pair: ((pair[0][1] + pair[0][3]) / 2, pair[0][0])):
+                    item_cy = (b[1] + b[3]) / 2
+                    item_h = max(b[3] - b[1], 1)
+                    if merged_rows:
+                        prev_b = merged_rows[-1][-1][0]
+                        prev_cy = (prev_b[1] + prev_b[3]) / 2
+                        prev_h = max(prev_b[3] - prev_b[1], 1)
+                        if abs(item_cy - prev_cy) <= max(item_h, prev_h) * 0.65:
+                            merged_rows[-1].append((b, txt))
+                            continue
+                    merged_rows.append([(b, txt)])
+                merged_lines = [
+                    "".join(part for _, part in sorted(row, key=lambda pair: pair[0][0]))
+                    for row in merged_rows
+                ]
+                parsed = _parse_product_card_lines(merged_lines, rank=len(cards) + 1)
                 if not parsed:
                     continue
                 key = _norm_dedupe(parsed["raw_title"])

@@ -641,6 +641,22 @@ class StepEngine:
                 )
                 self.log("playbook_promoted", step=step, playbook_id=saved_pb["id"],
                          steps=len(saved_pb["steps"]), source=saved_pb.get("source"))
+        pending_media_masks = self.state.pop("media_mask_candidates", {})
+        if pending_media_masks and any(s.get("media_regions") for s in (result or {}).get("seams", [])):
+            pb_store = self._playbooks()
+            for mask_key, item in pending_media_masks.items():
+                pub = self._publication("media_mask/" + mask_key)
+                saved_mask = pb_store.promote_media_masks(
+                    item["package"],
+                    item.get("entry") or self.state.get("entry") or "",
+                    item["boxes"],
+                    item["frame_size"],
+                    item.get("context") or {},
+                    source=item.get("source", "agent_session"),
+                    adoption_id=pub.get("adoption_id"),
+                )
+                self.log("media_mask_promoted", mask_id=saved_mask["id"], entry_id=saved_mask.get("entry"),
+                         x_bands=saved_mask.get("x_bands"))
         pending_lessons = self.state.pop("lesson_candidates", [])
         self.state.pop("recalled_lessons", None)  # Display is not a successful application.
         if pending_lessons:
@@ -670,6 +686,17 @@ class StepEngine:
                 pb_store.record_success(context.package, step, record["playbook_id"], context, adoption_id=receipt)
                 used.append({"step": step, "playbook_id": record["playbook_id"], "source": "playbook"})
                 self.log("playbook_reuse_verified", step=step, playbook_id=record["playbook_id"], source="playbook")
+            for name, record in self.state.pop("media_mask_uses", {}).items():
+                if not any(s.get("media_regions") for s in (result or {}).get("seams", [])):
+                    continue
+                context = SimpleNamespace(**record["context"])
+                receipt = self._publication("media_mask_reuse/" + name)["adoption_id"]
+                pb_store.record_media_mask_outcome(
+                    record["package"], record.get("entry"), record["mask_id"], context,
+                    success=True, adoption_id=receipt,
+                )
+                used.append({"step": "capture.media_masks", "mask_id": record["mask_id"], "source": "playbook_media_mask"})
+                self.log("media_mask_reuse_verified", mask_id=record["mask_id"], entry_id=record.get("entry"))
             active_task(self.state)["verified_reuses"] = used
         for (pkg, step, rev), obs in list(self.saved_rules_used.items()):
             if step.startswith("perception."):

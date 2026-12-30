@@ -14,6 +14,7 @@ import os
 from pathlib import Path
 import re
 import shutil
+import struct
 import subprocess
 import sys
 import time
@@ -267,6 +268,53 @@ def rapidocr_params() -> dict[str, object]:
     }
 
 
+_SHARED_OCR = None
+
+
+def get_rapidocr():
+    """Return a shared process-wide RapidOCR singleton so Device, ROI OCR, and extract share one ONNX session."""
+    global _SHARED_OCR
+    if _SHARED_OCR is None:
+        from rapidocr import RapidOCR
+        from rapidocr.utils.log import logger
+        logger.setLevel(logging.WARNING)
+        for handler in logger.handlers:
+            handler.setLevel(logging.WARNING)
+        try:
+            _SHARED_OCR = RapidOCR(params=rapidocr_params())
+        except TypeError:
+            _SHARED_OCR = RapidOCR()
+    return _SHARED_OCR
+
+
+def decode_raw_screencap(raw: bytes) -> bytes | None:
+    """Convert raw Android `screencap` (RGBA_8888) framebuffer output into lossless PNG on host CPU.
+
+    Returns None for unsupported pixel formats or malformed payloads so callers can cleanly
+    fall back to `screencap -p`. Pixels are bit-identical to device-encoded `screencap -p`.
+    """
+    if not isinstance(raw, (bytes, bytearray)) or len(raw) < 16:
+        return None
+    w, h, fmt = struct.unpack_from("<3I", raw, 0)
+    # Android PixelFormat::RGBA_8888 == 1; guard against bogus headers.
+    if fmt != 1 or not (0 < w <= 8192 and 0 < h <= 8192):
+        return None
+    payload_len = w * h * 4
+    header_len = len(raw) - payload_len
+    if header_len not in (12, 16):
+        return None
+    if header_len == 16 and struct.unpack_from("<I", raw, 12)[0] not in (0, 1, 2):
+        return None
+    try:
+        rgba = Image.frombuffer("RGBA", (w, h), memoryview(raw)[header_len:], "raw", "RGBA", 0, 1)
+        rgb = rgba.convert("RGB")
+        buf = io.BytesIO()
+        rgb.save(buf, format="PNG", compress_level=1)
+        return buf.getvalue()
+    except Exception:
+        return None
+
+
 def _set_windows_active_state(active: bool) -> None:
     """Prevent Windows idle/EcoQoS throttling while a batch is actively running."""
     if sys.platform != "win32":
@@ -319,6 +367,7 @@ class Device:
         self._last_window = None
         self._last_wm_size = None
         self._adb_device = getattr(self._device, "_adb_device", None) or getattr(self._device, "adb_device", None)
+        self._raw_screencap = self._adb_device is not None
         self._fast_screencap = self._adb_device is not None
         self._fast_probe = self._adb_device is not None
         self._compound_state = self._adb_device is not None
@@ -343,6 +392,7 @@ class Device:
         self._device.settings["max_depth"] = 70
         self._device.jsonrpc.setConfigurator({"waitForIdleTimeout": 0, "waitForSelectorTimeout": 0})
         self._adb_device = getattr(self._device, "_adb_device", None) or getattr(self._device, "adb_device", None)
+        self._raw_screencap = self._adb_device is not None
         self._fast_screencap = self._adb_device is not None
         self._fast_probe = self._adb_device is not None
         self._compound_state = self._adb_device is not None
@@ -411,7 +461,17 @@ class Device:
     def screenshot(self):
         self._open()
         png = None
-        if self._fast_screencap and self._adb_device is not None:
+        if self._raw_screencap and self._adb_device is not None:
+            try:
+                raw = self._adb_device.shell("screencap", encoding=None)
+                decoded = decode_raw_screencap(raw)
+                if decoded is not None:
+                    png = decoded
+                else:
+                    self._raw_screencap = False
+            except Exception:
+                self._raw_screencap = False
+        if png is None and self._fast_screencap and self._adb_device is not None:
             try:
                 raw = self._adb_device.shell("screencap -p", encoding=None)
                 if isinstance(raw, bytes) and raw.startswith(b"\x89PNG\r\n\x1a\n"):
@@ -599,15 +659,7 @@ class Device:
                     self._ocr_cache.popitem(last=False)
                 return observation.texts
         if self._ocr is None:
-            from rapidocr import RapidOCR
-            from rapidocr.utils.log import logger
-            logger.setLevel(logging.WARNING)
-            for handler in logger.handlers:
-                handler.setLevel(logging.WARNING)
-            try:
-                self._ocr = RapidOCR(params=rapidocr_params())
-            except TypeError:
-                self._ocr = RapidOCR()
+            self._ocr = get_rapidocr()
         is_rapidocr = getattr(type(self._ocr), "__module__", "").startswith("rapidocr")
         if is_rapidocr and rgb_arr is None:
             rgb_arr = np.asarray(_image(observation.png))

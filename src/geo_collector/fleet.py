@@ -156,6 +156,9 @@ def _build_worker_command(
         cmd.append("--events")
     if getattr(args, "continue_on_error", False) and mode in {"run", "resume", "retry-failed"}:
         cmd.append("--continue-on-error")
+    max_repairs = getattr(args, "max_repairs_per_task", None)
+    if max_repairs is not None and mode in {"run", "resume", "retry-failed"}:
+        cmd.extend(["--max-repairs-per-task", str(max_repairs)])
     for step in getattr(args, "teach", []) or []:
         cmd.extend(["--teach", step])
 
@@ -453,6 +456,8 @@ def run_fleet(args, *, spawn=None) -> dict:
         "fleet_directory": str(fleet_dir),
         "device_count": len(device_rows),
         "unused_serials": unused_serials,
+        "needs_repair_devices": [r["serial"] for r in device_rows if r.get("status") == "needs_repair"],
+        "failed_devices": [r["serial"] for r in device_rows if r.get("status") == "failed"],
         "captured": sum(int(r.get("captured", 0)) for r in device_rows),
         "entry_not_found": sum(int(r.get("entry_not_found", 0)) for r in device_rows),
         "devices": device_rows,
@@ -580,6 +585,8 @@ def resume_fleet(args, fleet_directory: Path, *, spawn=None) -> dict:
         "fleet_directory": str(fleet_dir),
         "device_count": len(merged_rows),
         "resumed_devices": len(pending_shards),
+        "needs_repair_devices": [r["serial"] for r in merged_rows if r.get("status") == "needs_repair"],
+        "failed_devices": [r["serial"] for r in merged_rows if r.get("status") == "failed"],
         "captured": sum(int(r.get("captured", 0)) for r in merged_rows),
         "entry_not_found": sum(int(r.get("entry_not_found", 0)) for r in merged_rows),
         "devices": merged_rows,

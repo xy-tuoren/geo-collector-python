@@ -18,6 +18,7 @@ CHECKPOINT_KEYS = (
     "capture_objective", "exploration", "flow_candidates", "layout_candidates", "profile_candidates",
     "entry_scan_resume", "last_pause", "conservative_scroll", "lesson_candidates", "recalled_lessons",
     "rule_uses", "progress", "playbook_candidates", "playbook_uses", "capture_media_masks",
+    "media_mask_candidates", "media_mask_uses",
 )
 
 
@@ -213,7 +214,8 @@ def park(state, task, *, discard_learning=False):
     if discard_learning:
         for key in ("flow_candidates", "profile_candidates", "layout_candidates", "lesson_candidates",
                     "recalled_lessons", "rule_uses", "exploration", "progress", "last_pause",
-                    "playbook_candidates", "playbook_uses", "capture_media_masks"):
+                    "playbook_candidates", "playbook_uses", "capture_media_masks",
+                    "media_mask_candidates", "media_mask_uses"):
             state.pop(key, None)
     if "batch_id" in state:
         _snapshot(state, task)

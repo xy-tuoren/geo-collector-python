@@ -32,10 +32,11 @@ from .recovery_policy import pending_view, readonly_step
 from .restore import require_restore_record
 from .rules import LocateError, infer_target, locate, validate_recipe
 from .seams import review_pair
+from .som import resolve_ref, save_som_artifacts
 from .storage import read_json, write_json
 from .tasks import active_task, intervention, require_unclaimed
 from .teach import goal_check, parse_target, summarize
-from .triage import personal_screen
+from .triage import classify_failure, personal_screen
 
 
 def _normalize_media_boxes(raw_boxes, width: int, height: int, viewport=None) -> list[list[int]]:
@@ -62,8 +63,37 @@ def _normalize_media_boxes(raw_boxes, width: int, height: int, viewport=None) ->
     return [list(box) for box in validated]
 
 
-def _resolve_tap_target(observation, assets: Path, *, point=None, node=None, ocr=None, region=None, offset=None, hints=()):
+def _resolve_tap_target(
+    observation,
+    assets: Path,
+    *,
+    run_dir: Path | None = None,
+    ref: str | None = None,
+    point=None,
+    node=None,
+    ocr=None,
+    region=None,
+    offset=None,
+    hints=(),
+):
     """Resolve a tap into a validated semantic selector or bounded SHA256 template — NEVER raw coords."""
+    if ref is not None:
+        if any(v is not None for v in (point, node, ocr, region, offset)):
+            raise ValueError("ref 不能与 point/node/ocr/region/offset 同时指定")
+        if run_dir is None:
+            raise ValueError("解析 ref 需要有效的批次目录")
+        item = resolve_ref(run_dir, ref, expected_package=observation.package)
+        saved_target = item.get("target")
+        if isinstance(saved_target, dict) and saved_target.get("kind") in {"node", "ocr"}:
+            try:
+                validate_recipe({"actions": [{"type": "tap", "target": saved_target}]})
+                locate(saved_target, observation, assets)
+                return saved_target
+            except (ValueError, LocateError):
+                pass
+        if item.get("point") is not None:
+            return _resolve_tap_target(observation, assets, point=item["point"], hints=hints)
+        raise ValueError(f"句柄 {ref!r} 无法在当前页面重新定位，请先重新 observe")
     if point is not None:
         if node or ocr or region or offset:
             raise ValueError("point 不能与 node/ocr/region/offset 同时指定")
@@ -292,19 +322,56 @@ class AgentTakeoverSession:
                 result["next"] = "检测到登录/验证/隐私页面，禁止自动化操作，请通知用户处理后 resume"
             return result
         scene_dir, screenshot = self._save_scene("observe", obs)
+        som_path, som_controls = save_som_artifacts(Path(scene_dir), obs, request=request, limit=36)
         goal_ok = self._evaluate_goal(step, obs)
+        triage_info = None
+        if request:
+            obs_dict = {
+                "package": obs.package,
+                "activity": obs.activity,
+                "logical_size": list(obs.logical_size),
+                "physical_size": list(obs.physical_size),
+                "nodes": obs.nodes,
+                "texts": obs.texts,
+            }
+            uncertain = bool(
+                self.state.get("inflight")
+                or self.state.get("exploration", {}).get("dispatched")
+                or request.get("uncertain_send")
+                or request.get("uncertain_action")
+            )
+            triage_info = classify_failure({**request, "package": expected}, obs_dict, uncertain=uncertain)
+        prior_lessons = []
+        if self.store.root.is_dir():
+            from .lessons import LessonStore
+            scene_texts = [str(c.get("label") or "") for c in som_controls if c.get("label")] + [
+                str(l.get("text") or "") for l in obs.texts if l.get("confidence", 0) >= 0.78
+            ]
+            reason_text = " ".join(str(x) for x in (request or {}).get("missing_evidence", [(request or {}).get("reason")]) if x)
+            prior_lessons = LessonStore(self.store.root).recall(
+                entry=str((self.task or {}).get("entry") or ""),
+                package=str(obs.package or ""),
+                step=str(step or ""),
+                activity=str(obs.activity or ""),
+                texts=scene_texts,
+                reason=reason_text,
+                limit=3,
+            )
         result.update(
             scene=scene_dir,
             screenshot=screenshot,
+            **({"annotated_screenshot": som_path} if som_path else {}),
             sha256=hashlib.sha256(obs.png).hexdigest(),
             goal_reached=goal_ok,
+            **({"triage": triage_info} if triage_info else {}),
+            **({"prior_lessons": prior_lessons} if prior_lessons else {}),
             page={
                 "package": obs.package,
                 "activity": obs.activity,
                 "version": obs.version,
                 "logical_size": list(obs.logical_size),
                 "physical_size": list(obs.physical_size),
-                "controls": _compact_controls(obs),
+                "controls": som_controls or _compact_controls(obs),
                 "ocr": [
                     {"text": l["text"][:80], "bounds": list(l["bounds"])}
                     for l in obs.texts
@@ -327,6 +394,7 @@ class AgentTakeoverSession:
     def tap(
         self,
         *,
+        ref: str | None = None,
         point=None,
         node: str | None = None,
         ocr: str | None = None,
@@ -335,7 +403,7 @@ class AgentTakeoverSession:
         intent: str = "",
         transient: bool = False,
     ) -> dict:
-        """Guarded tap that auto-compiles raw points into semantic selectors or bounded templates."""
+        """Guarded tap that auto-compiles refs or raw points into semantic selectors or bounded templates."""
         file, request = self._request()
         self._guard_navigation_allowed(request)
         step = request["step"] if request else self.state["exploration"]["step"]
@@ -348,7 +416,16 @@ class AgentTakeoverSession:
             raise RuntimeError(f"前台应用 {obs.package} 与目标 {package} 不一致")
         hints = (request or {}).get("hints", ())
         target = _resolve_tap_target(
-            obs, self.store.assets, point=point, node=node, ocr=ocr, region=region, offset=offset, hints=hints
+            obs,
+            self.store.assets,
+            run_dir=self.run_dir,
+            ref=ref,
+            point=point,
+            node=node,
+            ocr=ocr,
+            region=region,
+            offset=offset,
+            hints=hints,
         )
         action = {"type": "tap", "target": target}
         validate_recipe({"actions": [action], **({"transient": True} if transient else {"explore": True})})
@@ -366,6 +443,7 @@ class AgentTakeoverSession:
             }
             self.engine.save()
         scene_dir, screenshot = self._save_scene("tap-after", after)
+        som_path, som_controls = save_som_artifacts(Path(scene_dir), after, request=request, limit=24)
         self.engine.log("agent_session_tap", step=step, target_kind=target.get("kind"),
                         intent=intent[:80], transient=transient, goal_reached=goal_ok, steps=count)
         return {
@@ -379,11 +457,12 @@ class AgentTakeoverSession:
             "personal_screen": personal_screen(after),
             "scene": scene_dir,
             "screenshot": screenshot,
+            **({"annotated_screenshot": som_path} if som_path else {}),
             "revision": self.state.get("revision", 0),
             "page": {
                 "package": after.package,
                 "activity": after.activity,
-                "controls": _compact_controls(after, limit=24),
+                "controls": som_controls or _compact_controls(after, limit=24),
             },
             "next": (
                 "目标已达成！运行 finish() 或 geo-collect resume 验收并晋升 Playbook"
@@ -398,6 +477,7 @@ class AgentTakeoverSession:
         text: str | None = None,
         *,
         clear: bool = True,
+        ref: str | None = None,
         point=None,
         node: str | None = None,
     ) -> dict:
@@ -413,8 +493,8 @@ class AgentTakeoverSession:
             raise ValueError("禁止篡改原题：type_text 必须输入与任务完全一致的原题文本")
         require_unclaimed(self.state)
         obs = self._observe_in_package()
-        if point is not None or node is not None:
-            target = _resolve_tap_target(obs, self.store.assets, point=point, node=node)
+        if ref is not None or point is not None or node is not None:
+            target = _resolve_tap_target(obs, self.store.assets, run_dir=self.run_dir, ref=ref, point=point, node=node)
             logical_pt = locate(target, obs, self.store.assets)
             self.device.tap(logical_pt, expected_package=self.package)
             time.sleep(0.35)
@@ -431,6 +511,7 @@ class AgentTakeoverSession:
         matched = readback == expected
         goal_ok = self._evaluate_goal(self._step(), after)
         scene_dir, screenshot = self._save_scene("type-after", after)
+        som_path, som_controls = save_som_artifacts(Path(scene_dir), after, limit=24)
         self.engine.log("agent_session_type", characters=len(expected), readback_matched=matched, goal_reached=goal_ok)
         self.engine.save()
         return {
@@ -443,6 +524,8 @@ class AgentTakeoverSession:
             "send_lock": self._send_lock_info(),
             "scene": scene_dir,
             "screenshot": screenshot,
+            **({"annotated_screenshot": som_path} if som_path else {}),
+            "page": {"package": after.package, "activity": after.activity, "controls": som_controls},
             "revision": self.state.get("revision", 0),
         }
 
@@ -454,6 +537,7 @@ class AgentTakeoverSession:
         distance: float | None = None,
         start_point=None,
         end_point=None,
+        ref: str | None = None,
         node: str | None = None,
         ocr: str | None = None,
         region=None,
@@ -485,7 +569,9 @@ class AgentTakeoverSession:
             resolved_dir = direction
             resolved_dist = float(distance) if distance is not None else 0.37
         action: dict = {"type": "swipe", "direction": resolved_dir, "distance_fraction": resolved_dist}
-        if node or ocr:
+        if ref is not None:
+            action["target"] = _resolve_tap_target(obs, self.store.assets, run_dir=self.run_dir, ref=ref)
+        elif node or ocr:
             action["target"] = parse_target(node=node, ocr=ocr, region=region, offset=offset)
         validate_recipe({"actions": [action], **({"transient": True} if transient else {"explore": True})})
         after, count = self.engine.navigate_hop(step, package, action, obs, file, transient=transient)
@@ -501,6 +587,7 @@ class AgentTakeoverSession:
             }
             self.engine.save()
         scene_dir, screenshot = self._save_scene("swipe-after", after)
+        som_path, som_controls = save_som_artifacts(Path(scene_dir), after, request=request, limit=24)
         self.engine.log("agent_session_swipe", step=step, direction=resolved_dir,
                         distance=resolved_dist, transient=transient, goal_reached=goal_ok, steps=count)
         return {
@@ -512,6 +599,8 @@ class AgentTakeoverSession:
             "goal_reached": goal_ok,
             "scene": scene_dir,
             "screenshot": screenshot,
+            **({"annotated_screenshot": som_path} if som_path else {}),
+            "page": {"package": after.package, "activity": after.activity, "controls": som_controls},
             "revision": self.state.get("revision", 0),
         }
 
@@ -563,6 +652,7 @@ class AgentTakeoverSession:
             }
             self.engine.save()
         scene_dir, screenshot = self._save_scene("back-after", after)
+        som_path, som_controls = save_som_artifacts(Path(scene_dir), after, request=request, limit=24)
         self.engine.log("agent_session_press", step=step, key="back", transient=transient, goal_reached=goal_ok, steps=count)
         return {
             "tool": "press",
@@ -573,6 +663,8 @@ class AgentTakeoverSession:
             "goal_reached": goal_ok,
             "scene": scene_dir,
             "screenshot": screenshot,
+            **({"annotated_screenshot": som_path} if som_path else {}),
+            "page": {"package": after.package, "activity": after.activity, "controls": som_controls},
             "revision": self.state.get("revision", 0),
         }
 
@@ -580,6 +672,7 @@ class AgentTakeoverSession:
     def dispatch_send(
         self,
         *,
+        ref: str | None = None,
         point=None,
         node: str | None = None,
         ocr: str | None = None,
@@ -609,7 +702,16 @@ class AgentTakeoverSession:
         file, request = self._request()
         hints = (request or {}).get("hints", getattr(platform, "SEND_HINTS", ()))
         target = _resolve_tap_target(
-            obs, self.store.assets, point=point, node=node, ocr=ocr, region=region, offset=offset, hints=hints
+            obs,
+            self.store.assets,
+            run_dir=self.run_dir,
+            ref=ref,
+            point=point,
+            node=node,
+            ocr=ocr,
+            region=region,
+            offset=offset,
+            hints=hints,
         )
         logical_pt = locate(target, obs, self.store.assets)
         intervention(self.state)
@@ -744,9 +846,24 @@ class AgentTakeoverSession:
                 "entry": entry,
                 "index": index,
                 "boxes": normalized,
+                "frame_size": [fw, fh],
                 "source": self.source,
                 "verified_at": time.time(),
             }
+            pkg = self.package or str(request.get("package") or "")
+            if pkg:
+                self.state.setdefault("media_mask_candidates", {})[f"{pkg}:{entry}"] = {
+                    "package": pkg,
+                    "entry": entry,
+                    "boxes": normalized,
+                    "frame_size": [fw, fh],
+                    "context": {
+                        "package": pkg,
+                        "version": str(diagnostic.get("app_version") or ""),
+                        "logical_size": list(diagnostic.get("logical_size") or []),
+                    },
+                    "source": self.source,
+                }
             intervention(self.state)
             if file is not None:
                 req_data = read_json(file)

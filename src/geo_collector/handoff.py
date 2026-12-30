@@ -483,11 +483,17 @@ def build_handoff(run_directory, status=None, *, limit=24):
     fingerprint_data["task"] = {key: value for key, value in prompt["task"].items() if key != "repair_attempts"}
     fingerprint_data["anchors"] = [] if private else _failure_anchors(observation)
     fingerprint = hashlib.sha256(json.dumps(fingerprint_data, ensure_ascii=False, sort_keys=True).encode()).hexdigest()
+    som_path = None
+    if not private and screenshot is not None and candidates:
+        from .som import render_handoff_som
+        som_path = render_handoff_som(screenshot.parent, candidates, observation, png_bytes)
     return {"prompt": prompt, "targets": targets, "fingerprint": fingerprint,
             "request": str(Path(pending).resolve()) if pending else None,
             "request_sha256": request.get("sha256"), "resume_repeats": int(request.get("resume_repeats", 0)),
             "scene": str(scene) if scene else None,
-            "screenshot": str(screenshot) if screenshot else None, "sha256": digest,
+            "screenshot": str(screenshot) if screenshot else None,
+            **({"annotated_screenshot": som_path} if som_path else {}),
+            "sha256": digest,
             "task_key": f"{task.get('entry')}:{task.get('index')}", "run_directory": str(root)}
 
 
@@ -551,7 +557,9 @@ def handoff_summary(run_directory, *, limit=24, query=None):
               "repeat_count": repeat_count, "stop_blind_resume": repeat_count >= 2,
               "revision": state.get("revision", 0),
               "preview": "repair <request> --sha256 <sha256> --preview --strict [--candidate <id> --role <role> | --plan <file|json>]",
-              "screenshot": context["screenshot"], "scene": context["scene"]}
+              "screenshot": context["screenshot"],
+              **({"annotated_screenshot": context["annotated_screenshot"]} if context.get("annotated_screenshot") else {}),
+              "scene": context["scene"]}
     if repeat_count >= 2:
         result["warning"] = (
             f"同一现场已连续暂停 {repeat_count} 次，严禁继续盲目空转 resume。"

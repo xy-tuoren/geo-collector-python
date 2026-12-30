@@ -199,7 +199,8 @@ def parser():
     agent_sub = agent_cmd.add_subparsers(dest="agent_action", required=True)
     ag_obs = agent_sub.add_parser("observe", help="采集最新受守卫截图、交互控件物理坐标、发送锁与接缝诊断")
     ag_obs.add_argument("--no-ocr", action="store_true", help="跳过本地 OCR 加速观察")
-    ag_tap = agent_sub.add_parser("tap", help="点击（传物理坐标 --point 或 --node/--ocr，自动编译语义选择器或视觉模板并录制 Playbook）")
+    ag_tap = agent_sub.add_parser("tap", help="点击（支持 --ref 句柄、--point 物理坐标或 --node/--ocr，自动编译语义选择器或视觉模板并录制 Playbook）")
+    ag_tap.add_argument("--ref", help="最近一次 observe 输出的短句柄（如 e1 / o1 / ic1）")
     ag_tap.add_argument("--point", type=float, nargs=2, metavar=("X", "Y"))
     ag_tap.add_argument("--node", help="attr=value")
     ag_tap.add_argument("--ocr", help="OCR 正则")
@@ -210,6 +211,7 @@ def parser():
     ag_type = agent_sub.add_parser("type", help="输入当前题目原文并强制回读验证（受发送锁保护，禁止改题）")
     ag_type.add_argument("--text", default=None, help="可选；默认自动取本题原题（若传入必须与原题完全一致）")
     ag_type.add_argument("--no-clear", action="store_true", help="输入前不清空旧草稿")
+    ag_type.add_argument("--ref", help="输入前先点击聚焦输入框的句柄（如 e5）")
     ag_type.add_argument("--point", type=float, nargs=2, metavar=("X", "Y"), help="输入前先点击聚焦输入框的物理坐标")
     ag_type.add_argument("--node", help="输入前先点击聚焦输入框的节点 attr=value")
     ag_swipe = agent_sub.add_parser("swipe", help="受守卫滑动并记录 Playbook（支持 --direction/--distance 或 --from/--to 物理坐标）")
@@ -217,6 +219,7 @@ def parser():
     ag_swipe.add_argument("--distance", type=float)
     ag_swipe.add_argument("--from", dest="start_point", type=float, nargs=2, metavar=("X1", "Y1"))
     ag_swipe.add_argument("--to", dest="end_point", type=float, nargs=2, metavar=("X2", "Y2"))
+    ag_swipe.add_argument("--ref", help="滑动起点锚点句柄（如 e3）")
     ag_swipe.add_argument("--node", help="滑动起点锚点 attr=value")
     ag_swipe.add_argument("--ocr", help="滑动起点 OCR 正则")
     ag_swipe.add_argument("--region", type=float, nargs=4, metavar=("L", "T", "R", "B"))
@@ -228,6 +231,7 @@ def parser():
     ag_press.add_argument("--intent", default="")
     ag_press.add_argument("--transient", action="store_true")
     ag_send = agent_sub.add_parser("dispatch-send", help="唯一允许触发不可逆发送的工具：受硬件发送锁与完整原题回读双重保护")
+    ag_send.add_argument("--ref", help="发送/搜索按钮短句柄（如 e12 / ic1）")
     ag_send.add_argument("--point", type=float, nargs=2, metavar=("X", "Y"))
     ag_send.add_argument("--node", help="attr=value")
     ag_send.add_argument("--ocr", help="OCR 正则")
@@ -263,6 +267,12 @@ def parser():
     log_cmd.add_argument("--no-images", action="store_true", help="配合 --export 仅导出纯文本日志与 XML/JSON（不含 PNG 截图，体积更小）")
     stats = commands.add_parser("stats", help="按阶段统计耗时，按入口统计完成、接管和已验证规则复用")
     stats.add_argument("run_directory", type=Path)
+    report_cmd = commands.add_parser(
+        "report",
+        help="离线生成单文件交互式 HTML 可视化执行报告（含 KPI、接管 SoM 帧、接缝诊断与单题时间线；不连接手机）",
+    )
+    report_cmd.add_argument("run_directory", type=Path, nargs="?", default=None, help="批次或 fleet 目录；省略时自动取 captures/ 最新批次")
+    report_cmd.add_argument("-o", "--output", dest="report_output", type=Path, help="输出 HTML 路径（默认写入 <批次>/调试产物/report.html）")
     extract_cmd = commands.add_parser(
         "extract",
         help="离线从批次（或多机 fleet）已有 XML 与采集期 OCR 直出结构化正文、引用与药品卡（JSONL + CSV，零 API 成本）",
@@ -771,7 +781,12 @@ def execute(args):
         sub = getattr(args, "rule_action", None) or "list"
         if sub == "list":
             from .playbook import PlaybookStore
-            return {"rules": store.health(), "playbooks": PlaybookStore(root).health()}
+            pb_store = PlaybookStore(root)
+            return {
+                "rules": store.health(),
+                "playbooks": pb_store.health(),
+                "media_masks": pb_store.media_masks_health(),
+            }
         if sub == "export":
             pkgs = set(args.package) if args.package else None
             return store.export_bundle(args.bundle, include_lessons=not args.no_lessons, packages=pkgs)
@@ -860,6 +875,9 @@ def execute(args):
         from .log_summary import resolve_log_target
         target = resolve_log_target(args.run_directory)
         return extract_run(target, output_dir=args.extract_output, ocr_fallback=bool(args.ocr_fallback))
+    if args.command == "report":
+        from .report import generate_report
+        return generate_report(args.run_directory, output=args.report_output)
     if args.command == "feishu":
         from .feishu import (
             FeishuBitableClient,
@@ -1100,19 +1118,19 @@ def execute(args):
                     if act == "observe":
                         return session.observe(ocr=not args.no_ocr)
                     if act == "tap":
-                        return session.tap(point=args.point, node=args.node, ocr=args.ocr, region=args.region,
+                        return session.tap(ref=args.ref, point=args.point, node=args.node, ocr=args.ocr, region=args.region,
                                            offset=args.offset, intent=args.intent, transient=args.transient)
                     if act == "type":
-                        return session.type_text(text=args.text, clear=not args.no_clear, point=args.point, node=args.node)
+                        return session.type_text(text=args.text, clear=not args.no_clear, ref=args.ref, point=args.point, node=args.node)
                     if act == "swipe":
                         return session.swipe(direction=args.direction, distance=args.distance,
                                              start_point=args.start_point, end_point=args.end_point,
-                                             node=args.node, ocr=args.ocr, region=args.region, offset=args.offset,
+                                             ref=args.ref, node=args.node, ocr=args.ocr, region=args.region, offset=args.offset,
                                              intent=args.intent, transient=args.transient)
                     if act == "press":
                         return session.press(key=args.key, intent=args.intent, transient=args.transient)
                     if act == "dispatch-send":
-                        return session.dispatch_send(point=args.point, node=args.node, ocr=args.ocr,
+                        return session.dispatch_send(ref=args.ref, point=args.point, node=args.node, ocr=args.ocr,
                                                      region=args.region, offset=args.offset)
                     if act == "capture-scroll":
                         return session.capture_scroll(kind=args.kind, media_boxes=args.media_boxes)

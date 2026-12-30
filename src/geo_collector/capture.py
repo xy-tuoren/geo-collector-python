@@ -2194,52 +2194,113 @@ class AnswerCapture:
                                             frame_info, after, distance, dyn_regions, media_regions=med_regions,
                                             media_space=media_space if extra_media_masks else "current")
                 except CaptureError as seam_err:
-                    if (distance is None or not isinstance(seam_err, SeamError)
+                    # 0-token reuse of previously accepted dynamic-media column masks when deterministic
+                    # diagnosis confirms localized dynamic media (outside_diff_mean <= 0.5).
+                    auto_media_seam = None
+                    if (isinstance(seam_err, SeamError)
+                            and seam_err.code == "weak_bands"
+                            and seam_err.details.get("suspected_dynamic_media")
+                            and seam_err.details.get("diff_bbox")
+                            and hasattr(self.engine, "store")):
+                        from .playbook import PlaybookStore
+                        fw_cur, fh_cur = image_size(frame)
+                        diff_bbox = [int(v) for v in seam_err.details["diff_bbox"]]
+                        entry_name = str(self.engine.state.get("entry") or "")
+                        pb_store = PlaybookStore(self.engine.store.root)
+                        matched_mask = pb_store.match_media_mask(
+                            self.package, entry_name, diff_bbox, (fw_cur, fh_cur), after
+                        )
+                        if matched_mask is not None:
+                            try:
+                                cand_seam = match_overlap(
+                                    frames[-1],
+                                    frame,
+                                    expected_shift=distance,
+                                    dynamic_regions=dyn_regions or None,
+                                    media_regions=[diff_bbox],
+                                )
+                            except CaptureError as mask_err:
+                                pb_store.record_media_mask_outcome(
+                                    self.package, entry_name, matched_mask["id"], after,
+                                    success=False, reason=str(mask_err),
+                                )
+                            else:
+                                if cand_seam.get("verified") and cand_seam.get("shift", -1) >= 0 and fh_cur > cand_seam.get("overlap", fh_cur):
+                                    auto_media_seam = cand_seam
+                                    raw_media_masks = {
+                                        "entry": entry_name,
+                                        "index": self.engine.state.get("index"),
+                                        "boxes": [diff_bbox],
+                                        "frame_size": [fw_cur, fh_cur],
+                                        "space": "current",
+                                        "source": "playbook_media_mask",
+                                        "mask_id": matched_mask["id"],
+                                    }
+                                    extra_media_masks = [diff_bbox]
+                                    self.engine.state["capture_media_masks"] = raw_media_masks
+                                    self.engine.state.setdefault("media_mask_uses", {})[
+                                        f"{self.package}:{entry_name}:{matched_mask['id']}"
+                                    ] = {
+                                        "package": self.package,
+                                        "entry": entry_name,
+                                        "mask_id": matched_mask["id"],
+                                        "context": self.engine._context(after),
+                                    }
+                                    self.engine.log(
+                                        "learned_media_mask_reused",
+                                        mask_id=matched_mask["id"],
+                                        media_regions=[diff_bbox],
+                                        seam=cand_seam,
+                                    )
+                    if auto_media_seam is not None:
+                        seam = auto_media_seam
+                    elif (distance is None or not isinstance(seam_err, SeamError)
                             or seam_err.code != "weak_bands"
                             or seam_err.details.get("suspected_dynamic_media")):
                         raise
-                    # Swipe inertia overshoot or landing on a low-texture margin: gently backtrack
-                    # into the overlap zone and verify strict original-pixel seam before giving up.
-                    recovered = None
-                    returned_to_prev = False
-                    for back_step in range(1, 3):
-                        self._swipe("up", .20, alternate=back_step % 2 == 1, duration=.48)
-                        cand_obs = self._settled()
-                        cand_bounds, cand_info = capture_viewport(cand_obs, self.viewport)
-                        cand_frame = crop(cand_obs.png, cand_bounds)
-                        if stable(frames[-1], cand_frame):
-                            returned_to_prev = True
-                            break
-                        cand_dyn = _dyn_regions(cand_obs, cand_bounds)
-                        cand_med = _med_regions(cand_obs, cand_bounds)
-                        try:
-                            cand_seam = _match_body(frames[-1], cand_frame, dyn=cand_dyn, med=cand_med)
-                        except CaptureError:
-                            continue
-                        if cand_seam["verified"] and cand_seam["shift"] > 0 and image_size(cand_frame)[1] > cand_seam["overlap"]:
-                            recovered = (cand_obs, cand_bounds, cand_info, cand_frame, cand_seam, back_step)
-                            break
-                    if recovered is None and returned_to_prev:
-                        # Re-step gently downward with conservative stride to avoid repeating overshoot.
-                        self._swipe("down", .26, alternate=True, duration=.50)
-                        cand_obs = self._settled()
-                        cand_bounds, cand_info = capture_viewport(cand_obs, self.viewport)
-                        cand_frame = crop(cand_obs.png, cand_bounds)
-                        cand_dyn = _dyn_regions(cand_obs, cand_bounds)
-                        cand_med = _med_regions(cand_obs, cand_bounds)
-                        try:
-                            cand_seam = _match_body(frames[-1], cand_frame, dyn=cand_dyn, med=cand_med)
-                        except CaptureError:
-                            cand_seam = None
-                        if cand_seam and cand_seam["verified"] and cand_seam["shift"] > 0 and image_size(cand_frame)[1] > cand_seam["overlap"]:
-                            recovered = (cand_obs, cand_bounds, cand_info, cand_frame, cand_seam, 3)
-                    if recovered is None:
-                        raise
-                    after, after_bounds, frame_info, frame, seam, back_step = recovered
-                    observed_at = self._save("seam-backtrack", after)
-                    conservative_body = True
-                    self.engine.log("body_seam_backtrack_recovered", frame=len(frames) + 1,
-                                    backtrack_steps=back_step, seam=seam, conservative_scroll=True)
+                    else:
+                        # Swipe inertia overshoot or landing on a low-texture margin: gently backtrack
+                        # into the overlap zone and verify strict original-pixel seam before giving up.
+                        recovered = None
+                        returned_to_prev = False
+                        for back_step in range(1, 3):
+                            self._swipe("up", .20, alternate=back_step % 2 == 1, duration=.48)
+                            cand_obs = self._settled()
+                            cand_bounds, cand_info = capture_viewport(cand_obs, self.viewport)
+                            cand_frame = crop(cand_obs.png, cand_bounds)
+                            if stable(frames[-1], cand_frame):
+                                returned_to_prev = True
+                                break
+                            cand_dyn = _dyn_regions(cand_obs, cand_bounds)
+                            cand_med = _med_regions(cand_obs, cand_bounds)
+                            try:
+                                cand_seam = _match_body(frames[-1], cand_frame, dyn=cand_dyn, med=cand_med)
+                            except CaptureError:
+                                continue
+                            if cand_seam["verified"] and cand_seam["shift"] > 0 and image_size(cand_frame)[1] > cand_seam["overlap"]:
+                                recovered = (cand_obs, cand_bounds, cand_info, cand_frame, cand_seam, back_step)
+                                break
+                        if recovered is None and returned_to_prev:
+                            # Re-step gently downward with conservative stride to avoid repeating overshoot.
+                            self._swipe("down", .26, alternate=True, duration=.50)
+                            cand_obs = self._settled()
+                            cand_bounds, cand_info = capture_viewport(cand_obs, self.viewport)
+                            cand_frame = crop(cand_obs.png, cand_bounds)
+                            cand_dyn = _dyn_regions(cand_obs, cand_bounds)
+                            cand_med = _med_regions(cand_obs, cand_bounds)
+                            try:
+                                cand_seam = _match_body(frames[-1], cand_frame, dyn=cand_dyn, med=cand_med)
+                            except CaptureError:
+                                cand_seam = None
+                            if cand_seam and cand_seam["verified"] and cand_seam["shift"] > 0 and image_size(cand_frame)[1] > cand_seam["overlap"]:
+                                recovered = (cand_obs, cand_bounds, cand_info, cand_frame, cand_seam, 3)
+                        if recovered is None:
+                            raise
+                        after, after_bounds, frame_info, frame, seam, back_step = recovered
+                        observed_at = self._save("seam-backtrack", after)
+                        conservative_body = True
+                        self.engine.log("body_seam_backtrack_recovered", frame=len(frames) + 1,
+                                        backtrack_steps=back_step, seam=seam, conservative_scroll=True)
             if not seam["verified"] or seam["shift"] < 0 or image_size(frame)[1] <= seam["overlap"]:
                 raise CaptureError("正文接缝未证明连续新增内容")
             frames.append(frame)
