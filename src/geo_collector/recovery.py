@@ -1813,11 +1813,17 @@ class StepEngine:
                                 if risk == "toggle" and current is not None:
                                     # The body can finish loading between selection and preflight.
                                     # Recheck the same control, then persist the frame we will act on.
+                                    relocated = locate(action["target"], current, self.store.assets)
+                                    ocr_jitter_ok = (
+                                        action.get("target", {}).get("kind") == "ocr"
+                                        and abs(relocated[0] - point[0]) <= 6.0
+                                        and abs(relocated[1] - point[1]) <= 6.0
+                                    )
                                     if (self._context(current) != self._context(observation)
                                             or current.physical_size != observation.physical_size
-                                            or locate(action["target"], current, self.store.assets) != point):
+                                            or (relocated != point and not ocr_jitter_ok)):
                                         raise LocateError("点击前控件或窗口已变化")
-                                    guard_navigation(action, point, current, self.state, exploration=source != "builtin")
+                                    guard_navigation(action, relocated, current, self.state, exploration=source != "builtin")
                                     action_before = current
                             if risk == "toggle":
                                 inflight_info.update(before=time.time(), activity=action_before.activity,
@@ -1936,6 +1942,8 @@ class StepEngine:
                 if (source in {"saved", "playbook", "candidate", "builtin"} and auto_attempts < max_auto_attempts
                         and risk != "send" and observation.package == package
                         and not self.state.get("inflight") and not self.state.get("exploration")):
+                    if not action_dispatched and source == "builtin" and "控件或窗口已变化" in str(error):
+                        tried = {tok for tok in tried if tok[0] != "builtin"}
                     recipe, source, learned, request_file = pick_candidate(observation)
                 else:
                     recipe = None

@@ -34,8 +34,14 @@ NON_MONOGRAPH_HEADER_ITEM = re.compile(
     r"(" + NUMBER + r")(?:篇|份|条|部|本|项)(?!药品说明书?|说明书)(?:医学文献|临床文献|文献|医学资料|临床指南|指南|专家共识)"
 )
 NUMBERED_CITATION_ROW = re.compile(r"^\s*(\d{1,2})\s*[.、．]\s*(.+)$")
-MONOGRAPH_ROW_PATTERN = re.compile(r"(?:_|__|\s)?药品说明书?(?:\s|$)|药监局$")
-MONOGRAPH_TAG_PATTERN = re.compile(r"^(?:药监局|药品说明书?)$")
+_BARE_CITATION_NUM_ROW = re.compile(r"^\s*(\d{1,2})\s*[.、．]\s*$")
+MONOGRAPH_ROW_PATTERN = re.compile(
+    r"(?:_|__|\s)?药品说明(?:书)?(?:\s*药监局)?(?:\s*[.…>›»]*)$"
+    r"|(?:_|__)药品说[.…]+$"
+    r"|(?:_|__)说明书(?:\s*药监局)?(?:\s*[.…>›»]*)$"
+    r"|药监局(?:\s*[.…>›»]*)$"
+)
+MONOGRAPH_TAG_PATTERN = re.compile(r"^(?:药监局|药品说明书?)(?:\s*[.…>›»]*)$")
 CITATION_DETAIL_LOADING = re.compile(r"加载中|正在加载")
 CITATION_DETAIL_ERROR = re.compile(r"加载失败|网络异常|网络错误|重新加载|页面无法访问|内容加载失败")
 CITATION_DETAIL_CUES = re.compile(r"医学文献|临床文献|临床指南|专家共识|医学资料|发布期刊|发布时间|内容摘要|查看资料原文|文献详情|期刊|摘要|上传")
@@ -726,7 +732,7 @@ def _literature_count(text):
     return sum(_parse_zh_number(raw) for raw in NON_MONOGRAPH_HEADER_ITEM.findall(compact))
 
 
-def _is_monograph_row(line, all_lines, width):
+def _is_monograph_row(line, all_lines, width, *, next_row_y=None):
     match = NUMBERED_CITATION_ROW.match(_label(line))
     title = match.group(2).strip() if match else _label(line)
     if MONOGRAPH_ROW_PATTERN.search(title):
@@ -734,23 +740,80 @@ def _is_monograph_row(line, all_lines, width):
     box = line["bounds"]
     row_h = max(box[3] - box[1], 1)
     row_cy = (box[1] + box[3]) / 2
+    wrap_limit = box[3] + row_h * 1.9
+    if next_row_y is not None:
+        wrap_limit = min(wrap_limit, next_row_y - 2)
     for other in all_lines:
         if other is line:
             continue
-        obox = other["bounds"]
-        if obox[0] < box[2] - width * .03:
+        other_text = _label(other).strip()
+        if not other_text:
             continue
+        obox = other["bounds"]
         other_h = max(obox[3] - obox[1], 1)
         other_cy = (obox[1] + obox[3]) / 2
-        if abs(other_cy - row_cy) <= max(row_h, other_h) * .85 and MONOGRAPH_TAG_PATTERN.fullmatch(_label(other).strip()):
-            return True
+        if obox[0] >= box[2] - width * .03 and abs(other_cy - row_cy) <= max(row_h, other_h) * .85:
+            if MONOGRAPH_TAG_PATTERN.fullmatch(other_text) or MONOGRAPH_ROW_PATTERN.search(other_text):
+                return True
+        if (box[3] - row_h * .25 <= other_cy <= wrap_limit
+                and obox[0] >= box[0] - width * .04
+                and not NUMBERED_CITATION_ROW.match(other_text)
+                and not _BARE_CITATION_NUM_ROW.match(other_text)):
+            if MONOGRAPH_TAG_PATTERN.fullmatch(other_text) or MONOGRAPH_ROW_PATTERN.search(other_text):
+                return True
     return False
+
+
+def _merge_split_citation_numbers(lines, width):
+    """Rejoin bare numbered prefixes (e.g. '14.') split horizontally from their title text."""
+    merged = []
+    consumed = set()
+    for idx, line in enumerate(lines):
+        if idx in consumed:
+            continue
+        bare = _BARE_CITATION_NUM_ROW.match(_label(line))
+        if not bare:
+            merged.append(line)
+            continue
+        box = line["bounds"]
+        row_h = max(box[3] - box[1], 1)
+        row_cy = (box[1] + box[3]) / 2
+        siblings = []
+        for j, other in enumerate(lines):
+            if j == idx or j in consumed:
+                continue
+            obox = other["bounds"]
+            other_h = max(obox[3] - obox[1], 1)
+            other_cy = (obox[1] + obox[3]) / 2
+            if (obox[0] >= box[2] - width * .02
+                    and abs(other_cy - row_cy) <= max(row_h, other_h) * .65):
+                siblings.append((j, other))
+        if not siblings:
+            merged.append(line)
+            continue
+        siblings.sort(key=lambda pair: pair[1]["bounds"][0])
+        for j, _ in siblings:
+            consumed.add(j)
+        all_boxes = [box, *(s["bounds"] for _, s in siblings)]
+        joined_title = " ".join(_label(s) for _, s in siblings if _label(s)).strip()
+        merged.append({
+            **line,
+            "text": f"{bare.group(1)}. {joined_title}",
+            "bounds": (
+                min(b[0] for b in all_boxes),
+                min(b[1] for b in all_boxes),
+                max(b[2] for b in all_boxes),
+                max(b[3] for b in all_boxes),
+            ),
+        })
+    return merged
 
 
 def citation_detail_rows(observation, viewport, header=None, *, min_index=1, max_total=None):
     """Parse sequential expanded citation rows and separate literature from drug monographs."""
-    lines = sorted(_ocr(observation), key=lambda item: (item["bounds"][1], item["bounds"][0]))
     width, height = observation.physical_size
+    raw_lines = sorted(_ocr(observation), key=lambda item: (item["bounds"][1], item["bounds"][0]))
+    lines = _merge_split_citation_numbers(raw_lines, width)
     try:
         safe_viewport, _ = capture_viewport(observation, viewport)
         safe_bottom = safe_viewport[3]
@@ -764,7 +827,8 @@ def citation_detail_rows(observation, viewport, header=None, *, min_index=1, max
         search_top = viewport[1]
         anchor_x = None
         start_num = min_index
-    rows, prev_num, prev_bottom = [], None, None
+    matched = []
+    prev_num, prev_bottom = None, None
     for line in lines:
         box = line["bounds"]
         if box[1] < search_top or box[3] > viewport[3]:
@@ -785,9 +849,24 @@ def citation_detail_rows(observation, viewport, header=None, *, min_index=1, max
                 continue
             anchor_x = box[0] if anchor_x is None else anchor_x
         else:
-            if num != prev_num + 1 or box[1] - prev_bottom > height * .075:
+            gap = box[1] - prev_bottom
+            step = num - prev_num
+            # Allow wrapped 2-3 line titles (<= 0.14*H) and a single OCR-missed
+            # row index (step == 2 within 0.20*H) without dropping the tail of a long list.
+            if step == 1:
+                if gap > height * .14:
+                    break
+            elif step == 2 and gap <= height * .20 and (max_total is None or num <= max_total):
+                pass
+            else:
                 break
-        monograph = _is_monograph_row(line, lines, width)
+        matched.append((num, title, line))
+        prev_num, prev_bottom = num, box[3]
+    rows = []
+    for idx, (num, title, line) in enumerate(matched):
+        box = line["bounds"]
+        next_row_y = matched[idx + 1][2]["bounds"][1] if idx + 1 < len(matched) else None
+        monograph = _is_monograph_row(line, raw_lines, width, next_row_y=next_row_y)
         safe = box[1] >= viewport[1] + height * .005 and box[3] <= safe_bottom
         rows.append({
             "index": num,
@@ -797,7 +876,6 @@ def citation_detail_rows(observation, viewport, header=None, *, min_index=1, max
             "is_monograph": monograph,
             "safe": safe,
         })
-        prev_num, prev_bottom = num, box[3]
     return {
         "rows": rows,
         "literature": [row for row in rows if not row["is_monograph"]],
@@ -1057,8 +1135,8 @@ def product_state(observation, viewport, pending=False, image_evidence=False, te
                     widest = max(r[2] - r[0] for r in stacked)
                     rightmost = max(r[2] for r in stacked)
                     if (max(lefts) - min(lefts) <= pw * .025
-                            and widest >= pw * .48
-                            and rightmost >= cta[0] - pw * .15):
+                            and widest >= pw * .18
+                            and rightmost >= pw * .28):
                         compact_text_card = True
         text_only = not image_boxes and (text_only_evidence or (len(aligned) >= 2 and full_width_name) or compact_text_card)
         card_anchors = purchases or [

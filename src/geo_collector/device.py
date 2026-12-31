@@ -345,6 +345,26 @@ def _is_transient_transport_error(exc: BaseException) -> bool:
     return False
 
 
+_ADB_IME_TOKENS = ("AdbKeyboard", "FastInputIME")
+_REBINDABLE_IME_BROADCASTS = ("ADB_KEYBOARD_CLEAR_TEXT", "ADB_KEYBOARD_INPUT_TEXT")
+
+
+def _is_adb_ime(ime: str | None) -> bool:
+    text = str(ime or "")
+    return any(token in text for token in _ADB_IME_TOKENS)
+
+
+def _is_unbound_ime_error(exc: BaseException) -> bool:
+    """True only when AdbKeyboard failed to receive a broadcast before text was entered."""
+    cls = type(exc).__name__
+    msg = str(exc)
+    if cls == "InputIMEError":
+        return True
+    if any(token in msg for token in _REBINDABLE_IME_BROADCASTS):
+        return True
+    return cls == "AdbBroadcastError" and "ADB_KEYBOARD_HIDE" not in msg
+
+
 class Device:
     def __init__(self, serial=None, adb=None):
         self.adb = _resolve_adb(adb)
@@ -805,6 +825,43 @@ class Device:
         except Exception as error:
             raise DeviceError(f"输入结果待回读，不自动重复输入（{type(error).__name__}）。") from error
 
+    def _pick_system_ime(self, preferred: str | None = None) -> str | None:
+        if preferred and not _is_adb_ime(preferred):
+            return preferred
+        for args in (("ime", "list", "-s"), ("ime", "list", "-s", "-a")):
+            try:
+                output = self._shell(*args, retry=False)
+            except Exception:
+                continue
+            for line in str(output or "").splitlines():
+                candidate = line.strip()
+                if candidate and "/" in candidate and not _is_adb_ime(candidate):
+                    return candidate
+        return None
+
+    def _rebind_input_ime(self, fallback_ime: str | None = None) -> None:
+        """Force Android's InputMethodManagerService to re-bind AdbKeyboard.
+
+        On MIUI/HyperOS, killing AdbKeyboard leaves default_input_method set to
+        AdbKeyboard while mBoundToMethod=false. uiautomator2.set_input_ime(True)
+        returns early when current_ime() already matches, so switching away to a
+        real system IME (or disabling AdbKeyboard) first forces a fresh bind.
+        """
+        other = self._pick_system_ime(fallback_ime)
+        try:
+            if other:
+                self._shell("ime", "set", other, retry=False)
+            else:
+                self._device.set_input_ime(False)
+        except Exception:
+            try:
+                self._device.set_input_ime(False)
+            except Exception:
+                pass
+        time.sleep(0.25)
+        self._device.set_input_ime(True)
+        time.sleep(0.25)
+
     def input_text(self, text, expected_package, clear=True, *, prefer_accessibility=False):
         if not isinstance(text, str) or not text or not isinstance(clear, bool):
             raise DeviceError("输入文本不能为空，clear必须是布尔值。")
@@ -838,19 +895,32 @@ class Device:
             except Exception:
                 pass
         original_ime = self._device.current_ime()
+        stuck_on_adb_ime = _is_adb_ime(original_ime)
+        restore_ime = original_ime if not stuck_on_adb_ime else (self._pick_system_ime() or original_ime)
         primary_error = None
         try:
-            self._device.set_input_ime(True)
-            if self.foreground()[0] != expected_package:
-                raise DeviceError("输入法准备后前台应用发生变化，未输入文本。")
-            self._device.send_keys(text, clear=clear)
+            for attempt in range(4):
+                if attempt == 0 and not stuck_on_adb_ime:
+                    self._device.set_input_ime(True)
+                else:
+                    self._rebind_input_ime(restore_ime)
+                if self.foreground()[0] != expected_package:
+                    raise DeviceError("输入法准备后前台应用发生变化，未输入文本。")
+                try:
+                    self._device.send_keys(text, clear=clear)
+                    break
+                except Exception as exc:
+                    if attempt < 3 and _is_unbound_ime_error(exc):
+                        continue
+                    raise
         except Exception as exc:
             primary_error = exc
             raise
         finally:
             try:
-                if original_ime and self._device.current_ime() != original_ime:
-                    self._shell("ime", "set", original_ime, retry=False)
+                target_ime = restore_ime if (restore_ime and not _is_adb_ime(restore_ime)) else original_ime
+                if target_ime and self._device.current_ime() != target_ime:
+                    self._shell("ime", "set", target_ime, retry=False)
             except Exception as exc:
                 if primary_error:
                     primary_error.add_note("恢复原输入法失败；输入操作没有重放。")
@@ -875,19 +945,32 @@ class Device:
         except Exception:
             pass
         original_ime = self._device.current_ime()
+        stuck_on_adb_ime = _is_adb_ime(original_ime)
+        restore_ime = original_ime if not stuck_on_adb_ime else (self._pick_system_ime() or original_ime)
         primary_error = None
         try:
-            self._device.set_input_ime(True)
-            if self.foreground()[0] != expected_package:
-                raise DeviceError("清空文本准备后前台应用发生变化，未清空。")
-            self._device.clear_text()
+            for attempt in range(4):
+                if attempt == 0 and not stuck_on_adb_ime:
+                    self._device.set_input_ime(True)
+                else:
+                    self._rebind_input_ime(restore_ime)
+                if self.foreground()[0] != expected_package:
+                    raise DeviceError("清空文本准备后前台应用发生变化，未清空。")
+                try:
+                    self._device.clear_text()
+                    break
+                except Exception as exc:
+                    if attempt < 3 and _is_unbound_ime_error(exc):
+                        continue
+                    raise
         except Exception as exc:
             primary_error = exc
             raise
         finally:
             try:
-                if original_ime and self._device.current_ime() != original_ime:
-                    self._shell("ime", "set", original_ime, retry=False)
+                target_ime = restore_ime if (restore_ime and not _is_adb_ime(restore_ime)) else original_ime
+                if target_ime and self._device.current_ime() != target_ime:
+                    self._shell("ime", "set", target_ime, retry=False)
             except Exception as exc:
                 if primary_error:
                     primary_error.add_note("恢复原输入法失败；清空操作没有重放。")

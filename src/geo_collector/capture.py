@@ -1218,9 +1218,9 @@ class AnswerCapture:
 
     def _safe_leave_citation_detail(self, detail_obs):
         try:
-            self._return_from_citation_detail(detail_obs)
+            return self._return_from_citation_detail(detail_obs)
         except Exception:
-            pass
+            return None
 
     def _citation_probe(self, observed_at, interval):
         # Space the samples from the observation, including time spent on OCR.
@@ -1239,12 +1239,43 @@ class AnswerCapture:
                 pass
         return self.device.screenshot()
 
-    def _wait_citation_detail(self, source_obs, row, tap_point):
+    def _citation_tap_points(self, current, row):
+        """Return ordered logical tap points across a citation title, avoiding lower-center floating overlays."""
+        box = row["bounds"]
+        pw, ph = current.physical_size
+        bw = max(box[2] - box[0], 1)
+        cy = (box[1] + box[3]) / 2
+        lower_third = box[3] >= self.viewport[1] + (self.viewport[3] - self.viewport[1]) * .65
+        avoid_lo, avoid_hi = pw * .44, pw * .56
+
+        def _dodge_center(x):
+            x = max(box[0] + min(bw * .12, 24), min(box[2] - min(bw * .08, 16), x))
+            if lower_third and avoid_lo <= x <= avoid_hi:
+                if box[0] + bw * .15 < avoid_lo:
+                    return max(box[0] + bw * .15, avoid_lo - pw * .03)
+                if box[2] > avoid_hi + pw * .04:
+                    return min(box[2] - pw * .02, avoid_hi + pw * .04)
+            return x
+
+        raw_xs = [
+            _dodge_center(box[0] + min(bw * .35, pw * .35)),
+            _dodge_center(box[0] + min(bw * .68, pw * .72)),
+            _dodge_center(box[0] + min(bw * .20, pw * .22)),
+        ]
+        px_points = []
+        for x in raw_xs:
+            if not any(abs(x - prev_x) < max(24.0, pw * .04) for prev_x, _ in px_points):
+                px_points.append((x, cy))
+        return [physical_to_logical(pt, current.physical_size, current.logical_size) for pt in px_points]
+
+    def _wait_citation_detail(self, source_obs, row, tap_point, retry_points=None):
         timeout = self.settle_seconds if self.settle_seconds < 5.0 else max(self.settle_seconds, 18.0)
         started = self._clock()
         deadline = started + timeout
-        retry_after = min(3.0, timeout * .35)
-        retried_tap = False
+        retry_interval = min(2.8, timeout * .30)
+        points = list(retry_points) if retry_points else [tap_point]
+        retry_index = 0
+        last_tap_at = started
         entered_detail = False
         last_obs = source_obs
         while self._clock() < deadline:
@@ -1259,9 +1290,12 @@ class AnswerCapture:
                 raise CaptureError(f"点击参考文献第{row['index']}篇后窗口尺寸变化，停止采集")
             still_chat = obs.activity == source_obs.activity and answer_page_ready(obs)
             if still_chat:
-                if not retried_tap and self._clock() - started >= retry_after and stable(source_obs.png, obs.png, bounds=self.viewport):
-                    self.device.tap(tap_point, expected_package=self.package)
-                    retried_tap = True
+                if (retry_index < len(points)
+                        and self._clock() - last_tap_at >= retry_interval
+                        and stable(source_obs.png, obs.png, bounds=self.viewport)):
+                    self.device.tap(points[retry_index], expected_package=self.package)
+                    retry_index += 1
+                    last_tap_at = self._clock()
                 self._sleep(.3)
                 continue
             entered_detail = True
@@ -1288,9 +1322,10 @@ class AnswerCapture:
                 continue
             self._sleep(.3)
         self._save(f"citation-detail-{row['index']:02d}-timeout", last_obs)
+        returned_obs = None
         if entered_detail:
-            self._safe_leave_citation_detail(last_obs)
-        self._last = last_obs
+            returned_obs = self._safe_leave_citation_detail(last_obs)
+        self._last = returned_obs if returned_obs is not None else last_obs
         if not entered_detail:
             raise CaptureError(f"点击参考文献第{row['index']}篇后未能进入详情页")
         raise CaptureError(f"参考文献第{row['index']}篇详情页超时未完成加载或标题不匹配")
@@ -1368,13 +1403,32 @@ class AnswerCapture:
         return previous, current
 
 
+    def _detail_back_button_point(self, obs):
+        lw, lh = obs.logical_size
+        back_re = re.compile(r"^(?:返回|关闭|back|close)$", re.I)
+        for node in obs.nodes:
+            if node.get("package") not in ("", self.package):
+                continue
+            if not node.get("clickable"):
+                continue
+            b = node.get("bounds")
+            if not isinstance(b, (list, tuple)) or len(b) != 4:
+                continue
+            if b[0] < 0 or b[1] < 0 or b[2] > lw * .25 or b[3] > lh * .14 or b[2] <= b[0] or b[3] <= b[1]:
+                continue
+            label = str(node.get("description") or node.get("text") or "").strip()
+            if label and back_re.fullmatch(label):
+                return ((b[0] + b[2]) / 2, (b[1] + b[3]) / 2)
+        return None
+
     def _return_from_citation_detail(self, detail_obs):
         timeout = max(self.settle_seconds, 1.0)
         started = self._clock()
         deadline = started + timeout
         retry_after = min(3.0, timeout * .35)
         self.device.press("back", expected_package=self.package)
-        retried_back = False
+        retry_count = 0
+        last_back_at = started
         first_poll = True
         while self._clock() < deadline:
             self._sleep(.45 if first_poll else .3)
@@ -1388,9 +1442,14 @@ class AnswerCapture:
             if (tuple(obs.logical_size), tuple(obs.physical_size)) != self.geometry:
                 raise CaptureError("从参考文献详情返回后窗口尺寸发生变化")
             if obs.activity == detail_obs.activity and stable(detail_obs.png, obs.png, bounds=self.viewport):
-                if not retried_back and self._clock() - started >= retry_after:
-                    self.device.press("back", expected_package=self.package)
-                    retried_back = True
+                if retry_count < 2 and self._clock() - last_back_at >= retry_after:
+                    back_btn = self._detail_back_button_point(obs) if retry_count == 0 else None
+                    if back_btn is not None:
+                        self.device.tap(back_btn, expected_package=self.package)
+                    else:
+                        self.device.press("back", expected_package=self.package)
+                    retry_count += 1
+                    last_back_at = self._clock()
                 continue
             self.device.recognize(obs)
             if hasattr(self.engine, "decorate"):
@@ -1409,9 +1468,10 @@ class AnswerCapture:
                     except Exception:
                         pass
                 return self._settled(obs)
-            if not retried_back and self._clock() - started >= retry_after:
+            if retry_count < 2 and self._clock() - last_back_at >= retry_after:
                 self.device.press("back", expected_package=self.package)
-                retried_back = True
+                retry_count += 1
+                last_back_at = self._clock()
         raise CaptureError("查看参考文献详情后未能返回原回答页")
 
     def _capture_citation_details(self, current, question, citations):
@@ -1469,8 +1529,10 @@ class AnswerCapture:
         seen_monographs = {row["index"] for row in parsed["monographs"]}
         max_seen_index = parsed["max_index"]
         scrolled = False
+        scroll_steps = 0
+        max_scrolls = min(20, max(10, (total_refs or expected_lit or 6) + 4))
 
-        for _ in range(7):
+        for _ in range(max_scrolls):
             while True:
                 live_citations = citation_state(current, self.viewport, canonical)
                 header = live_citations["header"] if live_citations.get("present") else None
@@ -1485,12 +1547,30 @@ class AnswerCapture:
                 if not pending_rows or not pending_rows[0]["safe"]:
                     break
                 row = pending_rows[0]
-                box = row["bounds"]
-                tap_px = (box[0] + min((box[2] - box[0]) * .35, current.physical_size[0] * .35), (box[1] + box[3]) / 2)
-                tap_logical = physical_to_logical(tap_px, current.physical_size, current.logical_size)
-                self.engine.log("citation_detail_open", index=row["index"], title=row["title"])
-                self.device.tap(tap_logical, expected_package=self.package)
-                detail_obs = self._wait_citation_detail(current, row, tap_logical)
+                tap_points = self._citation_tap_points(current, row)
+                tap_logical = tap_points[0]
+                retry_points = tap_points[1:] or [tap_logical]
+                detail_obs = None
+                for open_attempt in range(2):
+                    self.engine.log("citation_detail_open", index=row["index"], title=row["title"],
+                                    attempt=open_attempt + 1)
+                    self.device.tap(tap_logical, expected_package=self.package)
+                    try:
+                        detail_obs = self._wait_citation_detail(current, row, tap_logical, retry_points=retry_points)
+                        break
+                    except CaptureError as open_err:
+                        # Transient WebView/Bullet spinner hang: if _safe_leave_citation_detail
+                        # cleanly returned to the chat page, retry opening this citation once.
+                        if (open_attempt == 0
+                                and "详情页超时未完成加载" in str(open_err)
+                                and self._last is not None
+                                and self._last.package == self.package
+                                and self._last.activity == current.activity
+                                and answer_page_ready(self._last)):
+                            current = self._refresh_answer_viewport(self._last)
+                            self.engine.log("citation_detail_retry_after_timeout", index=row["index"], title=row["title"])
+                            continue
+                        raise
                 obs_dir = self._save(f"citation-detail-{row['index']:02d}", detail_obs)
                 bottom_obs, end_obs = self._scroll_citation_detail_to_bottom(current, detail_obs, row)
                 bottom_obs_dir = (
@@ -1528,6 +1608,7 @@ class AnswerCapture:
                 break
             current = after
             scrolled = True
+            scroll_steps += 1
 
         items = [captured_by_index[idx] for idx in sorted(captured_by_index)]
         if expected_lit is not None and expected_lit > 0 and len(items) < expected_lit:
@@ -1536,7 +1617,7 @@ class AnswerCapture:
             raise CaptureError("已展开引用但未能识别或采集文献详情截图")
 
         if scrolled:
-            for step in range(8):
+            for step in range(max(10, scroll_steps + 4)):
                 if direct_question_bubble(current, question, self.viewport):
                     break
                 self._swipe("up", .35, step > 0)
@@ -2198,7 +2279,7 @@ class AnswerCapture:
                     # diagnosis confirms localized dynamic media (outside_diff_mean <= 0.5).
                     auto_media_seam = None
                     if (isinstance(seam_err, SeamError)
-                            and seam_err.code == "weak_bands"
+                            and seam_err.code in ("weak_bands", "pixel_mismatch")
                             and seam_err.details.get("suspected_dynamic_media")
                             and seam_err.details.get("diff_bbox")
                             and hasattr(self.engine, "store")):
